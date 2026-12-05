@@ -5,14 +5,21 @@ Handles model loading, caching, and OCR inference
 """
 import os
 import sys
+import ast
+import hmac
+import ipaddress
 import logging
 import re
 import math
+import secrets
 import shutil
 import platform
+import signal
+import socket
 import subprocess
+import uuid
 from flask import Flask, request, jsonify, send_file, send_from_directory
-from flask_cors import CORS
+from werkzeug.serving import make_server
 import tempfile
 import time
 import json
@@ -98,7 +105,114 @@ _log_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(mes
 logger.addHandler(_log_handler)
 
 app = Flask(__name__)
-CORS(app)
+
+# ---------------------------------------------------------------------------
+# Local API contract
+# ---------------------------------------------------------------------------
+# The backend serves only the desktop app and the MCP server, on loopback.
+# Every route requires the per-launch token, and rejects browser requests
+# (any Origin header) and foreign Host names (DNS rebinding). No CORS headers
+# are ever sent. The Electron main process passes DEEPSEEK_OCR_HOST/PORT/
+# API_TOKEN/INSTANCE_ID; a standalone run binds an OS-assigned port and
+# generates a token that is published only in the owner-only discovery file.
+APP_DIR_NAME = 'deepseek-ocr-client'
+API_TOKEN_HEADER = 'X-DeepSeek-Token'
+BIND_ERROR_EXIT_CODE = 98
+
+
+def default_user_data_dir():
+    """The desktop app's default Electron userData folder (where backend.json lives)."""
+    home = os.path.expanduser('~')
+    system = platform.system()
+    if system == 'Darwin':
+        return os.path.join(home, 'Library', 'Application Support', APP_DIR_NAME)
+    if system == 'Windows':
+        return os.path.join(os.environ.get('APPDATA') or os.path.join(home, 'AppData', 'Roaming'), APP_DIR_NAME)
+    return os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.join(home, '.config'), APP_DIR_NAME)
+
+
+def default_data_root():
+    """The desktop app's default data root (models, outputs), used by standalone runs."""
+    home = os.path.expanduser('~')
+    system = platform.system()
+    if system == 'Darwin':
+        return os.path.join(default_user_data_dir(), 'ocr-data')
+    if system == 'Windows':
+        return os.path.join(os.environ.get('LOCALAPPDATA') or os.path.join(home, 'AppData', 'Local'), APP_DIR_NAME)
+    return os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.join(home, '.local', 'share'), APP_DIR_NAME)
+
+
+def parse_listen_host(value):
+    host = str(value or '').strip() or '127.0.0.1'
+    try:
+        if ipaddress.IPv4Address(host).is_loopback:
+            return host
+    except ValueError:
+        pass
+    raise ValueError(f'DEEPSEEK_OCR_HOST must be an IPv4 loopback address such as 127.0.0.1, got {value!r}')
+
+
+def parse_listen_port(value):
+    text = str(value or '').strip()
+    if not text:
+        return 0
+    try:
+        port = int(text)
+    except ValueError:
+        port = -1
+    if not 0 <= port <= 65535:
+        raise ValueError(f'DEEPSEEK_OCR_PORT must be an integer from 0 to 65535, got {value!r}')
+    return port
+
+
+API_HOST = parse_listen_host(os.environ.get('DEEPSEEK_OCR_HOST'))
+API_PORT = parse_listen_port(os.environ.get('DEEPSEEK_OCR_PORT'))  # 0 = OS-assigned, updated after bind
+API_TOKEN = os.environ.get('DEEPSEEK_OCR_API_TOKEN', '').strip() or secrets.token_hex(32)
+INSTANCE_ID = os.environ.get('DEEPSEEK_OCR_INSTANCE_ID', '').strip() or str(uuid.uuid4())
+APP_VERSION = os.environ.get('DEEPSEEK_OCR_APP_VERSION', '').strip() or None
+DISCOVERY_FILE = os.path.abspath(
+    os.environ.get('DEEPSEEK_OCR_DISCOVERY_FILE') or os.path.join(default_user_data_dir(), 'backend.json')
+)
+_API_TOKEN_BYTES = API_TOKEN.encode('utf-8')
+ALLOWED_HOST_HEADERS = frozenset()
+
+
+def set_listen_port(port):
+    """Record the bound port so the Host allowlist names the real port."""
+    global API_PORT, ALLOWED_HOST_HEADERS
+    API_PORT = port
+    ALLOWED_HOST_HEADERS = frozenset(f'{name}:{port}' for name in ('127.0.0.1', 'localhost', API_HOST))
+
+
+set_listen_port(API_PORT)
+
+
+def api_error(status_code, message):
+    response = jsonify({'success': False, 'error': message})
+    response.status_code = status_code
+    return response
+
+
+@app.before_request
+def enforce_local_api_access():
+    """Gate every route: no browser origin, no foreign Host name, valid token only."""
+    if 'Origin' in request.headers:  # Any value, including 'null' from sandboxed or file pages.
+        return api_error(403, 'cross-origin requests are not allowed')
+    if request.headers.get('Host', '').lower() not in ALLOWED_HOST_HEADERS:
+        return api_error(403, 'invalid host')
+    supplied_token = request.headers.get(API_TOKEN_HEADER, '').encode('utf-8', 'surrogatepass')
+    if not hmac.compare_digest(supplied_token, _API_TOKEN_BYTES):
+        return api_error(401, 'unauthorized')
+    return None
+
+
+@app.after_request
+def disable_response_caching(response):
+    # Responses carry document text and page images: keep them out of every HTTP cache.
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
+
 
 # Global variables for model and tokenizer
 model = None
@@ -265,18 +379,27 @@ queue_paused = False
 queue_cancel_requested = False
 queue_processing_active = False
 
-# Use a writable cache directory (override via env for packaged apps)
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-CACHE_DIR = os.environ.get('DEEPSEEK_OCR_CACHE_DIR')
-if CACHE_DIR:
-    CACHE_DIR = os.path.abspath(CACHE_DIR)
-else:
-    CACHE_DIR = os.path.join(SCRIPT_DIR, '..', 'cache')
-MODEL_CACHE_DIR = os.path.join(CACHE_DIR, 'models')
+def resolve_data_dir(environ=os.environ):
+    """Data root for models and outputs.
+
+    The desktop app passes DEEPSEEK_OCR_DATA_DIR (DEEPSEEK_OCR_CACHE_DIR is the
+    legacy name and still honoured); a standalone run uses the app's per-OS data
+    root, never a folder inside the code checkout.
+    """
+    return os.path.abspath(
+        environ.get('DEEPSEEK_OCR_DATA_DIR')
+        or environ.get('DEEPSEEK_OCR_CACHE_DIR')
+        or default_data_root()
+    )
+
+
+DATA_DIR = resolve_data_dir()
+CACHE_DIR = DATA_DIR  # Legacy name, still used by diagnostics.
+MODEL_CACHE_DIR = os.path.join(DATA_DIR, 'models')
 model_cache_override = os.environ.get('DEEPSEEK_OCR_MODEL_CACHE_DIR')
 if model_cache_override:
     MODEL_CACHE_DIR = os.path.abspath(model_cache_override)
-OUTPUT_DIR = os.path.join(CACHE_DIR, 'outputs')
+OUTPUT_DIR = os.path.join(DATA_DIR, 'outputs')
 
 # Keep HuggingFace internals aligned with the explicit model cache directory.
 os.environ.setdefault('HF_HOME', MODEL_CACHE_DIR)
@@ -817,6 +940,55 @@ def run_model_infer(**kwargs):
     return run_model_infer_torch(**kwargs)
 
 
+# ---------------------------------------------------------------------------
+# Remote-code eval() guard
+# ---------------------------------------------------------------------------
+# DeepSeek-OCR's remote code calls eval() on decoded model output when
+# infer(save_results=True) post-processes grounding boxes
+# (extract_coordinates_and_label) and 'line_type' geometry, so text in a
+# document could execute code. A module-level `eval` global shadows the
+# builtin for every function defined in that module, which turns both call
+# sites into literal-only parsing.
+# ---------------------------------------------------------------------------
+
+
+class _UnparsedLiteral(dict):
+    """Empty stand-in for model output that is not a plain Python literal.
+
+    It iterates as empty and answers any key with itself, so the upstream
+    post-processing (`value['Line']['line']`, `for box in value`) draws
+    nothing instead of raising and failing the whole OCR request.
+    """
+
+    def __missing__(self, key):
+        return self
+
+
+def _literal_only_eval(source, *_args, **_kwargs):
+    text = str(source).strip()
+    try:
+        return ast.literal_eval(text)
+    except Exception:  # Any parse failure must leave the OCR result intact.
+        logger.warning("Ignored non-literal model output during post-processing (%d chars)", len(text))
+        return _UnparsedLiteral()
+
+
+def disable_remote_code_eval(model_obj):
+    """Make eval() in the model's remote modeling module parse literals only.
+
+    Must run before torch.compile wraps the model; `_orig_mod` is unwrapped
+    anyway. Raises if the module cannot be found, so the model is never used
+    unguarded.
+    """
+    target = getattr(model_obj, '_orig_mod', model_obj)
+    module_name = type(target).__module__
+    module = sys.modules.get(module_name)
+    if module is None:
+        raise RuntimeError(f'Cannot guard model code: module {module_name!r} is not loaded')
+    module.eval = _literal_only_eval
+    logger.info("Restricted eval() in %s to Python literals", module_name)
+
+
 def load_model_background_mlx():
     """Load MLX model/processor for Apple Silicon."""
     global model, tokenizer, device, dtype
@@ -945,6 +1117,13 @@ def load_model_background():
         # Stop download monitor and wait for it to finish
         download_monitor_active[0] = False
         monitor_thread.join(timeout=5)  # Wait up to 5 seconds for thread to finish
+
+        # Before torch.compile wraps the model: never let remote code eval() model output.
+        try:
+            disable_remote_code_eval(model)
+        except Exception:
+            model = None
+            raise
 
         # Set to eval mode (80% progress)
         update_progress('loading', 'gpu', 'Moving model to GPU...', 80)
@@ -1764,6 +1943,8 @@ def health_check():
     cuda_memory = get_cuda_memory_snapshot()
     return jsonify({
         'status': 'ok',
+        'instance': INSTANCE_ID,
+        'app_version': APP_VERSION,
         'runtime_backend': RUNTIME_BACKEND,
         'torch_compile_enabled': TORCH_COMPILE_ENABLED,
         'torch_available': is_torch_available(),
@@ -2224,9 +2405,6 @@ def process_queue():
             logger.info("Waiting for model to be fully ready...")
             time.sleep(2)
 
-        queue_folder = create_queue_output_folder()
-        logger.info(f"Processing queue - output folder: {queue_folder}")
-
         with queue_lock:
             items_to_process = [item for item in processing_queue if item['status'] == 'pending']
 
@@ -2236,13 +2414,17 @@ def process_queue():
             update_progress('idle', '', '', 0, 0)
             return jsonify({
                 'status': 'success',
-                'queue_folder': queue_folder,
+                'queue_folder': None,
                 'completed': 0,
                 'failed': 0,
                 'total': 0,
                 'canceled': False,
                 'results': []
             })
+
+        # Only a run with work gets a folder, so empty runs never count against retention.
+        queue_folder = create_queue_output_folder()
+        logger.info(f"Processing queue - output folder: {queue_folder}")
 
         total_items = max(len(items_to_process), 1)
         results_summary = []
@@ -2778,14 +2960,119 @@ def serve_output_file(filename):
     """Serve files from the outputs directory"""
     return send_from_directory(OUTPUT_DIR, filename)
 
+
+# ---------------------------------------------------------------------------
+# Server startup and discovery file
+# ---------------------------------------------------------------------------
+
+
+def bind_listen_socket(host, port):
+    """Bind and listen on host:port (0 = OS-assigned). Raises OSError on failure.
+
+    werkzeug's make_server exits the process itself when binding fails, so the
+    socket is bound here and handed over, which lets bind errors use the exit
+    code the desktop app retries on.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name == 'nt':
+            # On Windows, SO_REUSEADDR would let another process bind the same port.
+            exclusive = getattr(socket, 'SO_EXCLUSIVEADDRUSE', None)
+            if exclusive is not None:
+                listener.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        else:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((host, port))
+        listener.listen(128)
+    except BaseException:
+        listener.close()
+        raise
+    return listener
+
+
+def build_discovery_record(port):
+    return {
+        'schema': 1,
+        'url': f'http://{API_HOST}:{port}',
+        'port': port,
+        'token': API_TOKEN,
+        'instance': INSTANCE_ID,
+        'pid': os.getpid(),
+        'app_version': APP_VERSION,
+        'data_dir': DATA_DIR,
+        'started_at': datetime.now().astimezone().isoformat(),
+    }
+
+
+def write_discovery_file(path, record):
+    """Atomically replace path with record. mkstemp makes the file 0600 on POSIX."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix='.backend-', suffix='.tmp', dir=directory)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(record, handle, indent=2)
+        os.replace(temp_path, path)
+    except BaseException:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+        raise
+
+
+def remove_discovery_file(path, instance_id):
+    """Delete the discovery file unless a newer backend instance has replaced it."""
+    try:
+        with open(path, 'r', encoding='utf-8') as handle:
+            record = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict) or record.get('instance') != instance_id:
+        return False
+    try:
+        os.remove(path)
+    except OSError:
+        return False
+    return True
+
+
+def _exit_on_sigterm(_signum, _frame):
+    raise SystemExit(0)  # Unwinds serve_forever so the discovery file gets removed.
+
+
+def run_server():
+    """Bind the loopback API, publish the discovery file and serve until stopped."""
+    try:
+        listener = bind_listen_socket(API_HOST, API_PORT)
+    except OSError as exc:
+        print(f'DEEPSEEK_OCR_BIND_ERROR: {API_HOST}:{API_PORT}: {exc}', file=sys.stderr, flush=True)
+        sys.exit(BIND_ERROR_EXIT_CODE)
+
+    try:
+        server = make_server(API_HOST, listener.getsockname()[1], app, threaded=True, fd=listener.fileno())
+    finally:
+        listener.close()  # The server keeps its own duplicate of the socket.
+    set_listen_port(server.port)
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
+
+    try:
+        try:
+            write_discovery_file(DISCOVERY_FILE, build_discovery_record(server.port))
+        except OSError as exc:
+            logger.warning(f"Could not write discovery file {DISCOVERY_FILE}: {exc}")
+        logger.info(f"Backend listening on http://{API_HOST}:{server.port} (instance {INSTANCE_ID})")
+        server.serve_forever()
+    finally:
+        remove_discovery_file(DISCOVERY_FILE, INSTANCE_ID)
+        server.server_close()
+
+
 if __name__ == '__main__':
-    # Load model on startup
     logger.info("Starting DeepSeek OCR Server...")
     logger.info("Model will be automatically downloaded on first use")
 
-    # Suppress Flask's default request logging
-    import logging as log
-    log.getLogger('werkzeug').disabled = True
+    # Suppress werkzeug's per-request logging
+    logging.getLogger('werkzeug').disabled = True
 
-    # Run Flask server without request logging
-    app.run(host='127.0.0.1', port=5000, debug=False, use_reloader=False)
+    run_server()

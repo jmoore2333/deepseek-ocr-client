@@ -10,9 +10,11 @@ import subprocess
 from xml.etree import ElementTree as ET
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(PROJECT_ROOT / "tests" / "backend"))
 
-from backend import ocr_server
+# Points the backend's data, model cache, discovery file and API token at a
+# throwaway directory before ocr_server reads them at import time.
+from isolated_backend import ocr_server  # noqa: E402
 
 
 MULTI_BOX_TOKEN_TEXT = (

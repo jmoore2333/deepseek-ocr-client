@@ -7,9 +7,11 @@ adds Electron-only features (retention policy, preflight, diagnostics export).
 
 Usage:
     python backend/mcp_server.py          # stdio transport (default)
-    DEEPSEEK_OCR_URL=http://... python backend/mcp_server.py
 
-Requires the Flask backend (ocr_server.py) to be running.
+Requires the Flask backend (ocr_server.py) to be running. Its URL and per-launch
+API token are read from the discovery file the backend writes (backend.json in
+the desktop app's user-data folder, or DEEPSEEK_OCR_DISCOVERY_FILE). Setting both
+DEEPSEEK_OCR_URL and DEEPSEEK_OCR_API_TOKEN overrides the discovery file.
 """
 
 import json
@@ -28,8 +30,9 @@ from mcp.server.fastmcp import FastMCP
 # Configuration
 # ---------------------------------------------------------------------------
 
-FLASK_URL = os.environ.get("DEEPSEEK_OCR_URL", "http://127.0.0.1:5000")
 HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=600.0, write=30.0, pool=5.0)
+API_TOKEN_HEADER = "X-DeepSeek-Token"
+DISCOVERY_SCHEMA = 1
 
 # Electron userData paths (platform-specific)
 if platform.system() == "Darwin":
@@ -61,9 +64,87 @@ mcp = FastMCP(
 # ---------------------------------------------------------------------------
 
 
+class BackendUnavailableError(RuntimeError):
+    """The desktop app's backend cannot be located or reached."""
+
+
+def _default_discovery_file() -> Path:
+    """backend.json in the desktop app's Electron userData folder."""
+    system = platform.system()
+    if system == "Darwin":
+        base = Path.home() / "Library" / "Application Support"
+    elif system == "Windows":
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "deepseek-ocr-client" / "backend.json"
+
+
+def _resolve_backend() -> tuple[str, str, str]:
+    """Return (url, token, source) for the running backend."""
+    env_url = os.environ.get("DEEPSEEK_OCR_URL", "").strip()
+    env_token = os.environ.get("DEEPSEEK_OCR_API_TOKEN", "").strip()
+    if env_url and env_token:
+        return env_url.rstrip("/"), env_token, "DEEPSEEK_OCR_URL/DEEPSEEK_OCR_API_TOKEN"
+
+    path = Path(os.environ.get("DEEPSEEK_OCR_DISCOVERY_FILE") or _default_discovery_file())
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise BackendUnavailableError(
+            f"The DeepSeek OCR app is not running (no backend discovery file at {path}). "
+            "Start the app and try again, or set both DEEPSEEK_OCR_URL and DEEPSEEK_OCR_API_TOKEN."
+        ) from None
+    except (OSError, ValueError) as exc:
+        raise BackendUnavailableError(f"Cannot read the backend discovery file {path}: {exc}") from None
+
+    if not isinstance(record, dict):
+        record = {}
+    url, token = record.get("url"), record.get("token")
+    if record.get("schema") != DISCOVERY_SCHEMA or not (
+        isinstance(url, str) and url and isinstance(token, str) and token
+    ):
+        raise BackendUnavailableError(
+            f"The backend discovery file {path} is not in a supported format (expected schema {DISCOVERY_SCHEMA})."
+        )
+    return url.rstrip("/"), token, str(path)
+
+
+class _BackendTransport(httpx.HTTPTransport):
+    """Reports an unreachable backend or a rejected token as BackendUnavailableError."""
+
+    def __init__(self, url: str, source: str):
+        super().__init__()
+        self._url = url
+        self._source = source
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        try:
+            response = super().handle_request(request)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise BackendUnavailableError(
+                f"The DeepSeek OCR backend at {self._url} (from {self._source}) is not reachable: {exc}. "
+                "The app has probably exited and left a stale discovery file; start the app and try again."
+            ) from exc
+        if response.status_code == 401:
+            response.close()
+            raise BackendUnavailableError(
+                f"The DeepSeek OCR backend at {self._url} rejected the API token from {self._source}. "
+                "The discovery file is stale or the token is wrong; restart the app and try again."
+            )
+        return response
+
+
 def _client() -> httpx.Client:
-    """Return a configured httpx client."""
-    return httpx.Client(base_url=FLASK_URL, timeout=HTTP_TIMEOUT)
+    """Return an httpx client for the running backend, authenticated and never proxied."""
+    url, token, source = _resolve_backend()
+    return httpx.Client(
+        base_url=url,
+        headers={API_TOKEN_HEADER: token},
+        timeout=HTTP_TIMEOUT,
+        trust_env=False,
+        transport=_BackendTransport(url, source),
+    )
 
 
 def _guess_mime(file_path: str) -> str:
@@ -77,7 +158,7 @@ def _flask_available() -> bool:
         with _client() as c:
             r = c.get("/health")
             return r.status_code == 200
-    except (httpx.ConnectError, httpx.ConnectTimeout):
+    except BackendUnavailableError:
         return False
 
 
@@ -409,11 +490,12 @@ def diagnostics_export(output_path: str = "") -> dict:
     """
     with _client() as c:
         backend_diag = c.get("/diagnostics").json()
+        flask_url = str(c.base_url).rstrip("/")
 
     diag = {
         "backend": backend_diag,
         "mcp_server": {
-            "flask_url": FLASK_URL,
+            "flask_url": flask_url,
             "platform": platform.platform(),
             "python_version": platform.python_version(),
             "app_data_dir": str(_app_data),

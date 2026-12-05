@@ -679,12 +679,12 @@ async function installModelFrameworkDependencies(uvBinary, venvPython, gpuTarget
 function getRuntimeVerifySnippet(gpuTarget) {
   if (gpuTarget.id === 'mlx') {
     return [
-      'import flask, flask_cors, PIL, transformers, pypdfium2, mlx_vlm',
+      'import flask, PIL, transformers, pypdfium2, mlx_vlm',
       'print("runtime=mlx")'
     ].join('; ');
   }
   return [
-    'import flask, flask_cors, PIL, transformers, torch, pypdfium2',
+    'import flask, PIL, transformers, torch, pypdfium2',
     'print(f"runtime=torch torch={torch.__version__}")'
   ].join('; ');
 }

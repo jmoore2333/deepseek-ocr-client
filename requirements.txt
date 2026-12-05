@@ -4,7 +4,6 @@ torchaudio>=2.4.0
 transformers==4.46.3
 tokenizers>=0.20.0
 flask>=3.0.0
-flask-cors>=4.0.0
 Pillow>=10.0.0
 pypdfium2>=4.30.0
 pypdf>=4.0.0
@@ -17,6 +16,6 @@ accelerate>=0.25.0
 hf-xet>=0.1.0
 packaging>=21.0  # Required for some dependencies
 
-# MCP server (optional, for LLM integration)
-mcp[cli]>=1.0.0
+# MCP server (optional, for LLM integration). mcp 2.x removed mcp.server.fastmcp.
+mcp[cli]>=1.25,<2
 httpx>=0.27.0

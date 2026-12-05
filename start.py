@@ -307,7 +307,7 @@ def setup_python_environment(python_executable):
 
     # Check if other dependencies are installed
     deps_check = subprocess.run(
-        [str(python_path), "-c", "import flask, flask_cors, PIL, transformers"],
+        [str(python_path), "-c", "import flask, PIL, transformers"],
         capture_output=True,
         text=True,
         check=False
