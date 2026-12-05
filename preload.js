@@ -1,25 +1,26 @@
+// Only 'electron' may be required here, so the preload also runs in a sandboxed renderer.
 const { contextBridge, ipcRenderer } = require('electron');
-const path = require('path');
-const { marked } = require('marked');
 
-marked.setOptions({
-  mangle: false,
-  headerIds: false,
-  breaks: true
-});
+function subscribe(channel, callback) {
+  if (typeof callback !== 'function') {
+    return () => {};
+  }
+  const listener = (_event, payload) => callback(payload);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
 
 contextBridge.exposeInMainWorld('appAPI', {
-  onStartupStatus: (callback) => {
-    if (typeof callback !== 'function') {
-      return () => {};
-    }
-    const listener = (_event, status) => callback(status);
-    ipcRenderer.on('startup-status', listener);
-    return () => ipcRenderer.removeListener('startup-status', listener);
-  },
-
+  onStartupStatus: (callback) => subscribe('startup-status', callback),
   getStartupStatus: () => ipcRenderer.invoke('get-startup-status'),
+
+  // Backend lifecycle: { state: 'starting'|'ready'|'exited'|'restarting'|'error', message, code, stderrTail }
+  onBackendState: (callback) => subscribe('backend-state', callback),
+  getBackendState: () => ipcRenderer.invoke('get-backend-state'),
+  restartBackend: () => ipcRenderer.invoke('restart-backend'),
+
   checkServerStatus: () => ipcRenderer.invoke('check-server-status'),
+  getProgress: () => ipcRenderer.invoke('get-progress'),
   loadModel: () => ipcRenderer.invoke('load-model'),
   getModelInfo: () => ipcRenderer.invoke('get-model-info'),
 
@@ -48,9 +49,5 @@ contextBridge.exposeInMainWorld('appAPI', {
 
   getRetentionPolicy: () => ipcRenderer.invoke('get-retention-policy'),
   updateRetentionPolicy: (policy) => ipcRenderer.invoke('update-retention-policy', policy),
-  applyRetentionCleanup: () => ipcRenderer.invoke('apply-retention-cleanup'),
-
-  renderMarkdown: (markdownText) => marked.parse(markdownText || ''),
-  basename: (filePath) => path.basename(filePath || ''),
-  extname: (filePath) => path.extname(filePath || '').toLowerCase()
+  applyRetentionCleanup: () => ipcRenderer.invoke('apply-retention-cleanup')
 });

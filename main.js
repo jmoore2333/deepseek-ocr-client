@@ -1,10 +1,9 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, protocol } = require('electron');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
-const axios = require('axios');
 const JSZip = require('jszip');
 const {
   PYTHON_ENV_SETUP_MARKER,
@@ -20,11 +19,31 @@ const {
   getDirectorySize,
   normalizeRetentionPolicy
 } = require('./lib/retention');
+const {
+  BIND_ERROR_EXIT_CODE,
+  buildBackendEnv,
+  createBackendClient,
+  createBackendIdentity,
+  createLineSplitter,
+  createTextTail,
+  describeExitStatus,
+  describeStartupExit,
+  evaluateHealth,
+  pickFreePort,
+  tailLines
+} = require('./lib/backend-connection');
+const {
+  BACKEND_PROTOCOL_PRIVILEGES,
+  BACKEND_PROTOCOL_SCHEME,
+  resolveBackendProtocolPath
+} = require('./lib/backend-protocol');
+const {
+  collectFileNames,
+  createRedactor,
+  sanitizeBackendDiagnostics
+} = require('./lib/diagnostics-privacy');
 
 let mainWindow;
-let pythonProcess;
-const PYTHON_SERVER_PORT = 5000;
-const PYTHON_SERVER_URL = `http://127.0.0.1:${PYTHON_SERVER_PORT}`;
 const TORCH_PRIMARY_PACKAGES = ['torch>=2.6.0', 'torchvision>=0.21.0', 'torchaudio>=2.6.0'];
 const TORCH_FALLBACK_PACKAGES = ['torch>=2.4.0', 'torchvision>=0.19.0', 'torchaudio>=2.4.0'];
 const MLX_PACKAGES = ['mlx', 'mlx-vlm>=0.3.0'];
@@ -124,6 +143,13 @@ function focusMainWindow() {
   mainWindow.focus();
 }
 
+// Dock click ('activate') and a second launch ('second-instance') both land
+// here: show a window, and bring back a backend that stopped since.
+function reopenMainWindow() {
+  focusMainWindow();
+  ensureBackendRunning();
+}
+
 /**
  * Process bootstrap. Runs at module load, before 'ready' and before anything
  * touches a session, in this order:
@@ -161,7 +187,7 @@ function bootstrapProcess() {
     app.quit();
     return null;
   }
-  app.on('second-instance', focusMainWindow);
+  app.on('second-instance', reopenMainWindow);
 
   try {
     migrateLegacyData({ userDataPath, dataRoot: resolvedDataRoot, log: logDataRoot });
@@ -176,6 +202,47 @@ if (!dataRoot) {
   // Not isolated, or another instance owns this profile: register nothing else.
   return;
 }
+
+// Must happen before 'ready'; the handler is installed in configureDefaultSession().
+protocol.registerSchemesAsPrivileged([
+  { scheme: BACKEND_PROTOCOL_SCHEME, privileges: { ...BACKEND_PROTOCOL_PRIVILEGES } }
+]);
+
+// Applied to the app's own file: pages only. The renderer reaches the backend
+// solely through IPC and the ocr-backend: image scheme.
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  `img-src 'self' data: blob: ${BACKEND_PROTOCOL_SCHEME}:`,
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-src 'none'"
+].join('; ');
+const DISCOVERY_FILE_NAME = 'backend.json';
+const BACKEND_READY_POLL_MS = 300;
+const BACKEND_HEALTH_TIMEOUT_MS = 2000;
+const BACKEND_SLOW_START_NOTICE_MS = 60 * 1000;
+const BACKEND_READY_TIMEOUT_MS = 10 * 60 * 1000;
+const BACKEND_STOP_TIMEOUT_MS = 5000;
+// After 'exit', how long to wait for the pipes to drain before reading the stderr tail.
+const BACKEND_OUTPUT_DRAIN_MS = 1000;
+const BACKEND_PROTOCOL_TIMEOUT_MS = 30 * 1000;
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+// Command, arguments and environment of the backend, prepared once per app
+// run (Python setup included); restarts reuse it without setup or retention.
+let backendLaunchSpec = null;
+// The current backend process with its per-launch port, token, instance and client.
+let backendRun = null;
+// In-flight start or restart, shared by every caller.
+let backendStartPromise = null;
+let backendState = { state: 'starting', message: 'Starting OCR backend...', code: null, stderrTail: '' };
+let isQuitting = false;
+// Base names of documents sent to the backend this session, hashed in diagnostics.
+const sessionDocumentNames = new Set();
 
 let startupStatus = {
   phase: 'booting',
@@ -202,6 +269,20 @@ function setStartupStatus(phase, message, progress, state = 'running') {
   console.log(`[startup] ${phase} ${progress}% ${message}`);
   appendMainLog('info', 'startup', `${phase} ${progress}% ${message}`);
   emitStartupStatus();
+}
+
+function emitBackendState() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('backend-state', backendState);
+  }
+}
+
+// state: 'starting' | 'ready' | 'exited' | 'restarting' | 'error'
+function setBackendState(state, { message = '', code = null, stderrTail = '' } = {}) {
+  backendState = { state, message, code, stderrTail };
+  const level = state === 'error' || state === 'exited' ? 'warn' : 'info';
+  appendMainLog(level, 'backend', `State ${state}${message ? `: ${message}` : ''}`);
+  emitBackendState();
 }
 
 function getVenvPythonPath(venvDir) {
@@ -747,25 +828,12 @@ function createWindow() {
     icon: path.join(__dirname, 'assets', 'icon.png')
   });
 
-  // Set Content-Security-Policy via response headers (instead of HTML meta tag)
-  // to avoid false-positive AV heuristic matches on the HTML file.
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    callback({
-      responseHeaders: {
-        ...details.responseHeaders,
-        'Content-Security-Policy': [
-          "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-          `img-src 'self' data: blob: ${PYTHON_SERVER_URL}; ` +
-          `connect-src 'self' ${PYTHON_SERVER_URL};`
-        ]
-      }
-    });
-  });
-
   mainWindow.loadFile('index.html');
   mainWindow.webContents.on('did-finish-load', () => {
     emitStartupStatus();
+    emitBackendState();
   });
+  confirmCloseWhileBusy(mainWindow);
 
   // Open external links in browser instead of Electron window
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -775,8 +843,8 @@ function createWindow() {
 
   // Handle navigation to external URLs
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    // Allow navigation to local files and the Python server
-    if (url.startsWith('file://') || url.startsWith(PYTHON_SERVER_URL)) {
+    // Allow navigation to local files only
+    if (url.startsWith('file://')) {
       return;
     }
     // Open external URLs in browser
@@ -794,12 +862,111 @@ function createWindow() {
   });
 }
 
-async function startPythonServer() {
-  console.log('Starting Python OCR server...');
-  setStartupStatus('backend-init', 'Preparing backend startup...', 5);
-  const paths = getAppPaths();
-  const useMockBackend = process.env.DEEPSEEK_MOCK_BACKEND === '1';
+function protocolResponse(status, body = null, contentType = 'text/plain; charset=utf-8') {
+  const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+  if (contentType) {
+    headers['Content-Type'] = contentType;
+  }
+  return new Response(NULL_BODY_STATUSES.has(status) ? null : body, { status, headers });
+}
 
+// ocr-backend://local/... -> GET <backend><path> with the API token.
+async function handleBackendProtocolRequest(request) {
+  const backendPath = request.method === 'GET' ? resolveBackendProtocolPath(request.url) : null;
+  if (!backendPath) {
+    return protocolResponse(404, 'Not found');
+  }
+  const client = getReadyBackendClient();
+  if (!client) {
+    return protocolResponse(503, 'The OCR backend is not running');
+  }
+  try {
+    const response = await client.get(backendPath, {
+      responseType: 'arraybuffer',
+      timeout: BACKEND_PROTOCOL_TIMEOUT_MS,
+      validateStatus: () => true
+    });
+    return protocolResponse(response.status, Buffer.from(response.data), response.headers['content-type'] || null);
+  } catch (error) {
+    return protocolResponse(502, 'The OCR backend did not answer');
+  }
+}
+
+// One-time setup of the default session, before the first window loads.
+function configureDefaultSession() {
+  // Set as a response header (not an HTML meta tag) to avoid false-positive
+  // AV heuristic matches on index.html.
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    if (!details.url.startsWith('file:')) {
+      callback({});
+      return;
+    }
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [CONTENT_SECURITY_POLICY]
+      }
+    });
+  });
+  protocol.handle(BACKEND_PROTOCOL_SCHEME, handleBackendProtocolRequest);
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Resolves true when `promise` settles within `ms`, false otherwise.
+function settlesWithin(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise.then(() => true, () => true),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
+function backendStartError(kind, message, { exitCode = null, stderrTail = '' } = {}) {
+  const error = new Error(message);
+  error.kind = kind;
+  error.exitCode = exitCode;
+  error.stderrTail = stderrTail;
+  return error;
+}
+
+function getDiscoveryFilePath() {
+  return path.join(app.getPath('userData'), DISCOVERY_FILE_NAME);
+}
+
+// Remove backend.json unless a newer backend instance has replaced it.
+function removeDiscoveryFile(instance) {
+  const filePath = getDiscoveryFilePath();
+  const record = readJsonFile(filePath);
+  if (!record || record.instance !== instance) {
+    return;
+  }
+  try {
+    fs.rmSync(filePath, { force: true });
+  } catch (error) {
+    appendMainLog('warn', 'backend', `Could not remove ${DISCOVERY_FILE_NAME}: ${error.message}`);
+  }
+}
+
+function getReadyBackendClient() {
+  const run = backendRun;
+  return run && run.ready && !run.exited ? run.client : null;
+}
+
+// The shared client of the running backend; throws while none is ready.
+function getBackendClient() {
+  const client = getReadyBackendClient();
+  if (!client) {
+    throw new Error('The OCR backend is not running.');
+  }
+  return client;
+}
+
+function runStartupRetention(paths) {
   try {
     const retentionPolicy = loadRetentionPolicy();
     if (retentionPolicy.cleanupOnStartup) {
@@ -810,189 +977,426 @@ async function startPythonServer() {
   } catch (error) {
     appendMainLog('warn', 'retention', `Retention cleanup failed: ${error.message}`);
   }
+}
 
-  let backendCommand;
-  let backendArgs = [];
-  let backendEnv;
-  let backendLogLabel;
-
-  if (useMockBackend) {
+// Command, arguments and launch-specific environment of the backend. Packaged
+// builds set up (or verify) the managed Python environment here.
+async function prepareBackendLaunch(paths) {
+  if (process.env.DEEPSEEK_MOCK_BACKEND === '1') {
     if (!fs.existsSync(paths.mockBackendScript)) {
       throw new Error(`Mock backend script not found: ${paths.mockBackendScript}`);
     }
-    backendCommand = process.execPath;
-    backendArgs = [paths.mockBackendScript];
-    backendEnv = {
-      ...process.env,
-      MOCK_BACKEND_PORT: String(PYTHON_SERVER_PORT),
+    return {
+      command: process.execPath,
+      args: [paths.mockBackendScript],
       // process.execPath is Electron in the main process; force Node-mode execution for mock backend scripts.
-      ELECTRON_RUN_AS_NODE: '1'
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+      label: 'MockBackend',
+      isMock: true
     };
-    backendLogLabel = 'MockBackend';
-    setStartupStatus('backend-launch', 'Launching mock backend service...', 96);
-  } else {
-    // Check if backend script exists
-    if (!fs.existsSync(paths.backendScript)) {
-      throw new Error(`Python script not found: ${paths.backendScript}`);
-    }
-
-    let pythonExecutable;
-
-    // Packaged builds bootstrap a managed venv with bundled uv.
-    if (app.isPackaged) {
-      pythonExecutable = await setupPythonEnvironmentWithUv(paths);
-    } else {
-      setStartupStatus('dev-env', 'Using development Python environment', 20);
-      // Development mode: prefer local venv and fall back to system Python.
-      if (process.platform === 'win32') {
-        const venvPython = path.join(__dirname, 'venv', 'Scripts', 'python.exe');
-        pythonExecutable = fs.existsSync(venvPython) ? venvPython : 'python';
-      } else {
-        const venvPython = path.join(__dirname, 'venv', 'bin', 'python3');
-        pythonExecutable = fs.existsSync(venvPython) ? venvPython : 'python3';
-      }
-    }
-
-    console.log(`Using Python: ${pythonExecutable}`);
-    setStartupStatus('backend-launch', 'Launching OCR backend service...', 96);
-    const runtimeGpuTarget = detectGpuTarget();
-    console.log(`[backend] Runtime hardware target: ${runtimeGpuTarget.displayName}`);
-
-    ensureDirectory(paths.pythonEnvRoot);
-    ensureDirectory(paths.dataRoot);
-    ensureDirectory(paths.modelCacheDir);
-
-    backendCommand = pythonExecutable;
-    backendArgs = [paths.backendScript];
-    const linuxCudaAllocatorEnv = process.platform === 'linux'
-      ? { PYTORCH_CUDA_ALLOC_CONF: process.env.PYTORCH_CUDA_ALLOC_CONF || 'expandable_segments:True' }
-      : {};
-    backendEnv = {
-      ...process.env,
-      ...linuxCudaAllocatorEnv,
-      PYTHONUNBUFFERED: '1',
-      // The backend derives <dir>/outputs from this (and <dir>/models unless overridden below).
-      DEEPSEEK_OCR_CACHE_DIR: paths.dataRoot,
-      DEEPSEEK_OCR_MODEL_CACHE_DIR: paths.modelCacheDir,
-      DEEPSEEK_OCR_GPU_TARGET: runtimeGpuTarget.id,
-      HF_HOME: paths.modelCacheDir,
-      HF_HUB_CACHE: paths.modelCacheDir,
-      TRANSFORMERS_CACHE: paths.modelCacheDir,
-      PIP_CACHE_DIR: path.join(paths.pythonEnvRoot, 'pip-cache')
-    };
-    backendLogLabel = 'Python';
   }
 
-  return new Promise((resolve, reject) => {
-    pythonProcess = spawn(backendCommand, backendArgs, {
-      windowsHide: true,
-      env: backendEnv
+  // Check if backend script exists
+  if (!fs.existsSync(paths.backendScript)) {
+    throw new Error(`Python script not found: ${paths.backendScript}`);
+  }
+
+  let pythonExecutable;
+
+  // Packaged builds bootstrap a managed venv with bundled uv.
+  if (app.isPackaged) {
+    try {
+      pythonExecutable = await setupPythonEnvironmentWithUv(paths);
+    } catch (error) {
+      error.stage = 'setup';
+      throw error;
+    }
+  } else {
+    setStartupStatus('dev-env', 'Using development Python environment', 20);
+    // Development mode: prefer local venv and fall back to system Python.
+    if (process.platform === 'win32') {
+      const venvPython = path.join(__dirname, 'venv', 'Scripts', 'python.exe');
+      pythonExecutable = fs.existsSync(venvPython) ? venvPython : 'python';
+    } else {
+      const venvPython = path.join(__dirname, 'venv', 'bin', 'python3');
+      pythonExecutable = fs.existsSync(venvPython) ? venvPython : 'python3';
+    }
+  }
+
+  console.log(`Using Python: ${pythonExecutable}`);
+  const runtimeGpuTarget = detectGpuTarget();
+  console.log(`[backend] Runtime hardware target: ${runtimeGpuTarget.displayName}`);
+
+  ensureDirectory(paths.pythonEnvRoot);
+  ensureDirectory(paths.dataRoot);
+  ensureDirectory(paths.modelCacheDir);
+
+  const linuxCudaAllocatorEnv = process.platform === 'linux'
+    ? { PYTORCH_CUDA_ALLOC_CONF: process.env.PYTORCH_CUDA_ALLOC_CONF || 'expandable_segments:True' }
+    : {};
+  return {
+    command: pythonExecutable,
+    args: [paths.backendScript],
+    env: {
+      ...linuxCudaAllocatorEnv,
+      PYTHONUNBUFFERED: '1',
+      DEEPSEEK_OCR_GPU_TARGET: runtimeGpuTarget.id,
+      TRANSFORMERS_CACHE: paths.modelCacheDir,
+      PIP_CACHE_DIR: path.join(paths.pythonEnvRoot, 'pip-cache')
+    },
+    label: 'Python',
+    isMock: false
+  };
+}
+
+// Spawn one backend process with a fresh port, token and instance id.
+async function spawnBackendProcess(spec, paths) {
+  const port = await pickFreePort();
+  const { token, instance } = createBackendIdentity();
+  const env = buildBackendEnv({
+    baseEnv: process.env,
+    launchEnv: spec.env,
+    port,
+    token,
+    instance,
+    dataRoot: paths.dataRoot,
+    modelCacheDir: paths.modelCacheDir,
+    discoveryFile: getDiscoveryFilePath(),
+    appVersion: app.getVersion(),
+    mock: spec.isMock
+  });
+  // The token is passed in the environment only, never on the command line.
+  const child = spawn(spec.command, spec.args, { windowsHide: true, env });
+  const run = {
+    child,
+    port,
+    token,
+    instance,
+    client: createBackendClient({ port, token }),
+    ready: false,
+    exited: false,
+    stopRequested: false,
+    exitInfo: null,
+    stderrTail: createTextTail()
+  };
+
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  // The backend logs through Python logging on stderr. Its stdout carries what
+  // the model code prints, i.e. the document text as it streams, so it never
+  // enters the log buffer (and with it the diagnostics bundle); development
+  // runs only echo it to the console.
+  const stdoutLines = createLineSplitter((line) => {
+    if (!app.isPackaged) {
+      console.log(`${spec.label} (stdout): ${line}`);
+    }
+  });
+  child.stdout.on('data', (text) => stdoutLines.push(text));
+  child.stdout.on('end', () => stdoutLines.flush());
+  const stderrLines = createLineSplitter((line) => {
+    console.log(`${spec.label}: ${line}`);
+    appendMainLog('warn', spec.label, line);
+  });
+  child.stderr.on('data', (text) => {
+    run.stderrTail.append(text);
+    stderrLines.push(text);
+  });
+  child.stderr.on('end', () => stderrLines.flush());
+
+  run.exitPromise = new Promise((resolve) => {
+    child.on('error', (error) => {
+      appendMainLog('warn', 'backend', `Backend process error: ${error.message}`);
+      // Only a failed spawn leaves no process behind (and maybe no 'exit' event).
+      if (child.pid === undefined && !run.exited) {
+        run.exited = true;
+        run.exitInfo = { code: null, signal: null, spawnError: error.message };
+        resolve(run.exitInfo);
+      }
     });
-
-    let resolved = false;
-
-    const markAsReady = () => {
-      if (!resolved) {
-        resolved = true;
-        console.log('Python server is ready!');
-        setStartupStatus('ready', 'Application is ready', 100, 'ready');
-        resolve();
-      }
-    };
-
-    pythonProcess.stdout.on('data', (data) => {
-      const text = data.toString();
-      console.log(`${backendLogLabel}: ${text}`);
-      for (const line of text.split(/\r?\n/)) {
-        if (line) {
-          appendMainLog('info', backendLogLabel, line);
-        }
-      }
-
-      // Check if server is ready
-      if (text.includes('Running on')) {
-        markAsReady();
-      }
-    });
-
-    pythonProcess.stderr.on('data', (data) => {
-      const text = data.toString();
-      // Flask logs to stderr by default, even for INFO messages
-      console.log(`${backendLogLabel}: ${text}`);
-      for (const line of text.split(/\r?\n/)) {
-        if (line) {
-          appendMainLog('warn', backendLogLabel, line);
-        }
-      }
-
-      // Flask logs to stderr, so also check here for server ready message
-      if (text.includes('Running on')) {
-        markAsReady();
-      }
-    });
-
-    pythonProcess.on('close', (code) => {
-      console.log(`Python process exited with code ${code}`);
-      appendMainLog('warn', 'backend', `Backend process exited with code ${code}`);
-    });
-
-    pythonProcess.on('error', (error) => {
-      if (!resolved) {
-        resolved = true;
-        appendMainLog('error', 'backend', `Backend process error: ${error.message}`);
-        setStartupStatus('error', `Backend process failed: ${error.message}`, 100, 'error');
-        reject(new Error(`Failed to start Python backend process: ${error.message}`));
-      }
-    });
-
-    // Wait for server to start with retry logic (timeout after 30 seconds)
-    const startTime = Date.now();
-    const maxWaitTime = 30000; // 30 seconds
-    const checkInterval = 1000; // Check every 1 second
-
-    const checkWithRetry = async () => {
-      if (resolved) return;
-
-      const elapsed = Date.now() - startTime;
-      if (elapsed >= maxWaitTime) {
-        if (!resolved) {
-          resolved = true;
-          setStartupStatus('error', 'Backend startup timed out', 100, 'error');
-          reject(new Error('Python server failed to start within timeout'));
-        }
+    child.once('exit', (code, signal) => {
+      if (run.exited) {
         return;
       }
+      run.exited = true;
+      run.exitInfo = { code, signal, spawnError: null };
+      // Let the pipes drain so the stderr tail is complete.
+      const timer = setTimeout(() => resolve(run.exitInfo), BACKEND_OUTPUT_DRAIN_MS);
+      child.once('close', () => {
+        clearTimeout(timer);
+        resolve(run.exitInfo);
+      });
+    });
+  });
+  run.exitPromise.then(() => handleBackendExit(run));
+  return run;
+}
 
-      try {
-        await checkServerHealth();
-        markAsReady();
-      } catch (error) {
-        // Retry after interval
-        setTimeout(checkWithRetry, checkInterval);
+function handleBackendExit(run) {
+  const status = describeExitStatus(run.exitInfo);
+  console.log(`Backend process exited (${status})`);
+  appendMainLog('warn', 'backend', `Backend process exited (${status})`);
+  removeDiscoveryFile(run.instance);
+  if (!run.ready || run.stopRequested || isQuitting || backendRun !== run) {
+    return;
+  }
+  const message = `The OCR backend stopped unexpectedly (${status}).`;
+  setBackendState('exited', {
+    message,
+    code: run.exitInfo.code,
+    stderrTail: tailLines(run.stderrTail.toString())
+  });
+  setStartupStatus('backend-exited', message, 100, 'error');
+}
+
+// Ready means /health answers 'ok' with this launch's instance id while the
+// process is alive. There is no fixed deadline while it is alive (first loads
+// can be slow), only a hard cap; an exit fails the start at once.
+async function waitForBackendReady(run) {
+  const startedAt = Date.now();
+  let slowStartNoticeShown = false;
+  for (;;) {
+    if (run.exited) {
+      await run.exitPromise;
+      const stderrTail = tailLines(run.stderrTail.toString());
+      const { kind, message } = describeStartupExit({ ...run.exitInfo, stderrTail });
+      throw backendStartError(kind, message, { exitCode: run.exitInfo.code, stderrTail });
+    }
+    const elapsed = Date.now() - startedAt;
+    if (elapsed >= BACKEND_READY_TIMEOUT_MS) {
+      throw backendStartError(
+        'timeout',
+        `The OCR backend did not become ready within ${Math.round(BACKEND_READY_TIMEOUT_MS / 60000)} minutes.`,
+        { stderrTail: tailLines(run.stderrTail.toString()) }
+      );
+    }
+    if (!slowStartNoticeShown && elapsed >= BACKEND_SLOW_START_NOTICE_MS) {
+      slowStartNoticeShown = true;
+      setStartupStatus('backend-launch', 'OCR backend is still starting…', 97);
+    }
+
+    let verdict = 'starting';
+    try {
+      const response = await run.client.get('/health', { timeout: BACKEND_HEALTH_TIMEOUT_MS });
+      verdict = evaluateHealth(response.data, run.instance);
+    } catch (error) {
+      // Not listening yet, or still importing its dependencies.
+    }
+    if (verdict === 'ready' && !run.exited) {
+      return;
+    }
+    if (verdict === 'foreign') {
+      throw backendStartError(
+        'foreign',
+        `A different server answered on the OCR backend's port ${run.port} (unexpected instance id); it was not used.`
+      );
+    }
+    await Promise.race([delay(BACKEND_READY_POLL_MS), run.exitPromise]);
+  }
+}
+
+// Ask a backend process to stop; optionally wait for it (escalating to SIGKILL).
+async function stopBackendProcess(run, { waitForExit = false } = {}) {
+  if (!run) {
+    return;
+  }
+  if (!run.exited) {
+    run.stopRequested = true;
+    appendMainLog('info', 'backend', 'Stopping backend process');
+    run.child.kill();
+  }
+  if (!waitForExit) {
+    return;
+  }
+  if (!(await settlesWithin(run.exitPromise, BACKEND_STOP_TIMEOUT_MS))) {
+    run.child.kill('SIGKILL');
+    await settlesWithin(run.exitPromise, BACKEND_STOP_TIMEOUT_MS);
+  }
+}
+
+// A port taken between picking and binding: the backend exits with code 98,
+// or another server answers on it first.
+function isPortConflict(error) {
+  return (error.kind === 'bind' && error.exitCode === BIND_ERROR_EXIT_CODE) || error.kind === 'foreign';
+}
+
+function throwIfQuitting() {
+  if (isQuitting) {
+    throw backendStartError('quitting', 'The app is quitting.');
+  }
+}
+
+// Launch the backend and wait until it is ready; a port conflict gets one
+// retry with a new port.
+async function launchBackend(spec, paths) {
+  setStartupStatus(
+    'backend-launch',
+    spec.isMock ? 'Launching mock backend service...' : 'Launching OCR backend service...',
+    96
+  );
+  for (let attempt = 1; ; attempt += 1) {
+    throwIfQuitting();
+    const run = await spawnBackendProcess(spec, paths);
+    backendRun = run;
+    try {
+      await waitForBackendReady(run);
+    } catch (error) {
+      await stopBackendProcess(run, { waitForExit: true });
+      if (isPortConflict(error) && attempt === 1 && !isQuitting) {
+        appendMainLog('warn', 'backend', `${error.message} Retrying on another port.`);
+        continue;
       }
-    };
+      throw error;
+    }
+    run.ready = true;
+    console.log('Python server is ready!');
+    setBackendState('ready', { message: 'OCR backend is ready' });
+    setStartupStatus('ready', 'Application is ready', 100, 'ready');
+    return;
+  }
+}
 
-    // Start checking after initial delay
-    setTimeout(checkWithRetry, 2000);
+/**
+ * Start the backend. The initial start also applies startup retention and
+ * prepares the launch (Python setup in packaged builds); a restart replaces
+ * the current process without either, with a new port, token and instance.
+ * Concurrent callers share one in-flight start.
+ */
+function startBackend({ initial }) {
+  if (backendStartPromise) {
+    return backendStartPromise;
+  }
+  backendStartPromise = (async () => {
+    const paths = getAppPaths();
+    if (initial) {
+      console.log('Starting Python OCR server...');
+      setStartupStatus('backend-init', 'Preparing backend startup...', 5);
+      runStartupRetention(paths);
+    } else {
+      setBackendState('restarting', { message: 'Restarting OCR backend...' });
+      await stopBackendProcess(backendRun, { waitForExit: true });
+    }
+    if (!backendLaunchSpec) {
+      backendLaunchSpec = await prepareBackendLaunch(paths);
+    }
+    // Setup can take minutes; do not launch into a quitting app.
+    throwIfQuitting();
+    await launchBackend(backendLaunchSpec, paths);
+  })()
+    .catch((error) => {
+      setBackendState('error', {
+        message: error.message,
+        code: error.exitCode ?? null,
+        stderrTail: error.stderrTail || ''
+      });
+      setStartupStatus('error', `Startup failed: ${error.message}`, 100, 'error');
+      throw error;
+    })
+    .finally(() => {
+      backendStartPromise = null;
+    });
+  return backendStartPromise;
+}
+
+function restartBackend() {
+  return startBackend({ initial: false });
+}
+
+// Bring back a backend that stopped after it was ready. A failed start is left
+// to the user (restartBackend), so reopening a window never re-runs a failing setup.
+function ensureBackendRunning() {
+  if (backendStartPromise || isQuitting || backendState.state !== 'exited') {
+    return;
+  }
+  restartBackend().catch((error) => {
+    console.error('Backend restart failed:', error);
   });
 }
 
-async function checkServerHealth() {
+// True while the backend loads the model, runs OCR or works through the queue.
+async function isBackendBusy() {
+  const client = getReadyBackendClient();
+  if (!client) {
+    return false;
+  }
   try {
-    const response = await axios.get(`${PYTHON_SERVER_URL}/health`, { timeout: 2000 });
-    return response.data.status === 'ok';
+    const [queue, progress] = await Promise.all([
+      client.get('/queue/status', { timeout: BACKEND_HEALTH_TIMEOUT_MS }),
+      client.get('/progress', { timeout: BACKEND_HEALTH_TIMEOUT_MS })
+    ]);
+    return Boolean(queue.data?.is_processing) || ['loading', 'processing'].includes(progress.data?.status);
   } catch (error) {
-    throw error;
+    return false;
   }
 }
 
-function stopPythonServer() {
-  if (pythonProcess) {
-    console.log('Stopping Python server...');
-    appendMainLog('info', 'backend', 'Stopping backend process');
-    pythonProcess.kill();
-    pythonProcess = null;
+// On Windows and Linux the app quits with its last window, which stops a
+// running OCR job or queue, so closing the window asks first while one runs.
+// (On macOS the app and its backend keep running without windows.) An explicit
+// quit does not ask.
+function confirmCloseWhileBusy(browserWindow) {
+  if (process.platform === 'darwin') {
+    return;
   }
+  let closeConfirmed = false;
+  let checking = false;
+  // Windows is shutting down or logging off: never hold the window open.
+  browserWindow.on('session-end', () => {
+    closeConfirmed = true;
+  });
+  browserWindow.on('close', (event) => {
+    if (closeConfirmed || isQuitting) {
+      return;
+    }
+    event.preventDefault();
+    if (checking) {
+      return;
+    }
+    checking = true;
+    (async () => {
+      if (await isBackendBusy() && !browserWindow.isDestroyed()) {
+        const { response } = await dialog.showMessageBox(browserWindow, {
+          type: 'warning',
+          title: 'OCR Still Running',
+          message: 'OCR is still running',
+          detail: 'Closing the window quits the app and stops the current OCR job or queue.',
+          buttons: ['Quit', 'Cancel'],
+          defaultId: 1,
+          cancelId: 1,
+          noLink: true
+        });
+        return response === 0;
+      }
+      return true;
+    })()
+      .catch(() => true)
+      .then((proceed) => {
+        checking = false;
+        if (proceed && !browserWindow.isDestroyed()) {
+          closeConfirmed = true;
+          browserWindow.close();
+        }
+      });
+  });
+}
+
+function showStartupError(error) {
+  const detail = [error.message];
+  if (error.stage === 'setup') {
+    detail.push('', 'Ensure internet access is available for first-run dependency setup and try again.');
+  } else if (error.stderrTail) {
+    detail.push('', 'Last backend output:', error.stderrTail);
+  }
+  detail.push('', 'The app will remain open so you can review setup status.');
+  const options = {
+    type: 'error',
+    title: 'Startup Error',
+    message: 'Failed to start the OCR backend',
+    detail: detail.join('\n'),
+    buttons: ['OK']
+  };
+  // Not showErrorBox: that blocks the main process until it is dismissed.
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options)).catch(() => {});
 }
 
 function parseMarkdownImageNames(markdownText) {
@@ -1009,7 +1413,50 @@ function parseMarkdownImageNames(markdownText) {
   return Array.from(imageNames);
 }
 
+function rememberDocumentNames(filePaths) {
+  for (const filePath of filePaths) {
+    if (typeof filePath === 'string' && filePath) {
+      sessionDocumentNames.add(path.basename(filePath));
+    }
+  }
+}
+
+// Tell the user what the bundle holds before anything is written.
+// Resolves { includeLogs } or null when the user cancels.
+async function confirmDiagnosticsExport() {
+  const options = {
+    type: 'info',
+    title: 'Export Diagnostics',
+    message: 'Save a diagnostics bundle?',
+    detail: [
+      'The ZIP file contains:',
+      '• diagnostics.json: app and system versions, startup and backend state, data folder locations, ' +
+        'setup and disk-space checks, retention settings, and the backend\'s model, cache and queue status.',
+      '• main-logs.json and backend-logs.txt: recent app and backend log lines (only with "Include recent logs").',
+      '',
+      'Your home folder is shown as ~ and document file names are replaced by anonymous IDs. ' +
+        'OCR text and page images are not included.'
+    ].join('\n'),
+    buttons: ['Save…', 'Cancel'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true,
+    checkboxLabel: 'Include recent logs',
+    checkboxChecked: true
+  };
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  const { response, checkboxChecked } = parent
+    ? await dialog.showMessageBox(parent, options)
+    : await dialog.showMessageBox(options);
+  return response === 0 ? { includeLogs: checkboxChecked } : null;
+}
+
 async function exportDiagnosticsBundle() {
+  const choice = await confirmDiagnosticsExport();
+  if (!choice) {
+    return { success: false, canceled: true };
+  }
+
   const paths = getAppPaths();
   const preflight = buildPreflightReport(paths);
   const retention = loadRetentionPolicy();
@@ -1018,12 +1465,17 @@ async function exportDiagnosticsBundle() {
   let backendDiagnostics = null;
   let backendError = null;
   try {
-    const response = await axios.get(`${PYTHON_SERVER_URL}/diagnostics`, { timeout: 8000 });
+    const response = await getBackendClient().get('/diagnostics', { timeout: 8000 });
     backendDiagnostics = response.data;
   } catch (error) {
     backendError = error.message;
   }
 
+  const redactor = createRedactor({
+    homeDir: os.homedir(),
+    fileNames: [...sessionDocumentNames, ...collectFileNames(backendDiagnostics)],
+    secrets: backendRun ? [backendRun.token] : []
+  });
   const diagnostics = {
     capturedAt: formatLocalTimestamp(),
     timezone: getLocalTimezone(),
@@ -1037,6 +1489,7 @@ async function exportDiagnosticsBundle() {
       arch: process.arch
     },
     startupStatus,
+    backendState,
     paths: {
       userData: app.getPath('userData'),
       dataRoot: paths.dataRoot,
@@ -1047,7 +1500,8 @@ async function exportDiagnosticsBundle() {
     setupMarker,
     preflight,
     retention,
-    backendDiagnostics,
+    logsIncluded: choice.includeLogs,
+    backendDiagnostics: sanitizeBackendDiagnostics(backendDiagnostics),
     backendDiagnosticsError: backendError
   };
 
@@ -1064,10 +1518,14 @@ async function exportDiagnosticsBundle() {
 
   const zip = new JSZip();
   const zipEntryDate = getZipEntryLocalDate();
-  zip.file('diagnostics.json', JSON.stringify(diagnostics, null, 2), { date: zipEntryDate });
-  zip.file('main-logs.json', JSON.stringify(getMainLogTail(600), null, 2), { date: zipEntryDate });
-  if (backendDiagnostics && Array.isArray(backendDiagnostics.logs_tail)) {
-    zip.file('backend-logs.txt', backendDiagnostics.logs_tail.join(os.EOL), { date: zipEntryDate });
+  zip.file('diagnostics.json', JSON.stringify(redactor.value(diagnostics), null, 2), { date: zipEntryDate });
+  if (choice.includeLogs) {
+    const mainLogs = getMainLogTail(600).map((entry) => ({ ...entry, message: redactor.text(entry.message) }));
+    zip.file('main-logs.json', JSON.stringify(mainLogs, null, 2), { date: zipEntryDate });
+    if (backendDiagnostics && Array.isArray(backendDiagnostics.logs_tail)) {
+      const backendLogs = backendDiagnostics.logs_tail.map((line) => redactor.text(line));
+      zip.file('backend-logs.txt', backendLogs.join(os.EOL), { date: zipEntryDate });
+    }
   }
 
   const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
@@ -1122,6 +1580,7 @@ async function saveSearchablePdf({ sourcePdfPath, pageLabels }) {
     return { success: false, canceled: true };
   }
 
+  rememberDocumentNames([sourcePdfPath]);
   const FormData = require('form-data');
   const formData = new FormData();
   formData.append('pdf', fs.readFileSync(sourcePdfPath), {
@@ -1132,7 +1591,7 @@ async function saveSearchablePdf({ sourcePdfPath, pageLabels }) {
     formData.append('page_labels_json', JSON.stringify(pageLabels));
   }
 
-  const response = await axios.post(`${PYTHON_SERVER_URL}/searchable_pdf`, formData, {
+  const response = await getBackendClient().post('/searchable_pdf', formData, {
     headers: formData.getHeaders(),
     maxContentLength: Infinity,
     maxBodyLength: Infinity,
@@ -1147,7 +1606,7 @@ async function saveSearchablePdf({ sourcePdfPath, pageLabels }) {
 // IPC Handlers
 ipcMain.handle('check-server-status', async () => {
   try {
-    const response = await axios.get(`${PYTHON_SERVER_URL}/health`, { timeout: 2000 });
+    const response = await getBackendClient().get('/health', { timeout: 2000 });
     return { success: true, data: response.data };
   } catch (error) {
     return { success: false, error: error.message };
@@ -1156,9 +1615,34 @@ ipcMain.handle('check-server-status', async () => {
 
 ipcMain.handle('get-startup-status', async () => startupStatus);
 
+ipcMain.handle('get-backend-state', async () => backendState);
+
+ipcMain.handle('restart-backend', async () => {
+  try {
+    await restartBackend();
+    return { success: true, data: backendState };
+  } catch (error) {
+    return { success: false, error: error.message, data: backendState };
+  }
+});
+
+// The renderer's only view of /progress (it never talks to the backend itself).
+ipcMain.handle('get-progress', async () => {
+  try {
+    const response = await getBackendClient().get('/progress', { timeout: BACKEND_HEALTH_TIMEOUT_MS });
+    const data = response.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { status: 'unavailable', error: 'Unexpected progress response from the OCR backend' };
+    }
+    return data;
+  } catch (error) {
+    return { status: 'unavailable', error: error.message };
+  }
+});
+
 ipcMain.handle('load-model', async () => {
   try {
-    const response = await axios.post(`${PYTHON_SERVER_URL}/load_model`);
+    const response = await getBackendClient().post('/load_model');
     return { success: true, data: response.data };
   } catch (error) {
     return { success: false, error: error.message };
@@ -1167,7 +1651,7 @@ ipcMain.handle('load-model', async () => {
 
 ipcMain.handle('get-model-info', async () => {
   try {
-    const response = await axios.get(`${PYTHON_SERVER_URL}/model_info`);
+    const response = await getBackendClient().get('/model_info');
     return { success: true, data: response.data };
   } catch (error) {
     return { success: false, error: error.message };
@@ -1249,6 +1733,7 @@ ipcMain.handle('perform-ocr', async (event, {
   pdfPageRange
 }) => {
   try {
+    rememberDocumentNames([imagePath]);
     const FormData = require('form-data');
     const formData = new FormData();
 
@@ -1267,7 +1752,7 @@ ipcMain.handle('perform-ocr', async (event, {
       formData.append('pdf_page_range', String(pdfPageRange));
     }
 
-    const response = await axios.post(`${PYTHON_SERVER_URL}/ocr`, formData, {
+    const response = await getBackendClient().post('/ocr', formData, {
       headers: formData.getHeaders(),
       maxContentLength: Infinity,
       maxBodyLength: Infinity
@@ -1293,6 +1778,7 @@ ipcMain.handle('add-to-queue', async (event, {
   pdfPageRange
 }) => {
   try {
+    rememberDocumentNames(filePaths);
     const FormData = require('form-data');
     const formData = new FormData();
 
@@ -1313,7 +1799,7 @@ ipcMain.handle('add-to-queue', async (event, {
       formData.append('pdf_page_range', String(pdfPageRange));
     }
 
-    const response = await axios.post(`${PYTHON_SERVER_URL}/queue/add`, formData, {
+    const response = await getBackendClient().post('/queue/add', formData, {
       headers: formData.getHeaders(),
       maxContentLength: Infinity,
       maxBodyLength: Infinity
@@ -1331,7 +1817,7 @@ ipcMain.handle('add-to-queue', async (event, {
 
 ipcMain.handle('get-queue-status', async () => {
   try {
-    const response = await axios.get(`${PYTHON_SERVER_URL}/queue/status`);
+    const response = await getBackendClient().get('/queue/status');
     return { success: true, data: response.data };
   } catch (error) {
     return { success: false, error: error.message };
@@ -1340,7 +1826,7 @@ ipcMain.handle('get-queue-status', async () => {
 
 ipcMain.handle('process-queue', async () => {
   try {
-    const response = await axios.post(`${PYTHON_SERVER_URL}/queue/process`, {}, {
+    const response = await getBackendClient().post('/queue/process', {}, {
       timeout: 0 // No timeout for queue processing
     });
     return { success: true, data: response.data };
@@ -1355,7 +1841,7 @@ ipcMain.handle('process-queue', async () => {
 
 ipcMain.handle('clear-queue', async () => {
   try {
-    const response = await axios.post(`${PYTHON_SERVER_URL}/queue/clear`);
+    const response = await getBackendClient().post('/queue/clear');
     return { success: true, data: response.data };
   } catch (error) {
     return { success: false, error: error.message };
@@ -1364,7 +1850,7 @@ ipcMain.handle('clear-queue', async () => {
 
 ipcMain.handle('remove-from-queue', async (event, itemId) => {
   try {
-    const response = await axios.delete(`${PYTHON_SERVER_URL}/queue/remove/${itemId}`);
+    const response = await getBackendClient().delete(`/queue/remove/${encodeURIComponent(String(itemId))}`);
     return { success: true, data: response.data };
   } catch (error) {
     return { success: false, error: error.message };
@@ -1373,7 +1859,7 @@ ipcMain.handle('remove-from-queue', async (event, itemId) => {
 
 ipcMain.handle('pause-queue', async () => {
   try {
-    const response = await axios.post(`${PYTHON_SERVER_URL}/queue/pause`);
+    const response = await getBackendClient().post('/queue/pause');
     return { success: true, data: response.data };
   } catch (error) {
     return {
@@ -1385,7 +1871,7 @@ ipcMain.handle('pause-queue', async () => {
 
 ipcMain.handle('resume-queue', async () => {
   try {
-    const response = await axios.post(`${PYTHON_SERVER_URL}/queue/resume`);
+    const response = await getBackendClient().post('/queue/resume');
     return { success: true, data: response.data };
   } catch (error) {
     return {
@@ -1397,7 +1883,7 @@ ipcMain.handle('resume-queue', async () => {
 
 ipcMain.handle('cancel-queue', async () => {
   try {
-    const response = await axios.post(`${PYTHON_SERVER_URL}/queue/cancel`);
+    const response = await getBackendClient().post('/queue/cancel');
     return { success: true, data: response.data };
   } catch (error) {
     return {
@@ -1409,7 +1895,7 @@ ipcMain.handle('cancel-queue', async () => {
 
 ipcMain.handle('retry-failed-queue', async () => {
   try {
-    const response = await axios.post(`${PYTHON_SERVER_URL}/queue/retry_failed`);
+    const response = await getBackendClient().post('/queue/retry_failed');
     return { success: true, data: response.data };
   } catch (error) {
     return {
@@ -1489,34 +1975,36 @@ ipcMain.handle('apply-retention-cleanup', async () => {
 });
 
 // App lifecycle
+// Registered before 'ready' so a Dock click works even during first-run setup.
+app.on('activate', reopenMainWindow);
+
 app.whenReady().then(async () => {
+  configureDefaultSession();
   // Drop document pages cached by the previous session; window creation does not wait for it.
   void clearChromiumHttpCache('startup');
   createWindow();
 
   try {
-    await startPythonServer();
+    await startBackend({ initial: true });
   } catch (error) {
     console.error('Failed to start Python server:', error);
-    setStartupStatus('error', `Startup failed: ${error.message}`, 100, 'error');
-    dialog.showErrorBox(
-      'Startup Error',
-      `Failed to start Python server: ${error.message}\n\n` +
-      'Ensure internet access is available for first-run dependency setup and try again.\n' +
-      'The app will remain open so you can review setup status.'
-    );
+    if (!isQuitting) {
+      showStartupError(error);
+    }
   }
-
-  app.on('activate', function () {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
-  });
 });
 
 app.on('window-all-closed', function () {
-  stopPythonServer();
+  // On macOS the app stays alive without windows, and so does the backend with
+  // its loaded model and any running queue; 'activate' brings a window back.
   if (process.platform !== 'darwin') app.quit();
 });
 
 app.on('before-quit', () => {
-  stopPythonServer();
+  isQuitting = true;
+  const run = backendRun;
+  if (run) {
+    void stopBackendProcess(run);
+    removeDiscoveryFile(run.instance);
+  }
 });

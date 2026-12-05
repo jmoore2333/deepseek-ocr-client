@@ -132,9 +132,84 @@ let uiMode = 'advanced';
 const progressUpdateTimes = new WeakMap();
 let messageHideTimer = null;
 
-function isPdfPath(filePath) {
-    return api.extname(filePath || '') === '.pdf';
+// Path helpers for POSIX and Windows paths alike (the renderer has no Node 'path').
+function getBaseName(filePath) {
+    const trimmed = String(filePath || '').replace(/[\\/]+$/, '');
+    return trimmed.slice(Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')) + 1);
 }
+
+// Lower-cased extension including the dot; '' for dotfiles such as '.env'.
+function getExtension(filePath) {
+    const name = getBaseName(filePath);
+    const dot = name.lastIndexOf('.');
+    return dot > 0 && name !== '..' ? name.slice(dot).toLowerCase() : '';
+}
+
+function isPdfPath(filePath) {
+    return getExtension(filePath) === '.pdf';
+}
+
+// Backend progress via main; the renderer never talks to the backend directly.
+async function fetchProgress() {
+    const data = await api.getProgress();
+    if (!data || data.status === 'unavailable') {
+        throw new Error(data?.error || 'Progress is unavailable');
+    }
+    return data;
+}
+
+// Document-mode results are untrusted model output rendered as HTML (DeepSeek
+// emits HTML tables), so everything active is stripped before insertion.
+const MARKDOWN_SANITIZE_CONFIG = {
+    FORBID_TAGS: ['meta', 'base', 'link', 'style', 'iframe', 'frame', 'object', 'embed', 'form', 'input',
+        'button', 'textarea', 'select', 'svg', 'math'],
+    FORBID_ATTR: ['style', 'srcset', 'formaction', 'target']
+};
+const OUTPUT_IMAGE_SOURCE = /^images\/([^/\\?#]+)$/;
+
+// images/<name> -> the backend's output image through the ocr-backend: scheme.
+function toOutputImageUrl(source, cacheBuster) {
+    const match = OUTPUT_IMAGE_SOURCE.exec(source);
+    if (!match) {
+        return null;
+    }
+    let name;
+    try {
+        name = decodeURIComponent(match[1]);
+    } catch (error) {
+        return null;
+    }
+    if (!name || name === '.' || name === '..' || /[/\\]/.test(name)) {
+        return null;
+    }
+    return `ocr-backend://local/outputs/images/${encodeURIComponent(name)}?t=${cacheBuster}`;
+}
+
+function renderMarkdownInto(container, markdownText) {
+    const html = window.marked.parse(markdownText || '', { breaks: true });
+    const template = document.createElement('template');
+    template.innerHTML = window.DOMPurify.sanitize(html, MARKDOWN_SANITIZE_CONFIG);
+    const cacheBuster = Date.now();
+    for (const image of template.content.querySelectorAll('img')) {
+        const source = image.getAttribute('src') || '';
+        const outputUrl = toOutputImageUrl(source, cacheBuster);
+        if (outputUrl) {
+            image.setAttribute('src', outputUrl);
+        } else if (!/^data:image\//i.test(source)) {
+            image.remove();
+        }
+    }
+    container.replaceChildren(template.content);
+}
+
+// Links in results never navigate the app window.
+function blockResultLinkNavigation(event) {
+    if (event.target instanceof Element && event.target.closest('a[href], area[href]')) {
+        event.preventDefault();
+    }
+}
+resultsContent.addEventListener('click', blockResultLinkNavigation);
+resultsContent.addEventListener('auxclick', blockResultLinkNavigation);
 
 function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -197,8 +272,7 @@ async function waitForModelLoadCompletion(timeoutMs = 1200000, pollMs = 500) {
     while (Date.now() - startedAt < timeoutMs) {
         loopCount += 1;
         try {
-            const response = await fetch('http://127.0.0.1:5000/progress');
-            const data = await response.json();
+            const data = await fetchProgress();
 
             if (data.status === 'loading') {
                 lastPercent = Math.max(lastPercent, clampPercent(data.progress_percent));
@@ -626,7 +700,7 @@ async function loadImage(filePath) {
     currentImagePath = filePath;
     dropZone.classList.remove('is-drag-over');
     const isPdf = isPdfPath(filePath);
-    const fileName = api.basename(filePath);
+    const fileName = getBaseName(filePath);
 
     if (isPdf) {
         imagePreview.src = '';
@@ -1172,8 +1246,7 @@ async function performOCR() {
         // Poll for token count and raw token stream updates
         tokenPollInterval = setInterval(async () => {
             try {
-                const response = await fetch('http://127.0.0.1:5000/progress');
-                const data = await response.json();
+                const data = await fetchProgress();
 
                 if (data.status === 'loading') {
                     const percent = clampPercent(data.progress_percent || 0);
@@ -1197,7 +1270,7 @@ async function performOCR() {
 
                     // For PDFs, load the current rendered page image into the preview stage
                     if (isCurrentPdf && data.current_page_image) {
-                        const pageImageUrl = `http://127.0.0.1:5000/current_page_image?t=${Date.now()}`;
+                        const pageImageUrl = `ocr-backend://local/current_page_image?t=${Date.now()}`;
                         if (lastPdfPageUrl !== data.current_page_image) {
                             lastPdfPageUrl = data.current_page_image;
                             // New page - reset boxes and load the page image
@@ -1390,12 +1463,7 @@ function displayResults(result, promptType) {
 
     // Render markdown for document mode
     if (promptType === 'document') {
-        const cacheBuster = Date.now();
-        const renderedMarkdown = formattedResult.replace(
-            /!\[([^\]]*)\]\(images\/([^)]+)\)/g,
-            `![$1](http://127.0.0.1:5000/outputs/images/$2?t=${cacheBuster})`
-        );
-        resultsContent.innerHTML = api.renderMarkdown(renderedMarkdown);
+        renderMarkdownInto(resultsContent, formattedResult);
     } else {
         resultsContent.textContent = formattedResult;
     }
@@ -1763,9 +1831,8 @@ function startQueuePolling() {
             
             // Update progress status and preview for current file
             try {
-                const progressResult = await fetch('http://127.0.0.1:5000/progress');
-                const progressData = await progressResult.json();
-                
+                const progressData = await fetchProgress();
+
                 if (progressData.status === 'loading') {
                     // Model is being loaded
                     const percent = progressData.progress_percent || 0;

@@ -1,195 +1,22 @@
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
 const { test, expect } = require('@playwright/test');
-const { _electron: electron } = require('playwright');
+const {
+  buildLaunchArgs,
+  buildLaunchEnv,
+  createFixtures,
+  createIsolatedProfile,
+  invokeIpc,
+  launchApp,
+  removeDirQuietly,
+  removeIsolatedProfile,
+  runElectronUntilExit,
+  writeFileEnsuringDir
+} = require('./helpers');
 
-const APP_ROOT = path.resolve(__dirname, '..', '..');
 const MODEL_SENTINEL = 'model sentinel';
 const OUTPUT_SENTINEL = '# queue result sentinel';
 const LEGACY_QUEUE_RUN = 'queue_20260101_000000';
-
-// Inherited variables that could point the app or its backend at real data.
-const DATA_LOCATION_ENV_VARS = [
-  'DEEPSEEK_OCR_DATA_DIR',
-  'DEEPSEEK_OCR_CACHE_DIR',
-  'DEEPSEEK_OCR_MODEL_CACHE_DIR',
-  'HF_HOME',
-  'HF_HUB_CACHE',
-  'TRANSFORMERS_CACHE'
-];
-
-// Every app instance gets its own throwaway profile and data root, so a test
-// run can never read, migrate or delete the developer's real data.
-function createIsolatedProfile() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'deepseek-ocr-e2e-profile-'));
-  const userDataDir = path.join(root, 'user-data');
-  const dataDir = path.join(root, 'data');
-  fs.mkdirSync(userDataDir);
-  return { root, userDataDir, dataDir };
-}
-
-function removeIsolatedProfile(profile) {
-  try {
-    fs.rmSync(profile.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  } catch (error) {
-    console.warn(`Could not remove temporary profile ${profile.root}: ${error.message}`);
-  }
-}
-
-function buildLaunchArgs(userDataDir) {
-  const args = [APP_ROOT, `--user-data-dir=${userDataDir}`];
-  if (process.platform === 'linux') {
-    // CI runners can have sandbox restrictions that prevent Electron from booting.
-    args.push('--no-sandbox', '--disable-setuid-sandbox');
-  }
-  return args;
-}
-
-// dataDir === null launches without DEEPSEEK_OCR_DATA_DIR (platform default).
-function buildLaunchEnv(dataDir) {
-  const env = {
-    ...process.env,
-    DEEPSEEK_MOCK_BACKEND: '1',
-    ELECTRON_DISABLE_SECURITY_WARNINGS: 'true'
-  };
-  // Some CI environments leak this variable, which makes Electron exit as Node.
-  delete env.ELECTRON_RUN_AS_NODE;
-  for (const name of DATA_LOCATION_ENV_VARS) {
-    delete env[name];
-  }
-  if (dataDir) {
-    env.DEEPSEEK_OCR_DATA_DIR = dataDir;
-  }
-  return env;
-}
-
-async function launchApp({ userDataDir, dataDir }) {
-  const electronApp = await electron.launch({
-    args: buildLaunchArgs(userDataDir),
-    cwd: APP_ROOT,
-    env: buildLaunchEnv(dataDir)
-  });
-  try {
-    const window = await electronApp.firstWindow();
-    await waitForConnected(window);
-    return { electronApp, window };
-  } catch (error) {
-    await electronApp.close().catch(() => {});
-    throw error;
-  }
-}
-
-function createFixtures() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deepseek-ocr-e2e-'));
-  const imagePath = path.join(dir, 'sample.png');
-  const pdfPath = path.join(dir, 'sample.pdf');
-
-  // 1x1 transparent PNG
-  fs.writeFileSync(
-    imagePath,
-    Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFhQJ/lQ1xXwAAAABJRU5ErkJggg==',
-      'base64'
-    )
-  );
-
-  // Minimal valid PDF
-  const minimalPdf = [
-    '%PDF-1.1',
-    '1 0 obj',
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    'endobj',
-    '2 0 obj',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    'endobj',
-    '3 0 obj',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << >> >>',
-    'endobj',
-    '4 0 obj',
-    '<< /Length 44 >>',
-    'stream',
-    'BT /F1 12 Tf 72 120 Td (Mock PDF Fixture) Tj ET',
-    'endstream',
-    'endobj',
-    'xref',
-    '0 5',
-    '0000000000 65535 f ',
-    '0000000010 00000 n ',
-    '0000000060 00000 n ',
-    '0000000117 00000 n ',
-    '0000000222 00000 n ',
-    'trailer',
-    '<< /Root 1 0 R /Size 5 >>',
-    'startxref',
-    '315',
-    '%%EOF'
-  ].join('\n');
-  fs.writeFileSync(pdfPath, minimalPdf, 'utf-8');
-
-  return { dir, imagePath, pdfPath };
-}
-
-function removeDirQuietly(dirPath) {
-  try {
-    fs.rmSync(dirPath, { recursive: true, force: true });
-  } catch (error) {
-    // Best-effort cleanup only.
-  }
-}
-
-async function invokeIpc(window, channel, payload) {
-  const channelToMethod = {
-    'load-model': 'loadModel',
-    'perform-ocr': 'performOCR',
-    'add-to-queue': 'addToQueue',
-    'process-queue': 'processQueue',
-    'get-queue-status': 'getQueueStatus'
-  };
-  const methodName = channelToMethod[channel];
-  if (!methodName) {
-    throw new Error(`Unsupported channel in E2E helper: ${channel}`);
-  }
-
-  return window.evaluate(
-    async ({ apiMethod, channelPayload }) => {
-      if (!window.appAPI || typeof window.appAPI[apiMethod] !== 'function') {
-        throw new Error(`appAPI method not found: ${apiMethod}`);
-      }
-      return window.appAPI[apiMethod](channelPayload);
-    },
-    { apiMethod: methodName, channelPayload: payload }
-  );
-}
-
-async function waitForConnected(window) {
-  await expect
-    .poll(
-      async () =>
-        window.evaluate(async () => {
-          const startupStatus = await window.appAPI.getStartupStatus();
-          return {
-            state: startupStatus?.state || 'unknown',
-            message: startupStatus?.message || ''
-          };
-        }),
-      { timeout: 50000 }
-    )
-    .toMatchObject({ state: 'ready' });
-
-  // Best-effort status refresh to update renderer badges before UI interactions.
-  await window.evaluate(async () => {
-    try {
-      await Promise.race([
-        window.appAPI.checkServerStatus(),
-        new Promise((resolve) => setTimeout(resolve, 3000))
-      ]);
-    } catch (error) {
-      // Startup readiness is the source of truth for test setup.
-    }
-  });
-}
 
 test.describe('DeepSeek OCR Electron E2E', () => {
   let electronApp;
@@ -302,11 +129,6 @@ test.describe('DeepSeek OCR Electron E2E', () => {
   });
 });
 
-function writeFileEnsuringDir(filePath, content) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, content);
-}
-
 // The pre-2.1 layout: app data in <userData>/cache next to Chromium's HTTP cache
 // in <userData>/Cache/Cache_Data (one folder on case-insensitive file systems).
 function seedLegacyProfile(userDataDir) {
@@ -341,32 +163,6 @@ async function launchTwiceAndCheck({ profile, dataDir, check }) {
     }
     check();
   }
-}
-
-// For launches that must exit on their own; collects stdout and stderr.
-function runElectronUntilExit({ args, env }) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(require('electron'), args, {
-      cwd: APP_ROOT,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-    let output = '';
-    child.stdout.on('data', (chunk) => { output += chunk; });
-    child.stderr.on('data', (chunk) => { output += chunk; });
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error(`Electron did not exit within 30 s:\n${output}`));
-    }, 30000);
-    child.on('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.on('exit', (code, signal) => {
-      clearTimeout(timer);
-      resolve({ code, signal, output });
-    });
-  });
 }
 
 test.describe('Profile data root and single instance', () => {
