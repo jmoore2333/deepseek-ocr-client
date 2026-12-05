@@ -6,6 +6,20 @@ const os = require('os');
 const crypto = require('crypto');
 const axios = require('axios');
 const JSZip = require('jszip');
+const {
+  PYTHON_ENV_SETUP_MARKER,
+  SESSION_DATA_DIR_NAME,
+  getDataLayout,
+  getMockModeIsolationError,
+  migrateLegacyData,
+  resolveDataRoot
+} = require('./lib/data-root');
+const {
+  DEFAULT_RETENTION_POLICY,
+  applyRetentionPolicy,
+  getDirectorySize,
+  normalizeRetentionPolicy
+} = require('./lib/retention');
 
 let mainWindow;
 let pythonProcess;
@@ -24,12 +38,6 @@ const INPUT_MIME_TYPES = {
   '.pdf': 'application/pdf'
 };
 const RETENTION_POLICY_FILE = 'retention-policy.json';
-const DEFAULT_RETENTION_POLICY = {
-  outputRetentionDays: 30,
-  maxQueueRuns: 40,
-  downloadCacheRetentionDays: 30,
-  cleanupOnStartup: true
-};
 const PREFLIGHT_ESTIMATES = {
   pythonRuntimeBytes: 1600 * 1024 * 1024,
   dependencyBytes: 1800 * 1024 * 1024,
@@ -86,6 +94,89 @@ function appendMainLog(level, source, message) {
 function getMainLogTail(limit = 300) {
   return mainLogBuffer.slice(Math.max(0, mainLogBuffer.length - limit));
 }
+
+function logDataRoot(level, message) {
+  const line = `[data-root] ${message}`;
+  if (level === 'error') {
+    console.error(line);
+  } else if (level === 'warn') {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+  appendMainLog(level, 'data-root', message);
+}
+
+function focusMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (app.isReady()) {
+      createWindow();
+    }
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  if (process.platform === 'darwin') {
+    app.focus({ steal: true });
+  }
+  mainWindow.focus();
+}
+
+/**
+ * Process bootstrap. Runs at module load, before 'ready' and before anything
+ * touches a session, in this order:
+ *   1. refuse mock-backend (test) runs that are not isolated from the real
+ *      profile, before the lock touches or signals that profile;
+ *   2. move Chromium's session data to <userData>/electron-session, also in a
+ *      second instance that is about to quit: Chromium 120 deletes every
+ *      sibling of Cache/Cache_Data when it creates the network context, and
+ *      <userData>/cache (= Cache on case-insensitive file systems) used to hold
+ *      the model and all OCR outputs;
+ *   3. single-instance lock, so a second instance never moves data or
+ *      rebuilds Python under a running first instance;
+ *   4. resolve the data root and migrate legacy data into it.
+ * Returns the data root, or null when this process must not continue.
+ */
+function bootstrapProcess() {
+  const userDataPath = app.getPath('userData');
+  const resolvedDataRoot = resolveDataRoot({ userDataPath });
+
+  const isolationError = getMockModeIsolationError({
+    env: process.env,
+    hasUserDataDirSwitch: app.commandLine.hasSwitch('user-data-dir'),
+    userDataPath,
+    dataRoot: resolvedDataRoot
+  });
+  if (isolationError) {
+    console.error(`[startup] ${isolationError}`);
+    app.exit(1);
+    return null;
+  }
+
+  app.setPath('sessionData', path.join(userDataPath, SESSION_DATA_DIR_NAME));
+
+  if (!app.requestSingleInstanceLock()) {
+    app.quit();
+    return null;
+  }
+  app.on('second-instance', focusMainWindow);
+
+  try {
+    migrateLegacyData({ userDataPath, dataRoot: resolvedDataRoot, log: logDataRoot });
+  } catch (error) {
+    logDataRoot('error', `Data root migration failed: ${error.message}`);
+  }
+  return resolvedDataRoot;
+}
+
+const dataRoot = bootstrapProcess();
+if (!dataRoot) {
+  // Not isolated, or another instance owns this profile: register nothing else.
+  return;
+}
+
 let startupStatus = {
   phase: 'booting',
   message: 'Starting application...',
@@ -127,10 +218,7 @@ function getMimeTypeForFile(filePath) {
 
 function getAppPaths() {
   const runtimeRoot = app.isPackaged ? process.resourcesPath : __dirname;
-  const userDataRoot = app.getPath('userData');
-  const pythonEnvRoot = path.join(userDataRoot, 'python_env');
-  const cacheRoot = path.join(userDataRoot, 'cache');
-  const modelCacheDir = path.join(cacheRoot, 'models');
+  const { pythonEnvRoot, modelCacheDir, outputsDir } = getDataLayout(dataRoot);
 
   const venvDir = path.join(pythonEnvRoot, 'venv');
 
@@ -140,15 +228,16 @@ function getAppPaths() {
     mockBackendScript: path.join(runtimeRoot, 'tests', 'e2e', 'mock_backend.js'),
     uvBinary: path.join(runtimeRoot, 'runtime', process.platform === 'win32' ? 'uv.exe' : 'uv'),
     requirementsFile: path.join(runtimeRoot, 'requirements.txt'),
+    dataRoot,
     pythonEnvRoot,
     pythonInstallDir: path.join(pythonEnvRoot, 'python'),
     venvDir,
     venvPython: getVenvPythonPath(venvDir),
-    setupMarkerPath: path.join(pythonEnvRoot, '.setup-complete.json'),
+    setupMarkerPath: path.join(pythonEnvRoot, PYTHON_ENV_SETUP_MARKER),
     uvCacheDir: path.join(pythonEnvRoot, 'uv-cache'),
     pipCacheDir: path.join(pythonEnvRoot, 'pip-cache'),
-    cacheRoot,
-    modelCacheDir
+    modelCacheDir,
+    outputsDir
   };
 }
 
@@ -172,44 +261,6 @@ function writeJsonFile(filePath, value) {
   fs.writeFileSync(filePath, JSON.stringify(value, null, 2), 'utf-8');
 }
 
-function safeNumber(value, fallback, min = Number.MIN_SAFE_INTEGER, max = Number.MAX_SAFE_INTEGER) {
-  const numeric = Number.parseInt(value, 10);
-  if (!Number.isFinite(numeric)) {
-    return fallback;
-  }
-  return Math.max(min, Math.min(max, numeric));
-}
-
-function getDirectorySize(dirPath) {
-  let total = 0;
-  if (!fs.existsSync(dirPath)) {
-    return total;
-  }
-  const stack = [dirPath];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    let entries = [];
-    try {
-      entries = fs.readdirSync(current, { withFileTypes: true });
-    } catch (error) {
-      continue;
-    }
-    for (const entry of entries) {
-      const fullPath = path.join(current, entry.name);
-      try {
-        if (entry.isDirectory()) {
-          stack.push(fullPath);
-        } else if (entry.isFile()) {
-          total += fs.statSync(fullPath).size;
-        }
-      } catch (error) {
-        // Best effort: ignore transient files.
-      }
-    }
-  }
-  return total;
-}
-
 function statDiskFreeBytes(targetPath) {
   try {
     const statfs = fs.statfsSync(targetPath);
@@ -221,22 +272,6 @@ function statDiskFreeBytes(targetPath) {
 
 function getRetentionPolicyPath() {
   return path.join(app.getPath('userData'), RETENTION_POLICY_FILE);
-}
-
-function normalizeRetentionPolicy(input = {}) {
-  return {
-    outputRetentionDays: safeNumber(input.outputRetentionDays, DEFAULT_RETENTION_POLICY.outputRetentionDays, 0, 3650),
-    maxQueueRuns: safeNumber(input.maxQueueRuns, DEFAULT_RETENTION_POLICY.maxQueueRuns, 1, 1000),
-    downloadCacheRetentionDays: safeNumber(
-      input.downloadCacheRetentionDays,
-      DEFAULT_RETENTION_POLICY.downloadCacheRetentionDays,
-      0,
-      3650
-    ),
-    cleanupOnStartup: input.cleanupOnStartup !== undefined
-      ? Boolean(input.cleanupOnStartup)
-      : DEFAULT_RETENTION_POLICY.cleanupOnStartup
-  };
 }
 
 function loadRetentionPolicy() {
@@ -253,124 +288,26 @@ function saveRetentionPolicy(policy) {
   return normalized;
 }
 
-function cleanupFilesOlderThan(rootPath, cutoffMs) {
-  let removedFiles = 0;
-  let removedBytes = 0;
-  if (!fs.existsSync(rootPath)) {
-    return { removedFiles, removedBytes };
-  }
-
-  const walk = (dirPath) => {
-    let entries = [];
-    try {
-      entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    } catch (error) {
-      return;
-    }
-
-    for (const entry of entries) {
-      const fullPath = path.join(dirPath, entry.name);
-      if (entry.isDirectory()) {
-        walk(fullPath);
-        try {
-          const remaining = fs.readdirSync(fullPath);
-          if (remaining.length === 0) {
-            fs.rmdirSync(fullPath);
-          }
-        } catch (error) {
-          // Ignore non-empty or inaccessible directories.
-        }
-      } else if (entry.isFile()) {
-        try {
-          const stat = fs.statSync(fullPath);
-          if (stat.mtimeMs < cutoffMs) {
-            removedBytes += stat.size;
-            removedFiles += 1;
-            fs.rmSync(fullPath, { force: true });
-          }
-        } catch (error) {
-          // Ignore files that disappear during cleanup.
-        }
-      }
-    }
-  };
-
-  walk(rootPath);
-  return { removedFiles, removedBytes };
-}
-
-function applyRetentionPolicy(paths, policyInput) {
-  const policy = normalizeRetentionPolicy(policyInput || loadRetentionPolicy());
-  const nowMs = Date.now();
+function runRetentionCleanup(paths, policy) {
   const report = {
-    policy,
-    removedQueueRuns: 0,
-    removedQueueBytes: 0,
-    removedCacheFiles: 0,
-    removedCacheBytes: 0,
+    ...applyRetentionPolicy(paths.outputsDir, policy),
     scannedAt: formatLocalTimestamp()
   };
-
-  const outputsRoot = path.join(paths.cacheRoot, 'outputs');
-  if (fs.existsSync(outputsRoot)) {
-    let queueDirs = [];
-    try {
-      queueDirs = fs.readdirSync(outputsRoot, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() && entry.name.startsWith('queue_'))
-        .map((entry) => {
-          const fullPath = path.join(outputsRoot, entry.name);
-          const stat = fs.statSync(fullPath);
-          return { name: entry.name, fullPath, mtimeMs: stat.mtimeMs };
-        });
-    } catch (error) {
-      queueDirs = [];
-    }
-
-    if (policy.outputRetentionDays > 0) {
-      const cutoffMs = nowMs - (policy.outputRetentionDays * 24 * 60 * 60 * 1000);
-      for (const dir of queueDirs.filter((entry) => entry.mtimeMs < cutoffMs)) {
-        const removedSize = getDirectorySize(dir.fullPath);
-        fs.rmSync(dir.fullPath, { recursive: true, force: true });
-        report.removedQueueRuns += 1;
-        report.removedQueueBytes += removedSize;
-      }
-    }
-
-    if (policy.maxQueueRuns > 0) {
-      let activeQueueDirs = [];
-      try {
-        activeQueueDirs = fs.readdirSync(outputsRoot, { withFileTypes: true })
-          .filter((entry) => entry.isDirectory() && entry.name.startsWith('queue_'))
-          .map((entry) => {
-            const fullPath = path.join(outputsRoot, entry.name);
-            const stat = fs.statSync(fullPath);
-            return { name: entry.name, fullPath, mtimeMs: stat.mtimeMs };
-          })
-          .sort((a, b) => b.mtimeMs - a.mtimeMs);
-      } catch (error) {
-        activeQueueDirs = [];
-      }
-
-      const stale = activeQueueDirs.slice(policy.maxQueueRuns);
-      for (const dir of stale) {
-        const removedSize = getDirectorySize(dir.fullPath);
-        fs.rmSync(dir.fullPath, { recursive: true, force: true });
-        report.removedQueueRuns += 1;
-        report.removedQueueBytes += removedSize;
-      }
-    }
-  }
-
-  if (policy.downloadCacheRetentionDays > 0) {
-    const cutoffMs = nowMs - (policy.downloadCacheRetentionDays * 24 * 60 * 60 * 1000);
-    const uvCleanup = cleanupFilesOlderThan(paths.uvCacheDir, cutoffMs);
-    const pipCleanup = cleanupFilesOlderThan(paths.pipCacheDir, cutoffMs);
-    report.removedCacheFiles = uvCleanup.removedFiles + pipCleanup.removedFiles;
-    report.removedCacheBytes = uvCleanup.removedBytes + pipCleanup.removedBytes;
-  }
-
   appendMainLog('info', 'retention', `Applied retention policy: ${JSON.stringify(report)}`);
   return report;
+}
+
+// Chromium's HTTP cache keeps every page image and /progress body the window
+// fetched from the backend; retention never covered it. Returns true on success.
+async function clearChromiumHttpCache(reason) {
+  try {
+    await session.defaultSession.clearCache();
+    appendMainLog('info', 'retention', `Cleared Chromium HTTP cache (${reason})`);
+    return true;
+  } catch (error) {
+    appendMainLog('warn', 'retention', `Could not clear Chromium HTTP cache (${reason}): ${error.message}`);
+    return false;
+  }
 }
 
 function buildPreflightReport(paths) {
@@ -379,7 +316,7 @@ function buildPreflightReport(paths) {
   const pythonEnvBytes = getDirectorySize(paths.pythonEnvRoot);
   const modelCacheBytes = getDirectorySize(paths.modelCacheDir);
   const modelLikelyPresent = modelCacheBytes > (800 * 1024 * 1024);
-  const freeBytes = statDiskFreeBytes(app.getPath('userData'));
+  const freeBytes = statDiskFreeBytes(paths.dataRoot);
 
   const pythonSetupBytes = PREFLIGHT_ESTIMATES.pythonRuntimeBytes + PREFLIGHT_ESTIMATES.dependencyBytes;
   const expectedDownloadBytes = (hasManagedEnv ? 0 : pythonSetupBytes) + (modelLikelyPresent ? 0 : PREFLIGHT_ESTIMATES.modelBytes);
@@ -867,7 +804,7 @@ async function startPythonServer() {
     const retentionPolicy = loadRetentionPolicy();
     if (retentionPolicy.cleanupOnStartup) {
       setStartupStatus('cleanup', 'Applying cache retention policy...', 8);
-      const cleanupReport = applyRetentionPolicy(paths, retentionPolicy);
+      const cleanupReport = runRetentionCleanup(paths, retentionPolicy);
       console.log(`[cleanup] Removed ${cleanupReport.removedQueueRuns} queue runs`);
     }
   } catch (error) {
@@ -922,7 +859,7 @@ async function startPythonServer() {
     console.log(`[backend] Runtime hardware target: ${runtimeGpuTarget.displayName}`);
 
     ensureDirectory(paths.pythonEnvRoot);
-    ensureDirectory(paths.cacheRoot);
+    ensureDirectory(paths.dataRoot);
     ensureDirectory(paths.modelCacheDir);
 
     backendCommand = pythonExecutable;
@@ -934,7 +871,8 @@ async function startPythonServer() {
       ...process.env,
       ...linuxCudaAllocatorEnv,
       PYTHONUNBUFFERED: '1',
-      DEEPSEEK_OCR_CACHE_DIR: paths.cacheRoot,
+      // The backend derives <dir>/outputs from this (and <dir>/models unless overridden below).
+      DEEPSEEK_OCR_CACHE_DIR: paths.dataRoot,
       DEEPSEEK_OCR_MODEL_CACHE_DIR: paths.modelCacheDir,
       DEEPSEEK_OCR_GPU_TARGET: runtimeGpuTarget.id,
       HF_HOME: paths.modelCacheDir,
@@ -1101,9 +1039,10 @@ async function exportDiagnosticsBundle() {
     startupStatus,
     paths: {
       userData: app.getPath('userData'),
+      dataRoot: paths.dataRoot,
       pythonEnvRoot: paths.pythonEnvRoot,
-      cacheRoot: paths.cacheRoot,
-      modelCacheDir: paths.modelCacheDir
+      modelCacheDir: paths.modelCacheDir,
+      outputsDir: paths.outputsDir
     },
     setupMarker,
     preflight,
@@ -1138,9 +1077,7 @@ async function exportDiagnosticsBundle() {
 }
 
 async function saveDocumentZip(markdownText) {
-  const paths = getAppPaths();
-  const outputsDir = path.join(paths.cacheRoot, 'outputs');
-  const imagesDir = path.join(outputsDir, 'images');
+  const imagesDir = path.join(getAppPaths().outputsDir, 'images');
   const zip = new JSZip();
   const zipEntryDate = getZipEntryLocalDate();
   zip.file('output.md', markdownText || '', { date: zipEntryDate });
@@ -1543,7 +1480,8 @@ ipcMain.handle('apply-retention-cleanup', async () => {
   try {
     const paths = getAppPaths();
     const policy = loadRetentionPolicy();
-    const report = applyRetentionPolicy(paths, policy);
+    const report = runRetentionCleanup(paths, policy);
+    report.chromiumCacheCleared = await clearChromiumHttpCache('retention cleanup');
     return { success: true, data: report };
   } catch (error) {
     return { success: false, error: error.message };
@@ -1552,6 +1490,8 @@ ipcMain.handle('apply-retention-cleanup', async () => {
 
 // App lifecycle
 app.whenReady().then(async () => {
+  // Drop document pages cached by the previous session; window creation does not wait for it.
+  void clearChromiumHttpCache('startup');
   createWindow();
 
   try {

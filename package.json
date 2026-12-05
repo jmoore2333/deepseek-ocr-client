@@ -6,6 +6,7 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",
+    "test:unit": "node --test tests/unit/",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
     "test:build:smoke": "node ./scripts/test-build-smoke.js",
@@ -42,6 +43,7 @@
     "files": [
       "index.html",
       "main.js",
+      "lib/**/*",
       "preload.js",
       "renderer.js",
       "styles.css",
