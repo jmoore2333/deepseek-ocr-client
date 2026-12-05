@@ -5,6 +5,7 @@ Handles model loading, caching, and OCR inference
 """
 import os
 import sys
+import ast
 import hmac
 import ipaddress
 import logging
@@ -939,6 +940,55 @@ def run_model_infer(**kwargs):
     return run_model_infer_torch(**kwargs)
 
 
+# ---------------------------------------------------------------------------
+# Remote-code eval() guard
+# ---------------------------------------------------------------------------
+# DeepSeek-OCR's remote code calls eval() on decoded model output when
+# infer(save_results=True) post-processes grounding boxes
+# (extract_coordinates_and_label) and 'line_type' geometry, so text in a
+# document could execute code. A module-level `eval` global shadows the
+# builtin for every function defined in that module, which turns both call
+# sites into literal-only parsing.
+# ---------------------------------------------------------------------------
+
+
+class _UnparsedLiteral(dict):
+    """Empty stand-in for model output that is not a plain Python literal.
+
+    It iterates as empty and answers any key with itself, so the upstream
+    post-processing (`value['Line']['line']`, `for box in value`) draws
+    nothing instead of raising and failing the whole OCR request.
+    """
+
+    def __missing__(self, key):
+        return self
+
+
+def _literal_only_eval(source, *_args, **_kwargs):
+    text = str(source).strip()
+    try:
+        return ast.literal_eval(text)
+    except Exception:  # Any parse failure must leave the OCR result intact.
+        logger.warning("Ignored non-literal model output during post-processing (%d chars)", len(text))
+        return _UnparsedLiteral()
+
+
+def disable_remote_code_eval(model_obj):
+    """Make eval() in the model's remote modeling module parse literals only.
+
+    Must run before torch.compile wraps the model; `_orig_mod` is unwrapped
+    anyway. Raises if the module cannot be found, so the model is never used
+    unguarded.
+    """
+    target = getattr(model_obj, '_orig_mod', model_obj)
+    module_name = type(target).__module__
+    module = sys.modules.get(module_name)
+    if module is None:
+        raise RuntimeError(f'Cannot guard model code: module {module_name!r} is not loaded')
+    module.eval = _literal_only_eval
+    logger.info("Restricted eval() in %s to Python literals", module_name)
+
+
 def load_model_background_mlx():
     """Load MLX model/processor for Apple Silicon."""
     global model, tokenizer, device, dtype
@@ -1067,6 +1117,13 @@ def load_model_background():
         # Stop download monitor and wait for it to finish
         download_monitor_active[0] = False
         monitor_thread.join(timeout=5)  # Wait up to 5 seconds for thread to finish
+
+        # Before torch.compile wraps the model: never let remote code eval() model output.
+        try:
+            disable_remote_code_eval(model)
+        except Exception:
+            model = None
+            raise
 
         # Set to eval mode (80% progress)
         update_progress('loading', 'gpu', 'Moving model to GPU...', 80)
