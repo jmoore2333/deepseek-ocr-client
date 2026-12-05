@@ -6,10 +6,13 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",
+    "test:unit": "node --test tests/unit/",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
     "test:build:smoke": "node ./scripts/test-build-smoke.js",
     "test:dist:host": "node ./scripts/test-dist-host.js",
+    "vendor:update": "node ./scripts/update-vendor.js",
+    "vendor:check": "node ./scripts/update-vendor.js --check",
     "dist:win": "electron-builder --win nsis",
     "dist:mac": "electron-builder --mac dmg",
     "dist:linux": "electron-builder --linux AppImage deb",
@@ -25,15 +28,16 @@
   "license": "MIT",
   "devDependencies": {
     "@playwright/test": "^1.51.1",
+    "dompurify": "^3.5.1",
     "electron": "^28.0.0",
     "electron-builder": "^24.13.3",
+    "marked": "^12.0.2",
     "playwright": "^1.51.1"
   },
   "dependencies": {
     "axios": "^1.6.0",
     "form-data": "^4.0.0",
-    "jszip": "^3.10.1",
-    "marked": "^12.0.2"
+    "jszip": "^3.10.1"
   },
   "build": {
     "appId": "com.jmoore.deepseekocrclient",
@@ -42,9 +46,11 @@
     "files": [
       "index.html",
       "main.js",
+      "lib/**/*",
       "preload.js",
       "renderer.js",
       "styles.css",
+      "vendor/**/*",
       "package.json",
       "assets/**/*"
     ],
