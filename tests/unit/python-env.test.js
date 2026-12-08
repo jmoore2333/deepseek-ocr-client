@@ -11,6 +11,7 @@ const {
   acquireSetupLock,
   buildVenvWithSwap,
   findStandalonePython,
+  readInstalledVersions,
   readVenvHome,
   recoverInterruptedSwap,
   removeLegacyPythonEnv,
@@ -201,4 +202,81 @@ test('acquireSetupLock is exclusive per live process and taken over from a dead 
   takeover.release();
   assert.equal(fs.existsSync(lockPath), false);
   again.release();
+});
+
+function busyRename(failures, code = 'EBUSY') {
+  const calls = [];
+  const renameSync = (from, to) => {
+    calls.push([path.basename(from), path.basename(to)]);
+    if (failures(from, to, calls.length)) {
+      throw Object.assign(new Error(`${code}: resource busy or locked, rename '${from}'`), { code });
+    }
+    fs.renameSync(from, to);
+  };
+  return { renameSync, calls };
+}
+
+async function buildNewVenv(venvDir, options) {
+  return buildVenvWithSwap({
+    venvDir,
+    build: async (staging) => makeFakeVenv(staging, 'new'),
+    verify: async () => ({ ok: true }),
+    retryDelaysMs: [1, 1, 1],
+    ...options
+  });
+}
+
+test('buildVenvWithSwap retries a rename that Windows refuses for a moment', async (t) => {
+  const venvDir = path.join(tempDir(t), 'venv');
+  makeFakeVenv(venvDir, 'old');
+  // An antivirus scan holds the old venv for the first two attempts.
+  const { renameSync, calls } = busyRename((from, to, count) => to.endsWith('venv.old') && count <= 2);
+  await buildNewVenv(venvDir, { platform: 'win32', renameSync });
+  assert.equal(fs.readFileSync(path.join(venvDir, 'bin', 'python'), 'utf-8'), 'new');
+  assert.deepEqual(calls.map(([, to]) => to), ['venv.old', 'venv.old', 'venv.old', 'venv']);
+  assert.equal(fs.existsSync(`${venvDir}.old`), false);
+});
+
+test('buildVenvWithSwap reports a venv in use as venv_in_use and keeps the working venv', async (t) => {
+  const venvDir = path.join(tempDir(t), 'venv');
+  makeFakeVenv(venvDir, 'old');
+  const windows = busyRename((from, to) => to.endsWith('venv.old'), 'EPERM');
+  await assert.rejects(buildNewVenv(venvDir, { platform: 'win32', renameSync: windows.renameSync }), (error) => {
+    assert.equal(error.code, 'venv_in_use');
+    assert.equal(error.stage, 'setup');
+    assert.match(error.message, /could not be replaced: EPERM/);
+    assert.match(error.hint, /Close those programs, then choose Retry/);
+    return true;
+  });
+  assert.equal(windows.calls.length, 4, 'first attempt plus three retries');
+  assert.equal(fs.readFileSync(path.join(venvDir, 'bin', 'python'), 'utf-8'), 'old');
+  assert.equal(fs.existsSync(`${venvDir}.new`), false, 'the verified copy does not stay behind');
+  // Elsewhere there is nothing to wait for: no retry.
+  const posix = busyRename((from, to) => to.endsWith('venv.old'));
+  await assert.rejects(buildNewVenv(venvDir, { platform: 'linux', renameSync: posix.renameSync }), (error) => error.code === 'venv_in_use');
+  assert.equal(posix.calls.length, 1);
+});
+
+test('buildVenvWithSwap puts the old venv back when the new one cannot be moved into place', async (t) => {
+  const venvDir = path.join(tempDir(t), 'venv');
+  makeFakeVenv(venvDir, 'old');
+  const { renameSync } = busyRename((from, to) => from.endsWith('venv.new'));
+  await assert.rejects(buildNewVenv(venvDir, { platform: 'linux', renameSync }), (error) => error.code === 'venv_in_use');
+  assert.equal(fs.readFileSync(path.join(venvDir, 'bin', 'python'), 'utf-8'), 'old');
+  assert.equal(fs.existsSync(`${venvDir}.new`), false);
+  assert.equal(fs.existsSync(`${venvDir}.old`), false);
+});
+
+test('readInstalledVersions reads dist-info folders without running Python', (t) => {
+  const venvDir = path.join(tempDir(t), 'venv');
+  const site = path.join(venvDir, 'lib', 'python3.11', 'site-packages');
+  for (const name of ['torch-2.6.0+cu124.dist-info', 'mlx_vlm-0.5.0.dist-info', 'PyYAML-6.0.2.dist-info', 'torch', 'README.txt']) {
+    fs.mkdirSync(path.join(site, name), { recursive: true });
+  }
+  const versions = readInstalledVersions(venvDir, { platform: 'darwin' });
+  assert.deepEqual([...versions].sort(), [['mlx-vlm', '0.5.0'], ['pyyaml', '6.0.2'], ['torch', '2.6.0+cu124']]);
+  const windowsVenv = path.join(tempDir(t), 'venv');
+  fs.mkdirSync(path.join(windowsVenv, 'Lib', 'site-packages', 'certifi-2026.11.20.dist-info'), { recursive: true });
+  assert.equal(readInstalledVersions(windowsVenv, { platform: 'win32' }).get('certifi'), '2026.11.20');
+  assert.equal(readInstalledVersions(path.join(tempDir(t), 'missing'), { platform: 'darwin' }), null);
 });

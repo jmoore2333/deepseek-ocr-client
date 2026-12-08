@@ -10,6 +10,7 @@ const test = require('node:test');
 const { findTarget, getLockPath, loadRuntimeManifest, parseLockPins } = require('../../lib/runtime-manifest');
 const {
   estimateSetupNeeds,
+  estimateSyncBytes,
   evaluateVerification,
   failedImportModule,
   listAppModules,
@@ -537,6 +538,67 @@ test('the legacy <userData>/python_env is removed only after a successful setup'
   await assert.rejects(setup(paths, { runner: fakeRunner(paths, MLX, { syncFails: true }) }));
   assert.ok(fs.existsSync(paths.legacyPythonEnvRoot));
   await setup(paths, { runner: fakeRunner(paths, MLX) });
+  assert.equal(fs.existsSync(paths.legacyPythonEnvRoot), false);
+});
+
+/** dist-info folders for every pin of `target`'s lock, with `changes` applied. */
+function writeInstalledPins(venvDir, target, changes = {}) {
+  const site = path.join(venvDir, 'lib', 'python3.11', 'site-packages');
+  fs.rmSync(site, { recursive: true, force: true });
+  for (const [name, version] of lockPins(target)) {
+    const installed = name in changes ? changes[name] : version;
+    if (installed) {
+      fs.mkdirSync(path.join(site, `${name.replace(/-/g, '_')}-${installed}.dist-info`), { recursive: true });
+    }
+  }
+}
+
+test('an in-place update that replaces torch checks for the download size first', async (t) => {
+  const paths = makePaths(t);
+  const linux = { platform: 'linux', arch: 'x64', hardware: cudaHardware() };
+  await setup(paths, { runner: fakeRunner(paths, CU124_LINUX), ...linux });
+  const marker = JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8'));
+  fs.writeFileSync(paths.setupMarkerPath, JSON.stringify({ ...marker, lock_hash: 'previous-lock' }));
+
+  // The new lock moves torch: about the whole CUDA download is needed.
+  writeInstalledPins(paths.venvDir, CU124_LINUX, { torch: '2.5.1+cu124' });
+  const runner = fakeRunner(paths, CU124_LINUX);
+  await assert.rejects(setup(paths, { runner, ...linux, getFreeBytes: () => 2e9 }), (error) => {
+    assert.equal(error.code, 'insufficient_disk_space');
+    assert.match(error.message, /needs about 3\.7 GB/);
+    return true;
+  });
+  assert.equal(runner.calls.some((call) => call.args[0] === 'pip'), false, 'nothing was changed');
+  assert.equal(JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8')).status, 'complete');
+
+  // Only small packages change: the same free space is enough.
+  writeInstalledPins(paths.venvDir, CU124_LINUX, { certifi: '2026.5.20', transformers: null });
+  const { result } = await setup(paths, { runner: fakeRunner(paths, CU124_LINUX), ...linux, getFreeBytes: () => 2e9 });
+  assert.equal(result.action, 'sync');
+});
+
+test('estimateSyncBytes', () => {
+  const pins = lockPins(CU124_LINUX);
+  const same = new Map(pins);
+  assert.equal(estimateSyncBytes({ target: CU124_LINUX, pins, installed: same }), 0);
+  assert.equal(estimateSyncBytes({ target: CU124_LINUX, pins, installed: null }), CU124_LINUX.download_bytes);
+  const nvidia = [...pins.keys()].find((name) => name.startsWith('nvidia-'));
+  assert.ok(nvidia, 'the Linux CUDA lock pins nvidia-* libraries');
+  assert.equal(estimateSyncBytes({ target: CU124_LINUX, pins, installed: new Map([...same, [nvidia, '0']]) }), CU124_LINUX.download_bytes);
+  const small = estimateSyncBytes({ target: CU124_LINUX, pins, installed: new Map([...same, ['certifi', '2026.5.20']]) });
+  assert.ok(small > 0 && small < CU124_LINUX.download_bytes);
+  // MLX downloads are small anyway: a small change never needs more than a large one.
+  const mlxPins = lockPins(MLX);
+  assert.ok(estimateSyncBytes({ target: MLX, pins: mlxPins, installed: new Map([...mlxPins, ['certifi', '1']]) }) <= MLX.download_bytes);
+});
+
+test('a leftover pre-2.1 python_env is also removed when the runtime is reused', async (t) => {
+  const paths = makePaths(t);
+  await setup(paths, { runner: fakeRunner(paths, MLX) });
+  // The cleanup after the first setup failed (e.g. a file locked by antivirus).
+  fs.mkdirSync(path.join(paths.legacyPythonEnvRoot, 'venv'), { recursive: true });
+  const { result } = await setup(paths, { runner: fakeRunner(paths, MLX) });
+  assert.equal(result.action, 'reuse');
   assert.equal(fs.existsSync(paths.legacyPythonEnvRoot), false);
 });
 
