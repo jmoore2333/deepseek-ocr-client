@@ -35,6 +35,7 @@ const ocrPreviewImage = document.getElementById('ocr-preview-image');
 const ocrBoxesOverlay = document.getElementById('ocr-boxes-overlay');
 const progressInline = document.getElementById('progress-inline');
 const progressStatus = document.getElementById('progress-status');
+const progressAnnouncer = document.getElementById('progress-announcer');
 const preflightBtn = document.getElementById('preflight-btn');
 const diagnosticsBtn = document.getElementById('diagnostics-btn');
 const preflightPanel = document.getElementById('preflight-panel');
@@ -574,9 +575,18 @@ function setOcrState(nextState) {
     renderControls();
 }
 
+// Screen readers hear stage changes ("Processing the queue…", "2 of 5 files done"), not every progress
+// tick: progress-status and the queue's "active N%" change several times a second.
+function announceProgress(text) {
+    if (progressAnnouncer.textContent !== text) {
+        progressAnnouncer.textContent = text;
+    }
+}
+
 function showProgress(text) {
     progressInline.style.display = 'flex';
     progressStatus.textContent = text;
+    announceProgress(text);
 }
 
 function hideProgress() {
@@ -2661,6 +2671,9 @@ async function updateQueueDisplay() {
         if (queueProgressText.textContent !== progressText) {
             queueProgressText.textContent = progressText;
         }
+        if (appState.queue.active && completedFiles > 0) {
+            announceProgress(`${completedFiles} of ${totalFiles} ${totalFiles === 1 ? 'file' : 'files'} done`);
+        }
         setProgressBarWidth(queueProgressBar, totalFiles > 0 ? ((completedFiles + processingProgress) / totalFiles) * 100 : 0);
         renderControls();
     } catch (error) {
@@ -3029,6 +3042,7 @@ async function pauseQueue() {
         return;
     }
     progressStatus.textContent = 'Queue paused';
+    announceProgress('Queue paused');
     await updateQueueDisplay();
 }
 
@@ -3039,6 +3053,7 @@ async function resumeQueue() {
         return;
     }
     progressStatus.textContent = 'Queue resumed';
+    announceProgress('Queue resumed');
     await updateQueueDisplay();
 }
 
@@ -3052,6 +3067,7 @@ async function cancelQueue() {
         return;
     }
     progressStatus.textContent = 'Queue cancellation requested...';
+    announceProgress('Queue cancellation requested');
     await updateQueueDisplay();
 }
 

@@ -196,7 +196,7 @@
                     </div>
 
                     <div class="queue-progress">
-                        <div class="progress-text">Overall <span id="queue-progress-text" role="status" aria-live="polite">0/0</span></div>
+                        <div class="progress-text">Overall <span id="queue-progress-text">0/0</span></div>
                         <div class="progress-bar-container">
                             <div id="queue-progress-bar" class="progress-bar" style="width: 0%;"></div>
                         </div>
@@ -252,8 +252,10 @@
                             <h3>Output Inspector</h3>
                             <div id="progress-inline" class="progress-inline" style="display: none;">
                                 <div class="spinner-small" aria-hidden="true"></div>
-                                <span id="progress-status" class="progress-status" role="status" aria-live="polite"></span>
+                                <span id="progress-status" class="progress-status"></span>
                             </div>
+                            <!-- Stage changes only: progress-status also shows a seconds counter that would be read every second. -->
+                            <span id="progress-announcer" class="visually-hidden" role="status" aria-live="polite"></span>
                         </div>
                         <div class="results-buttons">
                             <button id="view-boxes-btn" class="btn btn-small advanced-only" style="display: none;">View Boxes Image</button>

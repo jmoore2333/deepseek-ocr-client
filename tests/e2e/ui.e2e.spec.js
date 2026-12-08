@@ -366,7 +366,8 @@ test.describe('Renderer UI', () => {
   test('live regions exist, the mode toggle reports its state, and Escape closes the lightbox', async () => {
     ({ electronApp, window } = await launchApp(profile));
 
-    const regions = await window.evaluate(() => ['message-banner', 'progress-status', 'startup-message', 'queue-progress-text', 'retention-status']
+    // progress-status and queue-progress-text change several times a second; progress-announcer says stage changes.
+    const regions = await window.evaluate(() => ['message-banner', 'progress-announcer', 'startup-message', 'retention-status']
       .map((id) => {
         const element = document.getElementById(id);
         return [id, element.getAttribute('aria-live'), element.getAttribute('role')];
@@ -375,6 +376,8 @@ test.describe('Renderer UI', () => {
       expect(live, id).toBe('polite');
       expect(role, id).toBe('status');
     }
+    expect(await window.evaluate(() => ['progress-status', 'queue-progress-text']
+      .map((id) => document.getElementById(id).closest('[aria-live]')))).toEqual([null, null]);
     await expect(window.locator('#ui-mode-basic-btn')).toHaveAttribute('aria-pressed', 'true');
     await useAdvancedMode(window);
     await expect(window.locator('#ui-mode-advanced-btn')).toHaveAttribute('aria-pressed', 'true');
