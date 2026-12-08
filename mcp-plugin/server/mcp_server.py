@@ -677,7 +677,8 @@ async def _upload_to_queue(
         try:
             payload, sent, unreadable = await _post_files("/queue/add", "files", chunk, form, target)
         except BackendRequestError as exc:
-            if exc.status_code is not None and 400 <= exc.status_code < 500 and exc.status_code not in (401, 404, 409):
+            # A 4xx other than auth, missing route or busy rejects this chunk's files only.
+            if exc.status_code in range(400, 500) and exc.status_code not in (401, 404, 409):
                 skipped.extend({"path": str(path), "reason": f"rejected by the backend: {exc}"} for path in chunk)
                 continue
             if not added:
@@ -880,7 +881,7 @@ def _clamp_int(value, fallback: int, low: int, high: int) -> int:
             return fallback
         number = int(value)
     elif isinstance(value, str):
-        match = re.match(r"\s*([+-]?\d+)", value)
+        match = re.match(r"\s*([+-]?[0-9]+)", value)
         if not match:
             return fallback
         number = int(match.group(1))
@@ -1195,6 +1196,11 @@ def default_export_name() -> str:
     return f"deepseek-ocr-diagnostics-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
 
 
+def _check_export_name(name: str) -> None:
+    if name.startswith(".") or not name.lower().endswith(".json"):
+        raise ToolError(f"The file name {name!r} must end in .json and must not start with '.'.")
+
+
 def resolve_export_destination(
     raw: str,
     overwrite: bool,
@@ -1219,15 +1225,17 @@ def resolve_export_destination(
         raise ToolError(f"output_path must be absolute or start with '~/'; allowed folders: {allowed_text}.")
 
     for root in creatable_roots:
-        if _same_path(candidate, root) or _same_path(candidate.parent, root):
+        names_root = _same_path(candidate, root)
+        if names_root or _same_path(candidate.parent, root):
+            if not names_root:
+                _check_export_name(candidate.name)
             if root.parent.is_dir() and not os.path.lexists(root):
                 root.mkdir()
 
     if candidate.is_dir():
         candidate = candidate / default_export_name()
     name = candidate.name
-    if name.startswith(".") or not name.lower().endswith(".json"):
-        raise ToolError(f"The file name {name!r} must end in .json and must not start with '.'.")
+    _check_export_name(name)
     try:
         parent = candidate.parent.resolve(strict=True)
     except (OSError, RuntimeError):
