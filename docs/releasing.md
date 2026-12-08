@@ -8,9 +8,15 @@ checks below. Do not upload installers built on a personal machine.
 ## 1. Prepare
 
 - `main` is green in CI (unit, backend, MCP, e2e, build smoke, Linux packages).
+- The two audit jobs (npm audit of the shipped Node packages, pip-audit of the
+  Python locks) are green, or every advisory they still report is understood and
+  mentioned in the release notes. pip-audit leaves out `transformers`, which is
+  pinned for the model: review its advisories by hand.
 - `package.json` `version` is the new version, and `CHANGELOG.md` has its entry.
 - The uv pin in `scripts/download-uv.sh` and `scripts/download-uv.ps1` is the
-  same version in both files (the build checks the packaged uv against it).
+  same version in both files and equals `uv_version` in
+  `requirements/runtime.json` (the build and its checks compare the packaged
+  uv with these pins).
 
 ## 2. Tag
 
