@@ -10,6 +10,7 @@ const {
   FALLBACK_QUERY,
   PRIMARY_QUERY,
   archListSupports,
+  cudaDevicePin,
   detectHardwareTarget,
   nvidiaSmiCandidates,
   parseNvidiaSmiCsv,
@@ -76,11 +77,11 @@ async function detect({ platform = 'linux', script, timeoutMs = 200 }) {
 test('parseNvidiaSmiCsv reads name, driver and compute capability', () => {
   const gpus = parseNvidiaSmiCsv('NVIDIA GeForce RTX 4090, 560.35.03, 8.9\nTesla T4, 535.104.05, 7.5\n\n', { withComputeCap: true });
   assert.deepEqual(gpus, [
-    { name: 'NVIDIA GeForce RTX 4090', driverVersion: '560.35.03', computeCapability: '8.9' },
-    { name: 'Tesla T4', driverVersion: '535.104.05', computeCapability: '7.5' }
+    { name: 'NVIDIA GeForce RTX 4090', driverVersion: '560.35.03', computeCapability: '8.9', uuid: null },
+    { name: 'Tesla T4', driverVersion: '535.104.05', computeCapability: '7.5', uuid: null }
   ]);
   assert.deepEqual(parseNvidiaSmiCsv('GeForce GTX 1080, 470.82\r\n', { withComputeCap: false }), [
-    { name: 'GeForce GTX 1080', driverVersion: '470.82', computeCapability: null }
+    { name: 'GeForce GTX 1080', driverVersion: '470.82', computeCapability: null, uuid: null }
   ]);
   assert.deepEqual(parseNvidiaSmiCsv('Field "compute_cap" is not a valid field to query.', { withComputeCap: true }), []);
   assert.deepEqual(parseNvidiaSmiCsv('NVIDIA A100, 550.54.15, [N/A]', { withComputeCap: true })[0].computeCapability, null);
@@ -145,15 +146,68 @@ test('drivers without the compute_cap field fall back to name,driver_version', a
   assert.equal(result.reason, 'driver_too_old');
 });
 
-test('a recent driver that cannot report compute capability defaults to cu124 with a warning', () => {
-  const selection = selectCudaTarget({
-    gpus: [{ name: 'Some GPU', driverVersion: '550.54.14', computeCapability: null }],
+test('a current driver that does not report the compute capability is unknown, with cu124 only as a first-install fallback', () => {
+  // A driver >= R510 knows compute_cap: not getting it is a glitch (or a
+  // virtual GPU), and the GPU may be a Blackwell on a working cu128 runtime.
+  const blackwell = selectCudaTarget({
+    gpus: [{ name: 'NVIDIA GeForce RTX 5090', driverVersion: '576.02', computeCapability: null, uuid: null }],
+    manifest,
+    platform: 'win32',
+    arch: 'x64'
+  });
+  assert.equal(blackwell.status, 'unknown');
+  assert.equal(blackwell.reason, 'compute_capability_unknown');
+  assert.equal(blackwell.target, undefined);
+  assert.equal(blackwell.fallbackTarget.id, 'cuda-cu124');
+  assert.match(blackwell.message, /could not be identified .*RTX 5090 \(driver 576\.02\)/);
+  // Too old even for the lowest target: no fallback.
+  const old = selectCudaTarget({
+    gpus: [{ name: 'GeForce GTX 1080', driverVersion: '515.105.01', computeCapability: null }],
     manifest,
     platform: 'linux',
     arch: 'x64'
   });
-  assert.equal(selection.target.id, 'cuda-cu124');
-  assert.match(selection.warnings[0], /could not be read/);
+  assert.equal(old.status, 'unknown');
+  assert.equal(old.fallbackTarget, null);
+});
+
+test('compute_cap reported as [N/A] by a current driver makes detection unknown, not cu124', async () => {
+  const { result } = await detect({ platform: 'win32', script: () => ({ stdout: 'NVIDIA GeForce RTX 5090, 576.02, [N/A], GPU-5b7d1c4e-0000-1111-2222-333344445555\n' }) });
+  assert.equal(result.status, 'unknown');
+  assert.equal(result.fallbackTarget.id, 'cuda-cu124');
+  assert.equal(result.gpu.uuid, 'GPU-5b7d1c4e-0000-1111-2222-333344445555');
+});
+
+test('the primary query failing on a current driver falls back without compute_cap and stays unknown', async () => {
+  const { result, calls } = await detect({
+    script: (command, args) => (isPrimary(args)
+      ? { stdout: '', stderr: 'Unable to determine the device handle for GPU0000:01:00.0: Unknown Error', code: 15 }
+      : { stdout: 'NVIDIA GeForce RTX 5080, 575.64.03, GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n' })
+  });
+  assert.deepEqual(calls.map((call) => isFallback(call.args)), [false, true]);
+  assert.equal(result.status, 'unknown');
+  assert.equal(result.reason, 'compute_capability_unknown');
+});
+
+test('parseNvidiaSmiCsv reads the GPU uuid from either query', () => {
+  const [primary] = parseNvidiaSmiCsv('NVIDIA GeForce RTX 4090, 560.35.03, 8.9, GPU-8932f937-d72c-4106-c12f-20bd9faed9f6', { withComputeCap: true });
+  assert.equal(primary.uuid, 'GPU-8932f937-d72c-4106-c12f-20bd9faed9f6');
+  assert.equal(primary.computeCapability, '8.9');
+  const [fallback] = parseNvidiaSmiCsv('GeForce GTX 1080, 470.82.01, GPU-1b2c3d4e-0000-1111-2222-333344445555', { withComputeCap: false });
+  assert.equal(fallback.uuid, 'GPU-1b2c3d4e-0000-1111-2222-333344445555');
+  assert.equal(fallback.computeCapability, null);
+  assert.equal(parseNvidiaSmiCsv('Tesla T4, 535.104.05, 7.5, [N/A]', { withComputeCap: true })[0].uuid, null);
+  assert.ok(PRIMARY_QUERY[0].endsWith(',uuid') && FALLBACK_QUERY[0].endsWith(',uuid'));
+});
+
+test('cudaDevicePin pins the chosen GPU by uuid only when there are several and the user did not choose', () => {
+  const gpu = { name: 'NVIDIA GeForce RTX 5090', driverVersion: '576.02', computeCapability: '12.0', uuid: 'GPU-5090' };
+  assert.equal(cudaDevicePin({ hardware: { status: 'supported', gpu, gpuCount: 2 }, env: {} }), 'GPU-5090');
+  assert.equal(cudaDevicePin({ hardware: { status: 'supported', gpu, gpuCount: 1 }, env: {} }), null);
+  assert.equal(cudaDevicePin({ hardware: { status: 'supported', gpu, gpuCount: 2 }, env: { CUDA_VISIBLE_DEVICES: '1' } }), null);
+  assert.equal(cudaDevicePin({ hardware: { status: 'supported', gpu, gpuCount: 2 }, env: { cuda_visible_devices: '' } }), null);
+  assert.equal(cudaDevicePin({ hardware: { status: 'supported', gpu: { ...gpu, uuid: null }, gpuCount: 2 }, env: {} }), null);
+  assert.equal(cudaDevicePin({ hardware: { status: 'supported', gpu: null, gpuCount: 2 }, env: {} }), null);
 });
 
 test('with several GPUs the highest compute capability decides', () => {
@@ -168,6 +222,7 @@ test('with several GPUs the highest compute capability decides', () => {
   });
   assert.equal(selection.gpu.name, 'NVIDIA RTX PRO 6000');
   assert.equal(selection.target.id, 'cuda-cu128');
+  assert.equal(selection.gpuCount, 2);
   assert.match(selection.warnings.join(' '), /2 NVIDIA GPUs/);
 });
 

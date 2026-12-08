@@ -41,7 +41,7 @@ const {
   createRedactor,
   sanitizeBackendDiagnostics
 } = require('./lib/diagnostics-privacy');
-const { detectHardwareTarget } = require('./lib/gpu-target');
+const { cudaDevicePin, detectHardwareTarget } = require('./lib/gpu-target');
 const { findTarget, getLockPath, listTargets, loadRuntimeManifest } = require('./lib/runtime-manifest');
 const {
   estimateSetupNeeds,
@@ -658,7 +658,11 @@ async function prepareDevelopmentRuntime(paths) {
       logSetup('warn', `./venv is not installed from the current ${target.lock}. Run \`python start.py\` to update it.`);
     }
   }
-  return { pythonExecutable, gpuTarget: target ? target.id : null };
+  return {
+    pythonExecutable,
+    gpuTarget: target ? target.id : null,
+    cudaVisibleDevices: target && target.runtime_backend === 'torch' ? cudaDevicePin({ hardware, env: process.env }) : null
+  };
 }
 
 // Setup failures carry a string code ('unsupported_hardware', ...); a backend
@@ -881,6 +885,7 @@ async function prepareBackendLaunch(paths) {
 
   let pythonExecutable;
   let gpuTarget = null;
+  let cudaVisibleDevices = null;
   const managedRuntime = isManagedRuntime();
   if (managedRuntime) {
     let setup;
@@ -892,8 +897,9 @@ async function prepareBackendLaunch(paths) {
     }
     pythonExecutable = setup.pythonExecutable;
     gpuTarget = setup.target.id;
+    cudaVisibleDevices = setup.cudaVisibleDevices || null;
   } else {
-    ({ pythonExecutable, gpuTarget } = await prepareDevelopmentRuntime(paths));
+    ({ pythonExecutable, gpuTarget, cudaVisibleDevices } = await prepareDevelopmentRuntime(paths));
   }
 
   console.log(`Using Python: ${pythonExecutable}`);
@@ -916,6 +922,8 @@ async function prepareBackendLaunch(paths) {
       ...(managedRuntime ? { PYTHONPATH: '', PYTHONHOME: '', PYTHONSTARTUP: '' } : {}),
       PYTHONUNBUFFERED: '1',
       ...(gpuTarget ? { DEEPSEEK_OCR_GPU_TARGET: gpuTarget } : {}),
+      // Several NVIDIA GPUs: the one the runtime was chosen (and verified) for.
+      ...(cudaVisibleDevices ? { CUDA_VISIBLE_DEVICES: cudaVisibleDevices } : {}),
       TRANSFORMERS_CACHE: paths.modelCacheDir
     },
     label: 'Python',

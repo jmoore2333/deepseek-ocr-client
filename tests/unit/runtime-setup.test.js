@@ -24,6 +24,7 @@ const manifest = loadRuntimeManifest(REQUIREMENTS_DIR);
 const MLX = findTarget(manifest, { id: 'mlx', platform: 'darwin', arch: 'arm64' });
 const CU124_LINUX = findTarget(manifest, { id: 'cuda-cu124', platform: 'linux', arch: 'x64' });
 const CU124_WINDOWS = findTarget(manifest, { id: 'cuda-cu124', platform: 'win32', arch: 'x64' });
+const CU128_LINUX = findTarget(manifest, { id: 'cuda-cu128', platform: 'linux', arch: 'x64' });
 
 function makePaths(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runtime-setup-test-'));
@@ -384,6 +385,74 @@ test('a GPU query that failed on first run is an error, not a CPU fallback', asy
     setup(paths, { runner: fakeRunner(paths, CU124_LINUX), platform: 'linux', arch: 'x64', hardware: unknown }),
     (error) => error.code === 'gpu_detection_failed' && /nvidia-smi should list the GPU/.test(error.hint)
   );
+});
+
+function unreadableCcHardware(gpuCount = 1) {
+  // What lib/gpu-target.js returns when a current driver does not report the
+  // compute capability (a glitch, or a virtual GPU).
+  return {
+    status: 'unknown',
+    reason: 'compute_capability_unknown',
+    gpu: { name: 'NVIDIA GeForce RTX 5090', driverVersion: '576.02', computeCapability: null, uuid: 'GPU-5090' },
+    gpuCount,
+    fallbackTarget: CU124_LINUX,
+    message: 'The NVIDIA GPU could not be identified (nvidia-smi did not report the compute capability).'
+  };
+}
+
+test('an unreadable compute capability keeps an installed cu128 runtime instead of syncing it to cu124', async (t) => {
+  const paths = makePaths(t);
+  const blackwell = {
+    status: 'supported', target: CU128_LINUX, warnings: [], gpuCount: 1,
+    gpu: { name: 'NVIDIA GeForce RTX 5090', driverVersion: '576.02', computeCapability: '12.0', uuid: 'GPU-5090' },
+    displayName: `NVIDIA GeForce RTX 5090 (${CU128_LINUX.display_name})`
+  };
+  await setup(paths, { runner: fakeRunner(paths, CU128_LINUX), platform: 'linux', arch: 'x64', hardware: blackwell });
+  const runner = fakeRunner(paths, CU128_LINUX);
+  const { result, logs } = await setup(paths, { runner, platform: 'linux', arch: 'x64', hardware: unreadableCcHardware() });
+  assert.equal(result.action, 'reuse');
+  assert.equal(result.target.id, 'cuda-cu128');
+  assert.equal(runner.calls.some((call) => call.args[0] === 'pip'), false, 'no sync to another target');
+  assert.ok(logs.some((line) => /Keeping the installed runtime target cuda-cu128/.test(line)));
+  assert.equal(JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8')).gpu_target, 'cuda-cu128');
+});
+
+test('an unreadable compute capability on a first install uses the fallback target with a warning', async (t) => {
+  const paths = makePaths(t);
+  const { result } = await setup(paths, {
+    runner: fakeRunner(paths, CU124_LINUX), platform: 'linux', arch: 'x64', hardware: unreadableCcHardware()
+  });
+  assert.equal(result.action, 'rebuild');
+  assert.equal(result.target.id, 'cuda-cu124');
+  assert.match(result.warnings.join(' '), /could not be identified.*verification checks/);
+  // Without a fallback (driver too old for every target) it is an error.
+  const noFallback = { ...unreadableCcHardware(), fallbackTarget: null };
+  const fresh = makePaths(t);
+  await assert.rejects(
+    setup(fresh, { runner: fakeRunner(fresh, CU124_LINUX), platform: 'linux', arch: 'x64', hardware: noFallback }),
+    (error) => error.code === 'gpu_detection_failed'
+  );
+});
+
+test('with several GPUs, verification and the backend use the GPU the target was chosen for', async (t) => {
+  const paths = makePaths(t);
+  const hardware = { ...cudaHardware(), gpuCount: 2, gpu: { ...cudaHardware().gpu, uuid: 'GPU-3080' } };
+  const runner = fakeRunner(paths, CU124_LINUX);
+  const { result } = await setup(paths, { runner, platform: 'linux', arch: 'x64', hardware });
+  assert.equal(result.cudaVisibleDevices, 'GPU-3080');
+  const verify = runner.calls.find((call) => call.args[1] === '-c' && call.args.length === 4);
+  assert.equal(verify.env.CUDA_VISIBLE_DEVICES, 'GPU-3080');
+  // The reuse path reports the pin too, so every launch pins the same GPU.
+  const again = await setup(paths, { runner: fakeRunner(paths, CU124_LINUX), platform: 'linux', arch: 'x64', hardware });
+  assert.equal(again.result.action, 'reuse');
+  assert.equal(again.result.cudaVisibleDevices, 'GPU-3080');
+  // A CUDA_VISIBLE_DEVICES the user set wins; one GPU needs no pin.
+  const userChoice = await setup(paths, {
+    runner: fakeRunner(paths, CU124_LINUX), platform: 'linux', arch: 'x64', hardware, baseEnv: { PATH: '/usr/bin', CUDA_VISIBLE_DEVICES: '1' }
+  });
+  assert.equal(userChoice.result.cudaVisibleDevices, null);
+  const single = await setup(paths, { runner: fakeRunner(paths, CU124_LINUX), platform: 'linux', arch: 'x64', hardware: cudaHardware() });
+  assert.equal(single.result.cudaVisibleDevices, null);
 });
 
 test('markRuntimeForRepair makes the next setup rebuild', async (t) => {
