@@ -752,6 +752,15 @@ test.describe('Queue items, drops, result notes, loading and setup', () => {
     // The notes belong to the result: they go with it.
     await window.locator('#clear-btn').click();
     await expect(notes).toBeHidden();
+
+    // Basic mode hides the size and crop controls: its results never say "you chose".
+    await window.locator('#ui-mode-basic-btn').click();
+    await loadInput(electronApp, window, pdf);
+    await runOcrAndWait(window);
+    await expect(notes).toBeVisible();
+    await expect(notes.locator('.result-note-truncated')).toBeVisible();
+    await expect(notes.locator('.result-note-warnings li')).toHaveText([markupWarning, 'Second warning.']);
+    await expect(notes.locator('.result-note-settings')).toHaveCount(0);
   });
 
   test('Open Folder on a single result opens the run folder main recorded', async () => {

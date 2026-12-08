@@ -136,12 +136,14 @@
   /**
    * Everything to show under a result: {truncation, warnings, settings}.
    * data: the /ocr answer (or a queue item from /queue/status).
+   * settingsChosen: false when the user could not see or choose the settings
+   * (Basic mode); then no setting change is listed.
    */
-  function buildResultNotes(data) {
+  function buildResultNotes(data, { settingsChosen = true } = {}) {
     return {
       truncation: describeTruncation(data),
       warnings: listWarnings(data),
-      settings: describeSettingChanges(data)
+      settings: settingsChosen ? describeSettingChanges(data) : []
     };
   }
 

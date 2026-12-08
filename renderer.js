@@ -1729,9 +1729,11 @@ function clearOutput() {
 }
 
 // Under a single result: cut-off pages, the backend's warnings and settings it
-// changed, all as plain text.
-function renderResultNotes(data) {
-    const notes = data ? uiResultNotes.buildResultNotes(data) : null;
+// changed, all as plain text. The changed settings are named only for a run
+// started in Advanced mode: Basic mode hides those controls, and the backend's
+// warnings already say why it changed them.
+function renderResultNotes(data, { settingsChosen = true } = {}) {
+    const notes = data ? uiResultNotes.buildResultNotes(data, { settingsChosen }) : null;
     if (!uiResultNotes.hasNotes(notes)) {
         resultNotes.hidden = true;
         resultNotes.replaceChildren();
@@ -2261,7 +2263,7 @@ function showSingleResult(data, run) {
         // main recorded this run's folder (outputs/single_…) for Open Folder.
         hasRunFolder: typeof data.run_folder === 'string' && RUN_FOLDER_NAME.test(data.run_folder)
     };
-    renderResultNotes(data);
+    renderResultNotes(data, { settingsChosen: run.settingsChosen });
     updateResultActions();
 }
 
@@ -2303,7 +2305,9 @@ async function performOCR() {
     }
 
     runCounter += 1;
-    const run = { runId: runCounter, inputPath, promptType: settings.promptType };
+    // settingsChosen: started in Advanced mode, where the size and crop controls show
+    // (collectOcrSettings sends the defaults in Basic mode).
+    const run = { runId: runCounter, inputPath, promptType: settings.promptType, settingsChosen: uiMode === 'advanced' };
     let tokenPollInterval = null;
     let imageNaturalWidth = 0;
     let imageNaturalHeight = 0;

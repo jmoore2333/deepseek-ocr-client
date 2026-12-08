@@ -74,4 +74,17 @@ describe('result notes', () => {
     assert.equal(hasNotes(buildResultNotes({})), false);
     assert.equal(hasNotes(null), false);
   });
+
+  it('lists changed settings only when the user could choose them', () => {
+    // A Basic-mode PDF: the defaults went in, PDF fast mode read 1024 px without crop.
+    const pdf = {
+      requested_settings: { base_size: 1024, image_size: 768, crop_mode: true },
+      applied_settings: { base_size: 1024, image_size: 1024, crop_mode: false },
+      warnings: ['PDF fast mode: each page is read as one 1024 px view with Crop mode off.']
+    };
+    assert.equal(buildResultNotes(pdf).settings.length, 2);
+    const basic = buildResultNotes(pdf, { settingsChosen: false });
+    assert.deepEqual(basic.settings, []);
+    assert.deepEqual(basic.warnings, pdf.warnings);
+  });
 });
