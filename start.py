@@ -34,11 +34,19 @@ REQUIREMENTS_DIR = ROOT / 'requirements'
 VENV_DIR = ROOT / 'venv'
 CACHE_DIR = ROOT / 'cache'
 UV_CACHE_DIR = CACHE_DIR / 'uv'
-PYTHON_INSTALL_DIR = CACHE_DIR / 'dev-runtime' / 'python'
+DEV_RUNTIME_DIR = CACHE_DIR / 'dev-runtime'
+PYTHON_INSTALL_DIR = DEV_RUNTIME_DIR / 'python'
+# A replacement ./venv is built and verified here, then moved into place; the
+# old one waits here until the move worked. cache/ is ignored by git, so an
+# interrupted run never leaves multi-GB folders that `git add .` would pick up.
+STAGING_VENV_DIR = DEV_RUNTIME_DIR / 'venv.new'
+BACKUP_VENV_DIR = DEV_RUNTIME_DIR / 'venv.old'
 # Read by main.js in development mode to warn about an outdated ./venv.
 STAMP_FILE = '.deepseek-ocr-runtime.json'
 MIN_NODE_MAJOR = 22
 NVIDIA_SMI_TIMEOUT = 10
+# Drivers from this branch on report compute_cap (see lib/gpu-target.js).
+COMPUTE_CAP_QUERY_MIN_DRIVER = '510'
 VC_REDIST_URL = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
 
 # Same rules as lib/uv-env.js: the venv must be exactly the lock, whatever the
@@ -210,7 +218,20 @@ def select_cuda_target(manifest, plat, arch):
     name, driver, cap = max(known, key=lambda gpu: version_tuple(gpu[2])) if known else gpus[0]
     if cap is None:
         target = targets[0]
-        say(f'! The compute capability of {name} could not be read (driver {driver}).')
+        if compare_versions(driver, COMPUTE_CAP_QUERY_MIN_DRIVER) >= 0:
+            # A current driver should report it: do not switch an installed
+            # cu128 (Blackwell) venv to cu124 because of a detection glitch.
+            installed = (read_stamp() or {}).get('gpu_target')
+            previous = next((t for t in targets if t['id'] == installed), None)
+            if previous:
+                target = previous
+                say(f'! The compute capability of {name} could not be read (driver {driver}); '
+                    f'keeping the installed {target["id"]} runtime.')
+            else:
+                say(f'! The compute capability of {name} could not be read (driver {driver}); using {target["id"]}. '
+                    'For an RTX 50 series (Blackwell) GPU, run start.py with --target cuda-cu128.')
+        else:
+            say(f'! The compute capability of {name} could not be read (driver {driver}).')
     else:
         if compare_versions(cap, targets[0]['min_compute_capability']) < 0:
             raise LauncherError(f'{name} (compute capability {cap}) is too old: current PyTorch builds need '
@@ -432,8 +453,9 @@ def setup_venv(manifest, target, rebuild):
         sync(uv, env, lock, venv_python(VENV_DIR), target)
         check_imports(venv_python(VENV_DIR), target)
     else:
-        staging = VENV_DIR.with_name(VENV_DIR.name + '.new')
-        backup = VENV_DIR.with_name(VENV_DIR.name + '.old')
+        staging = STAGING_VENV_DIR
+        backup = BACKUP_VENV_DIR
+        DEV_RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         remove_tree(staging)
         if VENV_DIR.exists():
             reason = 'a rebuild was requested' if rebuild else f'it has Python {current or "that does not start"}'
