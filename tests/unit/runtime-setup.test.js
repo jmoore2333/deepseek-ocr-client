@@ -182,7 +182,7 @@ test('first run: installs Python, builds the venv in venv.new, verifies, swaps a
 
   const uvCalls = runner.calls.filter((call) => call.command === paths.uvBinary).map((call) => call.args);
   const install = uvCalls.find((args) => args[0] === 'python');
-  assert.deepEqual(install, ['python', 'install', manifest.python_version, '--install-dir', paths.pythonInstallDir, '--no-bin', '--no-registry', '--no-config']);
+  assert.deepEqual(install, ['python', 'install', manifest.python_version, '--install-dir', paths.pythonInstallDir, '--no-bin', '--no-registry', '--no-config', '--color', 'never']);
   const venv = uvCalls.find((args) => args[0] === 'venv');
   assert.equal(venv[1], `${paths.venvDir}.new`);
   assert.ok(venv.includes('--relocatable'));
@@ -190,6 +190,10 @@ test('first run: installs Python, builds the venv in venv.new, verifies, swaps a
   assert.equal(sync[2], getLockPathFor(MLX));
   for (const flag of ['--require-hashes', '--no-build', '--no-config']) {
     assert.ok(sync.includes(flag), flag);
+  }
+  // uv's output is parsed for progress: never coloured, whatever FORCE_COLOR says.
+  for (const args of uvCalls) {
+    assert.equal(args[args.indexOf('--color') + 1], 'never', args.join(' '));
   }
   assert.equal(sync[sync.indexOf('--link-mode') + 1], 'clone');
   assert.equal(sync[sync.indexOf('--python') + 1], path.join(`${paths.venvDir}.new`, 'bin', 'python'));

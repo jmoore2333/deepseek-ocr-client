@@ -8,7 +8,9 @@ const {
   classifySetupFailure,
   createUvProgressParser,
   getUvLinkMode,
-  proxyUrlFromPacResult
+  proxyUrlFromPacResult,
+  stripAnsi,
+  uvGlobalArgs
 } = require('../../lib/uv-env');
 
 const DIRS = { uvCacheDir: '/data/python_env/uv-cache', pipCacheDir: '/data/python_env/pip-cache', pythonInstallDir: '/data/python_env/python' };
@@ -143,9 +145,47 @@ test('createUvProgressParser turns uv output into status messages with a rising 
     'Installed 82 packages'
   ]);
   const fractions = updates.map((update) => update.fraction);
-  assert.deepEqual([...fractions].sort((a, b) => a - b), fractions.slice().sort((a, b) => a - b));
+  assert.ok(fractions.every((value, index) => index === 0 || value >= fractions[index - 1]), `rising: ${fractions}`);
   assert.ok(fractions.every((value) => value >= 0 && value <= 1));
   const noop = [];
   createUvProgressParser((update) => noop.push(update)).push('Audited 82 packages in 3ms');
   assert.deepEqual(noop, [{ message: 'All 82 packages are up to date', fraction: 1 }]);
+});
+
+test('createUvProgressParser never moves backwards when a download starts after another finished', () => {
+  const fractions = [];
+  const parser = createUvProgressParser((update) => fractions.push(update.fraction));
+  // done/started goes 0/1 -> 1/1 -> 1/2 -> 2/2: without the guard the bar
+  // would jump from 85% back to 47%.
+  ['Downloading small (1.0MiB)', ' Downloaded small', 'Downloading torch (2.3GiB)', ' Downloaded torch',
+    'Prepared 2 packages in 9s', 'Installed 2 packages in 1s'].forEach((line) => parser.push(line));
+  assert.equal(fractions.length, 6);
+  assert.ok(fractions.every((value, index) => index === 0 || value >= fractions[index - 1]), `monotonic: ${fractions}`);
+});
+
+test('coloured uv output (FORCE_COLOR / CLICOLOR_FORCE) is parsed and classified like plain output', () => {
+  // Lines as uv 0.13.13 prints them with CLICOLOR_FORCE=1 into a pipe.
+  const coloured = [
+    '\u001b[2mResolved \u001b[1m82 packages\u001b[0m \u001b[2min 93ms\u001b[0m\u001b[0m',
+    '\u001b[36m\u001b[1mDownloading\u001b[0m\u001b[39m torch \u001b[2m(2.3GiB)\u001b[0m',
+    ' \u001b[32m\u001b[1mDownloaded\u001b[0m\u001b[39m torch',
+    '\u001b[2mInstalled \u001b[1m82 packages\u001b[0m \u001b[2min 1.2s\u001b[0m\u001b[0m'
+  ];
+  const messages = [];
+  const parser = createUvProgressParser((update) => messages.push(update.message));
+  coloured.forEach((line) => parser.push(line));
+  assert.deepEqual(messages, [
+    'Resolved 82 packages',
+    'Downloading torch (2.3GiB)...',
+    'Downloaded torch (1 of 1 large packages)',
+    'Installed 82 packages'
+  ]);
+  assert.equal(stripAnsi(coloured[0]), 'Resolved 82 packages in 93ms');
+  assert.equal(stripAnsi('\u001b]8;;https://x\u0007link\u001b]8;;\u0007'), 'link');
+  const failure = classifySetupFailure('\u001b[31m\u001b[1merror\u001b[0m: Failed to \u001b[1mfetch\u001b[0m: dns error');
+  assert.equal(failure.code, 'network_error');
+});
+
+test('uvGlobalArgs ignores the user configuration and turns colours off', () => {
+  assert.deepEqual(uvGlobalArgs(), ['--no-config', '--color', 'never']);
 });
