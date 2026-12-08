@@ -41,15 +41,11 @@ newer) and about 8 GB of video memory:
 | Pascal to Hopper: GeForce GTX 10 series up to RTX 40 series | 6.0 to 9.x | 527.41 or newer | 525.60.13 or newer |
 | Blackwell: GeForce RTX 50 series and newer data-center GPUs | 10.0 to 12.x | 570.65 or newer | 570.26 or newer |
 
-Nothing else is supported: not Intel Macs, not macOS 13 and older, and not
-computers without an NVIDIA GPU (there is no CPU mode). On an unsupported
-computer, first-run setup stops before it downloads anything and tells you
-what is missing.
-
-Older Maxwell GPUs (GeForce GTX 750 and 900 series, compute capability 5.x)
-are not supported either. Setup accepts them, because the CUDA 12.4 runtime
-works from compute capability 5.0, but the model then refuses to load. Do not
-install the app on these GPUs.
+Nothing else is supported: not Intel Macs, not macOS 13 and older, not
+older NVIDIA GPUs such as the GeForce GTX 900 series (compute capability 5.x),
+and not computers without an NVIDIA GPU (there is no CPU mode). On an
+unsupported computer, first-run setup stops before it downloads anything and
+tells you what is missing.
 
 [docs/install.md](docs/install.md) has the details for each system.
 

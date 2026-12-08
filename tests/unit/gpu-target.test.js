@@ -103,10 +103,20 @@ test('Blackwell (RTX 5090, cc 12.0; B200, cc 10.0) maps to cu128', async () => {
   }
 });
 
-test('pre-Turing GPUs stay on cu124: Maxwell 5.2, Pascal 6.1, Volta 7.0', async () => {
-  for (const cc of ['5.0', '5.2', '6.1', '7.0']) {
+test('pre-Turing GPUs stay on cu124: Pascal 6.0 and 6.1, Volta 7.0', async () => {
+  for (const cc of ['6.0', '6.1', '7.0']) {
     const { result } = await detect({ script: () => ({ stdout: `GPU, 550.120, ${cc}\n` }) });
     assert.equal(result.target.id, 'cuda-cu124', cc);
+  }
+});
+
+test('Maxwell (cc 5.x) is refused before any download: the backend would not load the model', async () => {
+  for (const cc of ['5.0', '5.2', '5.3']) {
+    const { result } = await detect({ script: () => ({ stdout: `NVIDIA GeForce GTX 980, 550.120, ${cc}\n` }) });
+    assert.equal(result.status, 'unsupported', cc);
+    assert.equal(result.code, 'unsupported_hardware', cc);
+    assert.equal(result.reason, 'gpu_too_old', cc);
+    assert.match(result.message, /needs compute capability 6\.0 or higher/);
   }
 });
 

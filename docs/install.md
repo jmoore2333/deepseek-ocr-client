@@ -31,11 +31,6 @@ Not supported: Intel Macs, macOS 13 and older, Windows or Linux computers
 without an NVIDIA GPU (CPU-only), ARM Windows or Linux, and NVIDIA GPUs below
 compute capability 6.0.
 
-Maxwell GPUs (GeForce GTX 750 and 900 series, compute capability 5.x) are a
-known gap: setup accepts them, because the CUDA 12.4 runtime supports compute
-capability 5.0 and newer, but the OCR model then refuses to load. Do not
-install the app on these GPUs.
-
 You do not need to install Python, CUDA or the model yourself. On first launch
 the app sets up its own Python environment, and **Load Model** downloads the
 model. That needs an internet connection and can take a while; keep the app

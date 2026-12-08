@@ -39,7 +39,7 @@ test('the manifest names exact Python and uv versions and a target for every sup
 test('CUDA compute capability ranges are contiguous and cu128 only serves Blackwell', () => {
   for (const platform of ['win32', 'linux']) {
     const [cu124, cu128] = ['cuda-cu124', 'cuda-cu128'].map((id) => findTarget(manifest, { id, platform, arch: 'x64' }));
-    assert.equal(cu124.min_compute_capability, '5.0');
+    assert.equal(cu124.min_compute_capability, '6.0');
     assert.equal(cu124.max_compute_capability, cu128.min_compute_capability);
     assert.equal(cu128.min_compute_capability, '10.0');
     assert.ok(compareDottedVersions(cu128.min_driver_version, '570') >= 0);

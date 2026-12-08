@@ -234,8 +234,8 @@ def select_cuda_target(manifest, plat, arch):
             say(f'! The compute capability of {name} could not be read (driver {driver}).')
     else:
         if compare_versions(cap, targets[0]['min_compute_capability']) < 0:
-            raise LauncherError(f'{name} (compute capability {cap}) is too old: current PyTorch builds need '
-                                f'{targets[0]["min_compute_capability"]} or higher.')
+            raise LauncherError(f'{name} (compute capability {cap}) is too old: DeepSeek OCR needs '
+                                f'compute capability {targets[0]["min_compute_capability"]} or higher.')
         matching = [t for t in targets if compare_versions(cap, t['min_compute_capability']) >= 0
                     and compare_versions(cap, t['max_compute_capability']) < 0]
         if not matching:

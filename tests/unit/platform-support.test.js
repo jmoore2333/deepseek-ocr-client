@@ -67,7 +67,7 @@ test('refusal messages name the problem before the support statement', () => {
 
 test('the support statement is generated from the manifest thresholds', () => {
   const text = describeSupportedSystems(manifest);
-  assert.match(text, /compute capability 5\.0 or higher/);
+  assert.match(text, /compute capability 6\.0 or higher \(GeForce GTX 10 series or newer\)/);
   assert.match(text, /527\.41 or newer on Windows and 525\.60\.13 or newer on Linux/);
   assert.match(text, /Blackwell GPUs need driver 570 or newer/);
   assert.match(text, /Intel Macs/);

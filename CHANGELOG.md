@@ -17,8 +17,9 @@ or 2.0.2 should upgrade. Read this section before you do.
   driver. [docs/install.md](docs/install.md#supported-systems) lists the GPUs
   and the minimum drivers.
 
-Intel Macs, macOS 13 and older, computers without an NVIDIA GPU (CPU only) and
-ARM-based Windows or Linux computers are no longer supported. On those
+Intel Macs, macOS 13 and older, NVIDIA GPUs older than the GeForce GTX 10
+series (compute capability below 6.0), computers without an NVIDIA GPU (CPU
+only) and ARM-based Windows or Linux computers are no longer supported. On those
 computers 2.1.0 tells you so and stops before it downloads anything.
 
 **Your data folder moves.** 2.0.x kept the model and all OCR results in a
