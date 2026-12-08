@@ -80,6 +80,16 @@ test('download-uv.sh and download-uv.ps1 pin the uv version of the manifest', ()
   }
 });
 
+test('the packaged app ships the manifest and the runtime locks', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf-8'));
+  const entry = pkg.build.extraResources.find((resource) => resource.from === 'requirements');
+  assert.ok(entry, 'requirements/ is an extraResource');
+  assert.equal(entry.to, 'requirements');
+  assert.ok(entry.filter.includes('runtime.json'));
+  assert.ok(entry.filter.includes('locks/*.txt'));
+  assert.ok(pkg.build.files.includes('lib/**/*'), 'the setup modules are packaged');
+});
+
 test('parseLockPins reads name==version lines and normalizes names', () => {
   const pins = parseLockPins([
     '# comment',

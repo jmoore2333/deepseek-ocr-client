@@ -70,8 +70,12 @@
         ]
       },
       {
-        "from": "requirements.txt",
-        "to": "requirements.txt"
+        "from": "requirements",
+        "to": "requirements",
+        "filter": [
+          "runtime.json",
+          "locks/*.txt"
+        ]
       },
       {
         "from": "README.md",

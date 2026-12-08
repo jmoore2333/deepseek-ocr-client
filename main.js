@@ -1,9 +1,8 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, session, protocol } = require('electron');
 const path = require('path');
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
-const crypto = require('crypto');
 const JSZip = require('jszip');
 const {
   PYTHON_ENV_SETUP_MARKER,
@@ -42,11 +41,19 @@ const {
   createRedactor,
   sanitizeBackendDiagnostics
 } = require('./lib/diagnostics-privacy');
+const { detectHardwareTarget } = require('./lib/gpu-target');
+const { findTarget, getLockPath, listTargets, loadRuntimeManifest } = require('./lib/runtime-manifest');
+const {
+  estimateSetupNeeds,
+  markRuntimeForRepair,
+  runManagedSetup,
+  sha256File,
+  toSetupError
+} = require('./lib/runtime-setup');
+const { createProcessRunner } = require('./lib/setup-process');
+const { hasProxyEnv, proxyUrlFromPacResult } = require('./lib/uv-env');
 
 let mainWindow;
-const TORCH_PRIMARY_PACKAGES = ['torch>=2.6.0', 'torchvision>=0.21.0', 'torchaudio>=2.6.0'];
-const TORCH_FALLBACK_PACKAGES = ['torch>=2.4.0', 'torchvision>=0.19.0', 'torchaudio>=2.4.0'];
-const MLX_PACKAGES = ['mlx', 'mlx-vlm>=0.3.0'];
 const INPUT_MIME_TYPES = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -57,12 +64,8 @@ const INPUT_MIME_TYPES = {
   '.pdf': 'application/pdf'
 };
 const RETENTION_POLICY_FILE = 'retention-policy.json';
-const PREFLIGHT_ESTIMATES = {
-  pythonRuntimeBytes: 1600 * 1024 * 1024,
-  dependencyBytes: 1800 * 1024 * 1024,
-  modelBytes: 7800 * 1024 * 1024,
-  scratchBytes: 2200 * 1024 * 1024
-};
+// Written into ./venv by start.py: which lock the development venv was installed from.
+const DEV_VENV_STAMP_FILE = '.deepseek-ocr-runtime.json';
 
 const MAIN_LOG_BUFFER_MAX = 1800;
 const mainLogBuffer = [];
@@ -308,9 +311,12 @@ function getAppPaths() {
     backendScript: path.join(runtimeRoot, 'backend', 'ocr_server.py'),
     mockBackendScript: path.join(runtimeRoot, 'tests', 'e2e', 'mock_backend.js'),
     uvBinary: path.join(runtimeRoot, 'runtime', process.platform === 'win32' ? 'uv.exe' : 'uv'),
-    requirementsFile: path.join(runtimeRoot, 'requirements.txt'),
+    requirementsDir: path.join(runtimeRoot, 'requirements'),
     dataRoot,
     pythonEnvRoot,
+    // Where 2.0.x kept the runtime; removed after a successful setup if the
+    // data-root migration could not move it.
+    legacyPythonEnvRoot: path.join(app.getPath('userData'), 'python_env'),
     pythonInstallDir: path.join(pythonEnvRoot, 'python'),
     venvDir,
     venvPython: getVenvPythonPath(venvDir),
@@ -391,18 +397,145 @@ async function clearChromiumHttpCache(reason) {
   }
 }
 
-function buildPreflightReport(paths) {
+// Managed runtime state: requirements/runtime.json, the hardware decision of
+// this launch, and the child-process runner of a setup in progress.
+let runtimeManifest = null;
+let hardwareDecisionPromise = null;
+let lastHardwareDecision = null;
+let activeSetupRunner = null;
+
+// Managed Python runtime. First-run setup itself lives in lib/runtime-setup.js
+// (with lib/gpu-target.js, lib/uv-env.js, lib/python-env.js, ...); this part
+// connects it to the app: paths, hardware detection once per launch, startup
+// status, Cancel, the preflight report and the development runtime.
+
+function isManagedRuntime() {
+  return app.isPackaged || process.env.DEEPSEEK_OCR_MANAGED_RUNTIME === '1';
+}
+
+function getRuntimeManifest(paths) {
+  if (!runtimeManifest) {
+    try {
+      runtimeManifest = loadRuntimeManifest(paths.requirementsDir);
+    } catch (error) {
+      const manifestError = new Error(`${error.message}. Reinstall DeepSeek OCR.`);
+      manifestError.code = 'runtime_invalid';
+      manifestError.stage = 'setup';
+      throw manifestError;
+    }
+  }
+  return runtimeManifest;
+}
+
+function logSetup(level, message) {
+  const line = `[setup] ${message}`;
+  if (level === 'error') {
+    console.error(line);
+  } else if (level === 'warn') {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+  appendMainLog(level === 'debug' ? 'info' : level, 'setup', message);
+}
+
+function describeHardwareDecision(decision) {
+  if (decision.status === 'supported') {
+    return `Hardware: ${decision.displayName} -> runtime target ${decision.target.id}`;
+  }
+  return `Hardware (${decision.status}${decision.reason ? `, ${decision.reason}` : ''}): ${decision.message}`;
+}
+
+/**
+ * Which runtime this machine needs (lib/gpu-target.js), decided once per
+ * launch without blocking the main thread. A GPU query that failed or timed
+ * out is not cached, so Retry asks again.
+ */
+async function detectHardware(paths) {
+  if (!hardwareDecisionPromise) {
+    const manifest = getRuntimeManifest(paths);
+    hardwareDecisionPromise = detectHardwareTarget({
+      platform: process.platform,
+      arch: process.arch,
+      osRelease: os.release(),
+      runningUnderTranslation: Boolean(app.runningUnderARM64Translation),
+      manifest
+    }).then((decision) => {
+      lastHardwareDecision = decision;
+      if (decision.status === 'unknown') {
+        hardwareDecisionPromise = null;
+      }
+      logSetup(decision.status === 'supported' ? 'info' : 'warn', describeHardwareDecision(decision));
+      return decision;
+    }, (error) => {
+      hardwareDecisionPromise = null;
+      throw error;
+    });
+  }
+  return hardwareDecisionPromise;
+}
+
+/**
+ * The proxy the OS (or a PAC script) configures for `url`, as a proxy URL for
+ * child processes, or null. Apps started from the Finder, Dock or Start menu
+ * do not see a shell's HTTPS_PROXY, but Chromium resolves the system settings.
+ */
+async function resolveSystemProxyUrl(url) {
+  try {
+    const rules = await Promise.race([
+      session.defaultSession.resolveProxy(url),
+      delay(5000).then(() => 'DIRECT')
+    ]);
+    const proxyUrl = proxyUrlFromPacResult(rules);
+    if (proxyUrl) {
+      logSetup('info', `Using the system proxy ${proxyUrl} for ${new URL(url).host}`);
+    }
+    return proxyUrl;
+  } catch (error) {
+    return null;
+  }
+}
+
+function buildPreflightReport(paths, hardware = lastHardwareDecision) {
+  let manifest = null;
+  try {
+    manifest = getRuntimeManifest(paths);
+  } catch (error) {
+    manifest = null;
+  }
+  const managedRuntime = isManagedRuntime();
   const setupMarker = readJsonFile(paths.setupMarkerPath);
-  const hasManagedEnv = Boolean(setupMarker && fs.existsSync(paths.venvPython));
+  const platformTarget = { platform: process.platform, arch: process.arch };
+  let target = null;
+  if (manifest) {
+    if (hardware && hardware.status === 'supported') {
+      target = hardware.target;
+    } else if (!hardware || hardware.status === 'unknown') {
+      target = (setupMarker && findTarget(manifest, { ...platformTarget, id: setupMarker.gpu_target })) ||
+        listTargets(manifest, platformTarget)[0] || null;
+    }
+  }
+  let lockHash = null;
+  try {
+    lockHash = target ? sha256File(getLockPath(paths.requirementsDir, target)) : null;
+  } catch (error) {
+    lockHash = null;
+  }
+  const setupComplete = Boolean(
+    setupMarker && setupMarker.status === 'complete' && target &&
+    setupMarker.gpu_target === target.id && setupMarker.lock_hash === lockHash &&
+    fs.existsSync(paths.venvPython)
+  );
   const pythonEnvBytes = getDirectorySize(paths.pythonEnvRoot);
   const modelCacheBytes = getDirectorySize(paths.modelCacheDir);
   const modelLikelyPresent = modelCacheBytes > (800 * 1024 * 1024);
   const freeBytes = statDiskFreeBytes(paths.dataRoot);
-
-  const pythonSetupBytes = PREFLIGHT_ESTIMATES.pythonRuntimeBytes + PREFLIGHT_ESTIMATES.dependencyBytes;
-  const expectedDownloadBytes = (hasManagedEnv ? 0 : pythonSetupBytes) + (modelLikelyPresent ? 0 : PREFLIGHT_ESTIMATES.modelBytes);
-  const expectedRequiredBytes = expectedDownloadBytes + PREFLIGHT_ESTIMATES.scratchBytes;
-  const diskOk = freeBytes === null ? null : freeBytes >= expectedRequiredBytes;
+  const needs = manifest && target
+    ? estimateSetupNeeds({ manifest, target, setupDone: setupComplete || !managedRuntime, modelPresent: modelLikelyPresent })
+    : null;
+  const expectedDownloadBytes = needs ? needs.downloadBytes : 0;
+  const expectedRequiredBytes = needs ? needs.requiredBytes : 0;
+  const diskOk = freeBytes === null || !needs ? null : freeBytes >= expectedRequiredBytes;
 
   const estimateMinutesAtMbps = (mbps) => {
     if (expectedDownloadBytes <= 0 || mbps <= 0) {
@@ -415,7 +548,18 @@ function buildPreflightReport(paths) {
 
   return {
     checkedAt: formatLocalTimestamp(),
-    setupComplete: hasManagedEnv,
+    runtimeMode: managedRuntime ? 'managed' : 'development',
+    platformSupported: hardware ? hardware.status !== 'unsupported' : null,
+    hardware: hardware
+      ? {
+        status: hardware.status,
+        reason: hardware.reason || null,
+        message: hardware.status === 'supported' ? hardware.displayName : hardware.message,
+        gpu: hardware.gpu || null
+      }
+      : null,
+    runtimeTarget: target ? target.id : null,
+    setupComplete,
     modelCachePresent: modelLikelyPresent,
     pythonEnvBytes,
     modelCacheBytes,
@@ -431,388 +575,122 @@ function buildPreflightReport(paths) {
   };
 }
 
-function sha256File(filePath) {
-  const hash = crypto.createHash('sha256');
-  hash.update(fs.readFileSync(filePath));
-  return hash.digest('hex');
-}
-
-function parseRequirementsFile(requirementsFile) {
-  const lines = fs.readFileSync(requirementsFile, 'utf-8').split(/\r?\n/);
-  const requirements = [];
-  for (const line of lines) {
-    const stripped = line.split('#', 1)[0].trim();
-    if (stripped) {
-      requirements.push(stripped);
-    }
-  }
-  return requirements;
-}
-
-function removeTorchRequirements(requirements) {
-  return requirements.filter((value) => {
-    const lower = value.toLowerCase();
-    return !lower.startsWith('torch') && !lower.startsWith('torchvision') && !lower.startsWith('torchaudio');
-  });
-}
-
-function getUvSetupEnv(paths) {
-  return {
-    ...process.env,
-    UV_CACHE_DIR: paths.uvCacheDir,
-    UV_HTTP_TIMEOUT: process.env.UV_HTTP_TIMEOUT || '180',
-    PIP_CACHE_DIR: paths.pipCacheDir
-  };
-}
-
-function resolveUvBinaryPath(paths) {
-  if (!fs.existsSync(paths.uvBinary)) {
-    throw new Error(
-      `Bundled uv binary not found at ${paths.uvBinary}. Run scripts/download-uv for this platform before building.`
-    );
-  }
-  if (process.platform !== 'win32') {
-    try {
-      fs.chmodSync(paths.uvBinary, 0o755);
-    } catch (error) {
-      // Best effort: if chmod fails, spawn may still work depending on file mode.
-    }
-  }
-  return paths.uvBinary;
-}
-
-function runCommand(command, args, options = {}) {
-  const { env = process.env, cwd = undefined, logPrefix = '' } = options;
-  const maxCapture = 20000;
-  const appendCaptured = (current, chunk) => {
-    const combined = current + chunk;
-    if (combined.length <= maxCapture) {
-      return combined;
-    }
-    return combined.slice(combined.length - maxCapture);
-  };
-
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      env,
-      cwd,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-
-    let stdout = '';
-    let stderr = '';
-
-    child.stdout.on('data', (data) => {
-      const text = data.toString();
-      stdout = appendCaptured(stdout, text);
-      if (logPrefix) {
-        for (const line of text.split(/\r?\n/)) {
-          if (line) {
-            console.log(`${logPrefix}${line}`);
-            appendMainLog('info', 'setup', `${logPrefix}${line}`);
-          }
-        }
-      } else {
-        process.stdout.write(text);
-        for (const line of text.split(/\r?\n/)) {
-          if (line) {
-            appendMainLog('info', 'process', line);
-          }
-        }
-      }
-    });
-
-    child.stderr.on('data', (data) => {
-      const text = data.toString();
-      stderr = appendCaptured(stderr, text);
-      if (logPrefix) {
-        for (const line of text.split(/\r?\n/)) {
-          if (line) {
-            console.log(`${logPrefix}${line}`);
-            appendMainLog('warn', 'setup', `${logPrefix}${line}`);
-          }
-        }
-      } else {
-        process.stderr.write(text);
-        for (const line of text.split(/\r?\n/)) {
-          if (line) {
-            appendMainLog('warn', 'process', line);
-          }
-        }
-      }
-    });
-
-    child.on('error', (error) => {
-      reject(new Error(`Command failed to start: ${command} ${args.join(' ')} (${error.message})`));
-    });
-
-    child.on('close', (code) => {
-      if (code !== 0) {
-        reject(
-          new Error(
-            `Command failed (${code}): ${command} ${args.join(' ')}\n` +
-            `${stderr || stdout}`.trim()
-          )
-        );
-        return;
-      }
-      resolve({ stdout, stderr });
-    });
-  });
-}
-
-function findStandalonePython(pythonInstallDir) {
-  if (!fs.existsSync(pythonInstallDir)) {
-    throw new Error(`Python install directory not found: ${pythonInstallDir}`);
-  }
-
-  const candidates = fs
-    .readdirSync(pythonInstallDir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith('cpython-'))
-    .map((entry) => path.join(pythonInstallDir, entry.name))
-    .sort()
-    .reverse();
-
-  for (const installRoot of candidates) {
-    const binaryCandidates = process.platform === 'win32'
-      ? [path.join(installRoot, 'python.exe')]
-      : [path.join(installRoot, 'bin', 'python3'), path.join(installRoot, 'bin', 'python')];
-
-    for (const binaryPath of binaryCandidates) {
-      if (fs.existsSync(binaryPath)) {
-        return binaryPath;
-      }
-    }
-  }
-
-  throw new Error(`Could not locate standalone Python under ${pythonInstallDir}`);
-}
-
-function detectGpuTarget() {
-  if (process.platform === 'darwin' && process.arch === 'arm64') {
-    return {
-      id: 'mlx',
-      displayName: 'Apple Silicon (MLX)',
-      torchIndexUrl: null
-    };
-  }
-
-  const nvidiaSmi = spawnSync(
-    'nvidia-smi',
-    ['--query-gpu=name,compute_cap', '--format=csv,noheader'],
-    { windowsHide: true, encoding: 'utf-8' }
-  );
-
-  if (nvidiaSmi.status === 0 && nvidiaSmi.stdout) {
-    const firstLine = nvidiaSmi.stdout
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find((line) => line.length > 0);
-
-    if (firstLine) {
-      const [gpuNameRaw, computeCapRaw] = firstLine.split(',').map((value) => value.trim());
-      const gpuName = gpuNameRaw || 'NVIDIA GPU';
-      const major = Number.parseInt((computeCapRaw || '').split('.', 1)[0], 10);
-      const cudaVariant = Number.isFinite(major) && major < 5 ? 'cu118' : 'cu124';
-      return {
-        id: `cuda-${cudaVariant}`,
-        displayName: `${gpuName} (${cudaVariant})`,
-        torchIndexUrl: `https://download.pytorch.org/whl/${cudaVariant}`
-      };
-    }
-  }
-
-  if (process.platform === 'darwin') {
-    return {
-      id: 'cpu',
-      displayName: 'CPU (macOS Intel)',
-      torchIndexUrl: 'https://download.pytorch.org/whl/cpu'
-    };
-  }
-
-  return {
-    id: 'cpu',
-    displayName: 'CPU',
-    torchIndexUrl: 'https://download.pytorch.org/whl/cpu'
-  };
-}
-
-async function installTorchWithFallback(uvBinary, venvPython, gpuTarget, setupEnv) {
-  const baseArgs = ['pip', 'install', '--python', venvPython];
-
-  const primaryArgs = [...baseArgs, ...TORCH_PRIMARY_PACKAGES];
-  if (gpuTarget.torchIndexUrl) {
-    primaryArgs.push('--index-url', gpuTarget.torchIndexUrl);
-  }
-
-  try {
-    await runCommand(uvBinary, primaryArgs, { env: setupEnv, logPrefix: '[setup] ' });
-    return;
-  } catch (error) {
-    console.log('[setup] Primary torch install failed, trying fallback versions');
-  }
-
-  const fallbackArgs = [...baseArgs, ...TORCH_FALLBACK_PACKAGES];
-  if (gpuTarget.torchIndexUrl) {
-    fallbackArgs.push('--index-url', gpuTarget.torchIndexUrl);
-  }
-  await runCommand(uvBinary, fallbackArgs, { env: setupEnv, logPrefix: '[setup] ' });
-}
-
-async function installMlxDependencies(uvBinary, venvPython, setupEnv) {
-  await runCommand(
-    uvBinary,
-    ['pip', 'install', '--python', venvPython, ...MLX_PACKAGES],
-    { env: setupEnv, logPrefix: '[setup] ' }
-  );
-}
-
-async function installModelFrameworkDependencies(uvBinary, venvPython, gpuTarget, setupEnv) {
-  if (gpuTarget.id === 'mlx') {
-    await installMlxDependencies(uvBinary, venvPython, setupEnv);
-    return;
-  }
-  await installTorchWithFallback(uvBinary, venvPython, gpuTarget, setupEnv);
-}
-
-function getRuntimeVerifySnippet(gpuTarget) {
-  if (gpuTarget.id === 'mlx') {
-    return [
-      'import flask, PIL, transformers, pypdfium2, mlx_vlm',
-      'print("runtime=mlx")'
-    ].join('; ');
-  }
-  return [
-    'import flask, PIL, transformers, torch, pypdfium2',
-    'print(f"runtime=torch torch={torch.__version__}")'
-  ].join('; ');
-}
-
-async function installNonTorchDependencies(uvBinary, venvPython, requirementsFile, pythonEnvRoot, setupEnv) {
-  const requirements = parseRequirementsFile(requirementsFile);
-  const filteredRequirements = removeTorchRequirements(requirements);
-  if (!filteredRequirements.length) {
-    return;
-  }
-
-  const tempReqFile = path.join(pythonEnvRoot, '.requirements.non_torch.tmp');
-  fs.writeFileSync(tempReqFile, `${filteredRequirements.join(os.EOL)}${os.EOL}`, 'utf-8');
-  try {
-    await runCommand(
-      uvBinary,
-      ['pip', 'install', '--python', venvPython, '-r', tempReqFile],
-      { env: setupEnv, logPrefix: '[setup] ' }
-    );
-  } finally {
-    fs.rmSync(tempReqFile, { force: true });
-  }
-}
-
+/**
+ * Packaged builds (and dev runs with DEEPSEEK_OCR_MANAGED_RUNTIME=1): set up
+ * or verify the managed runtime under <dataRoot>/python_env. Resolves
+ * runManagedSetup()'s result; errors carry .stage 'setup', .code and .hint.
+ */
 async function setupPythonEnvironmentWithUv(paths) {
-  setStartupStatus('setup-check', 'Checking local Python environment...', 10);
-
-  if (!fs.existsSync(paths.requirementsFile)) {
-    throw new Error(`requirements.txt not found: ${paths.requirementsFile}`);
+  const runner = createProcessRunner();
+  activeSetupRunner = runner;
+  try {
+    const manifest = getRuntimeManifest(paths);
+    setStartupStatus('setup-detect-hardware', 'Checking this computer...', 9);
+    const hardware = await detectHardware(paths);
+    runner.throwIfCancelled();
+    const systemProxyUrl = hasProxyEnv(process.env) ? null : await resolveSystemProxyUrl('https://pypi.org/simple/');
+    return await runManagedSetup({
+      paths,
+      manifest,
+      hardware,
+      runner,
+      platform: process.platform,
+      arch: process.arch,
+      appVersion: app.getVersion(),
+      baseEnv: process.env,
+      systemProxyUrl,
+      onStatus: (phase, message, progress) => setStartupStatus(phase, message, progress),
+      log: logSetup
+    });
+  } catch (error) {
+    throw toSetupError(error, 'Setup');
+  } finally {
+    if (activeSetupRunner === runner) {
+      activeSetupRunner = null;
+    }
   }
+}
 
-  const gpuTarget = detectGpuTarget();
-  console.log(`[setup] Detected hardware target: ${gpuTarget.displayName}`);
-  setStartupStatus('setup-detect-hardware', `Detected ${gpuTarget.displayName}`, 18);
-
-  const uvBinary = resolveUvBinaryPath(paths);
-  const requirementsHash = sha256File(paths.requirementsFile);
-  const existingMarker = readJsonFile(paths.setupMarkerPath);
-  const markerCoreMatch = Boolean(
-    existingMarker &&
-    existingMarker.app_version === app.getVersion() &&
-    existingMarker.requirements_hash === requirementsHash &&
-    fs.existsSync(paths.venvPython)
-  );
-  const markerTargetMatch = markerCoreMatch && existingMarker.gpu_target === gpuTarget.id;
-
-  if (markerTargetMatch) {
-    console.log(`[setup] Existing Python environment is valid for ${gpuTarget.displayName}`);
-    setStartupStatus('setup-ready', `Using existing ${gpuTarget.displayName} environment`, 35);
-    return paths.venvPython;
+/** Stop a running first-run setup (Cancel, or quit). Returns true if one was running. */
+function cancelSetup() {
+  const runner = activeSetupRunner;
+  if (!runner) {
+    return false;
   }
+  logSetup('warn', 'Cancelling setup');
+  runner.cancel();
+  return true;
+}
 
-  if (markerCoreMatch) {
-    const previousTarget = existingMarker.gpu_display || existingMarker.gpu_target || 'unknown target';
-    console.log(`[setup] Hardware target changed (${previousTarget} -> ${gpuTarget.displayName}), refreshing runtime`);
-    setStartupStatus(
-      'setup-hardware-change',
-      `Hardware changed (${previousTarget} -> ${gpuTarget.displayName}), refreshing runtime...`,
-      22
-    );
-  } else {
-    console.log('[setup] Initializing Python environment with bundled uv');
-    setStartupStatus('setup-init', 'Initializing first-run Python setup...', 20);
+/**
+ * Development runs use ./venv (built by start.py from the same locks) or the
+ * system Python. Nothing is created under the data root's python_env, and
+ * unsupported hardware is only logged, so contributors can still work on the
+ * UI on any machine.
+ */
+async function prepareDevelopmentRuntime(paths) {
+  setStartupStatus('dev-env', 'Using the development Python environment', 20);
+  const venvDir = path.join(__dirname, 'venv');
+  const venvPython = process.platform === 'win32'
+    ? path.join(venvDir, 'Scripts', 'python.exe')
+    : path.join(venvDir, 'bin', 'python3');
+  const hasVenv = fs.existsSync(venvPython);
+  const pythonExecutable = hasVenv ? venvPython : (process.platform === 'win32' ? 'python' : 'python3');
+
+  let hardware = null;
+  try {
+    hardware = await detectHardware(paths);
+  } catch (error) {
+    logSetup('warn', `Hardware detection failed: ${error.message}`);
   }
-
-  ensureDirectory(paths.pythonEnvRoot);
-  ensureDirectory(paths.pythonInstallDir);
-  ensureDirectory(paths.uvCacheDir);
-  ensureDirectory(paths.pipCacheDir);
-
-  const setupEnv = getUvSetupEnv(paths);
-
-  if (fs.existsSync(paths.venvDir)) {
-    fs.rmSync(paths.venvDir, { recursive: true, force: true });
+  const target = hardware && hardware.status === 'supported' ? hardware.target : null;
+  if (!hasVenv) {
+    logSetup('warn', 'No ./venv found; using the system Python. Run `python start.py` to build ./venv from the locked dependencies.');
+  } else if (target) {
+    const stamp = readJsonFile(path.join(venvDir, DEV_VENV_STAMP_FILE));
+    let lockHash = null;
+    try {
+      lockHash = sha256File(getLockPath(paths.requirementsDir, target));
+    } catch (error) {
+      lockHash = null;
+    }
+    if (!stamp || stamp.lock_hash !== lockHash || stamp.gpu_target !== target.id) {
+      logSetup('warn', `./venv is not installed from the current ${target.lock}. Run \`python start.py\` to update it.`);
+    }
   }
+  return { pythonExecutable, gpuTarget: target ? target.id : null };
+}
 
-  setStartupStatus('setup-install-python', 'Installing standalone Python runtime...', 35);
-  await runCommand(
-    uvBinary,
-    ['python', 'install', '3.11', '--install-dir', paths.pythonInstallDir],
-    { env: setupEnv, logPrefix: '[setup] ' }
-  );
+// Setup failures carry a string code ('unsupported_hardware', ...); a backend
+// that exited during startup carries its exit code.
+function getStartupErrorCode(error) {
+  if (error.stage === 'setup' && typeof error.code === 'string') {
+    return error.code;
+  }
+  return error.exitCode ?? null;
+}
 
-  const standalonePython = findStandalonePython(paths.pythonInstallDir);
-  setStartupStatus('setup-create-venv', 'Creating virtual environment...', 50);
-  await runCommand(
-    uvBinary,
-    ['venv', paths.venvDir, '--python', standalonePython],
-    { env: setupEnv, logPrefix: '[setup] ' }
-  );
+function getStartupErrorMessage(error) {
+  return error.hint ? `${error.message} ${error.hint}` : error.message;
+}
 
-  setStartupStatus('setup-install-deps', 'Installing Python dependencies...', 65);
-  await installModelFrameworkDependencies(uvBinary, paths.venvPython, gpuTarget, setupEnv);
-  await installNonTorchDependencies(
-    uvBinary,
-    paths.venvPython,
-    paths.requirementsFile,
-    paths.pythonEnvRoot,
-    setupEnv
-  );
-
-  setStartupStatus('setup-verify', 'Verifying runtime environment...', 90);
-  await runCommand(
-    paths.venvPython,
-    ['-c', getRuntimeVerifySnippet(gpuTarget)],
-    { env: setupEnv, logPrefix: '[setup] ' }
-  );
-
-  const uvVersionResult = spawnSync(uvBinary, ['--version'], {
-    windowsHide: true,
-    encoding: 'utf-8'
-  });
-  const uvVersion = uvVersionResult.status === 0 ? uvVersionResult.stdout.trim() : 'unknown';
-
-  writeJsonFile(paths.setupMarkerPath, {
-    app_version: app.getVersion(),
-    requirements_hash: requirementsHash,
-    gpu_target: gpuTarget.id,
-    gpu_display: gpuTarget.displayName,
-    runtime_backend: gpuTarget.id === 'mlx' ? 'mlx' : 'torch',
-    uv_version: uvVersion,
-    python_executable: paths.venvPython,
-    updated_at: formatLocalTimestamp()
-  });
-  console.log('[setup] Python environment setup complete');
-  setStartupStatus('setup-complete', 'Python environment ready', 95);
-
-  return paths.venvPython;
+/**
+ * The backend could not import its packages from a managed runtime that setup
+ * had completed (files removed by antivirus or by hand): make Retry rebuild
+ * the runtime from the uv cache instead of relaunching it unchanged.
+ */
+function noteRuntimeImportFailure(error) {
+  if (error.kind !== 'import' || !backendLaunchSpec || !backendLaunchSpec.managedRuntime) {
+    return;
+  }
+  try {
+    if (markRuntimeForRepair(getAppPaths().setupMarkerPath)) {
+      backendLaunchSpec = null;
+      logSetup('warn', 'The OCR backend could not load its Python packages; Retry repairs the Python runtime.');
+    }
+  } catch (markError) {
+    logSetup('warn', `Could not mark the Python runtime for repair: ${markError.message}`);
+  }
 }
 
 function createWindow() {
@@ -1002,34 +880,27 @@ async function prepareBackendLaunch(paths) {
   }
 
   let pythonExecutable;
-
-  // Packaged builds bootstrap a managed venv with bundled uv.
-  if (app.isPackaged) {
+  let gpuTarget = null;
+  const managedRuntime = isManagedRuntime();
+  if (managedRuntime) {
+    let setup;
     try {
-      pythonExecutable = await setupPythonEnvironmentWithUv(paths);
+      setup = await setupPythonEnvironmentWithUv(paths);
     } catch (error) {
       error.stage = 'setup';
       throw error;
     }
+    pythonExecutable = setup.pythonExecutable;
+    gpuTarget = setup.target.id;
   } else {
-    setStartupStatus('dev-env', 'Using development Python environment', 20);
-    // Development mode: prefer local venv and fall back to system Python.
-    if (process.platform === 'win32') {
-      const venvPython = path.join(__dirname, 'venv', 'Scripts', 'python.exe');
-      pythonExecutable = fs.existsSync(venvPython) ? venvPython : 'python';
-    } else {
-      const venvPython = path.join(__dirname, 'venv', 'bin', 'python3');
-      pythonExecutable = fs.existsSync(venvPython) ? venvPython : 'python3';
-    }
+    ({ pythonExecutable, gpuTarget } = await prepareDevelopmentRuntime(paths));
   }
 
   console.log(`Using Python: ${pythonExecutable}`);
-  const runtimeGpuTarget = detectGpuTarget();
-  console.log(`[backend] Runtime hardware target: ${runtimeGpuTarget.displayName}`);
-
-  ensureDirectory(paths.pythonEnvRoot);
   ensureDirectory(paths.dataRoot);
   ensureDirectory(paths.modelCacheDir);
+  // The model download goes through the OS proxy when no proxy variable is set.
+  const proxyUrl = hasProxyEnv(process.env) ? null : await resolveSystemProxyUrl('https://huggingface.co/');
 
   const linuxCudaAllocatorEnv = process.platform === 'linux'
     ? { PYTORCH_CUDA_ALLOC_CONF: process.env.PYTORCH_CUDA_ALLOC_CONF || 'expandable_segments:True' }
@@ -1039,13 +910,17 @@ async function prepareBackendLaunch(paths) {
     args: [paths.backendScript],
     env: {
       ...linuxCudaAllocatorEnv,
+      ...(proxyUrl ? { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl } : {}),
+      // The managed runtime must not pick up packages from the user's Python
+      // set-up (CPython ignores these variables when they are empty).
+      ...(managedRuntime ? { PYTHONPATH: '', PYTHONHOME: '', PYTHONSTARTUP: '' } : {}),
       PYTHONUNBUFFERED: '1',
-      DEEPSEEK_OCR_GPU_TARGET: runtimeGpuTarget.id,
-      TRANSFORMERS_CACHE: paths.modelCacheDir,
-      PIP_CACHE_DIR: path.join(paths.pythonEnvRoot, 'pip-cache')
+      ...(gpuTarget ? { DEEPSEEK_OCR_GPU_TARGET: gpuTarget } : {}),
+      TRANSFORMERS_CACHE: paths.modelCacheDir
     },
     label: 'Python',
-    isMock: false
+    isMock: false,
+    managedRuntime
   };
 }
 
@@ -1283,9 +1158,10 @@ function startBackend({ initial }) {
     await launchBackend(backendLaunchSpec, paths);
   })()
     .catch((error) => {
+      noteRuntimeImportFailure(error);
       setBackendState('error', {
-        message: error.message,
-        code: error.exitCode ?? null,
+        message: getStartupErrorMessage(error),
+        code: getStartupErrorCode(error),
         stderrTail: error.stderrTail || ''
       });
       setStartupStatus('error', `Startup failed: ${error.message}`, 100, 'error');
@@ -1380,9 +1256,17 @@ function confirmCloseWhileBusy(browserWindow) {
 }
 
 function showStartupError(error) {
+  if (error.code === 'setup_cancelled') {
+    return;
+  }
   const detail = [error.message];
   if (error.stage === 'setup') {
-    detail.push('', 'Ensure internet access is available for first-run dependency setup and try again.');
+    if (error.hint) {
+      detail.push('', error.hint);
+    }
+    if (error.stderrTail) {
+      detail.push('', 'Last setup output:', error.stderrTail);
+    }
   } else if (error.stderrTail) {
     detail.push('', 'Last backend output:', error.stderrTail);
   }
@@ -1390,7 +1274,9 @@ function showStartupError(error) {
   const options = {
     type: 'error',
     title: 'Startup Error',
-    message: 'Failed to start the OCR backend',
+    message: error.code === 'unsupported_hardware'
+      ? 'This computer cannot run DeepSeek OCR'
+      : 'Failed to start the OCR backend',
     detail: detail.join('\n'),
     buttons: ['OK']
   };
@@ -1625,6 +1511,10 @@ ipcMain.handle('restart-backend', async () => {
     return { success: false, error: error.message, data: backendState };
   }
 });
+
+// Stops a running first-run setup; the start then fails with code
+// 'setup_cancelled' and Retry (restart-backend) runs setup again.
+ipcMain.handle('cancel-setup', async () => (cancelSetup() ? { success: true } : { success: false, error: 'No setup is running.' }));
 
 // The renderer's only view of /progress (it never talks to the backend itself).
 ipcMain.handle('get-progress', async () => {
@@ -1908,7 +1798,13 @@ ipcMain.handle('retry-failed-queue', async () => {
 ipcMain.handle('run-preflight-check', async () => {
   try {
     const paths = getAppPaths();
-    const report = buildPreflightReport(paths);
+    let hardware = null;
+    try {
+      hardware = await detectHardware(paths);
+    } catch (error) {
+      appendMainLog('warn', 'setup', `Hardware detection failed: ${error.message}`);
+    }
+    const report = buildPreflightReport(paths, hardware);
     return {
       success: true,
       data: {
@@ -2002,6 +1898,8 @@ app.on('window-all-closed', function () {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  // uv would otherwise keep downloading into the data root after the app quit.
+  cancelSetup();
   const run = backendRun;
   if (run) {
     void stopBackendProcess(run);
