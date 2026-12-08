@@ -130,10 +130,9 @@ class PdfiumLockTests(unittest.TestCase):
                 pdf_tools.get_page_count(self.write('broken.pdf', broken))
         work_dir = self.root / 'searchable'
         work_dir.mkdir()
-        rendered = searchable_pdf._inspect_and_render(raster, [1, 2], str(work_dir), 72, 10_000_000)
-        inspected = searchable_pdf._inspect_and_render(text, [1, 2], str(work_dir), 72, 10_000_000)
-        self.assertEqual([rendered[page][0] for page in (1, 2)] + [inspected[page][0] for page in (1, 2)],
-                         [False, False, True, True])
+        has_text = [searchable_pdf._inspect_and_render_page(path, page, str(work_dir), 72, 10_000_000)[0]
+                    for path in (raster, text) for page in (1, 2)]
+        self.assertEqual(has_text, [False, False, True, True])
         gc.collect()  # Finalizers of anything left open would call PDFium here, without the lock.
         for expected in ('FPDF_LoadPage', 'FPDF_RenderPageBitmap', 'FPDFText_LoadPage', 'FPDF_CloseDocument'):
             self.assertIn(expected, self.calls)

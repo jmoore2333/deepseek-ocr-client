@@ -97,6 +97,8 @@ class ExportErrorTests(TempDirTestCase):
         self.assert_error('pdf_invalid', b'not a pdf at all')
         self.assert_error('pdf_invalid', encrypted_pdf_bytes())
         self.assert_error('pdf_invalid', raster_pdf_bytes(2), page_labels=[3])
+        # pypdf opens this file, but its page box is not four numbers.
+        self.assert_error('pdf_invalid', raster_pdf_bytes(2).replace(b'/MediaBox', b'/MediaBox [0 0 a b] /X'))
         self.assertEqual(self.assert_error('too_large', raster_pdf_bytes(3), max_pages=2).status, 413)
 
 
@@ -121,6 +123,21 @@ class ExportTests(TempDirTestCase):
         reader = PdfReader(io.BytesIO(output))
         images = reader.pages[0]['/Resources']['/XObject']
         self.assertEqual(len(images), 1)  # Still just the scan; no re-rendered copy of the page.
+
+    def test_pages_are_rendered_one_at_a_time(self):
+        work = self.root / 'work'
+        run_tesseract = searchable_pdf._run_tesseract
+        renders_on_disk = []
+
+        def counting_tesseract(tesseract_path, work_dir, image_path, *args):
+            renders_on_disk.append(sorted(path.name for path in work.glob('*.png')))
+            return run_tesseract(tesseract_path, work_dir, image_path, *args)
+
+        with mock.patch.object(searchable_pdf, '_run_tesseract', counting_tesseract):
+            result, _ = self.export(raster_pdf_bytes(3))
+        self.assertEqual(result.pages_with_new_text, [1, 2, 3])
+        self.assertEqual(renders_on_disk, [['page-00001.png'], ['page-00002.png'], ['page-00003.png']])
+        self.assertEqual(sorted(path.name for path in work.iterdir()), [])
 
     def test_selected_pages_only(self):
         result, output = self.export(raster_pdf_bytes(2), page_labels=[2])

@@ -224,44 +224,48 @@ def _normalize_page_labels(page_labels, page_count):
     return labels or list(range(1, page_count + 1))
 
 
-def _inspect_and_render(source_path, labels, work_dir, dpi, max_pixels):
-    """{page: (has_text, image_path or None, image_dpi)}. Holds the PDFium lock per page."""
-    results = {}
-    for number in labels:
-        image = None
-        scale = dpi / 72.0
-        with PDFIUM_LOCK:
-            document = open_pdf(source_path)
+def _inspect_and_render_page(source_path, number, work_dir, dpi, max_pixels):
+    """(has_text, image_path or None, image_dpi) for one page. Holds the PDFium lock while it reads the page."""
+    image = None
+    scale = dpi / 72.0
+    with PDFIUM_LOCK:
+        document = open_pdf(source_path)
+        try:
+            page = document[number - 1]
             try:
-                page = document[number - 1]
+                textpage = page.get_textpage()
                 try:
-                    textpage = page.get_textpage()
-                    try:
-                        has_text = bool(textpage.get_text_range().strip())
-                    finally:
-                        textpage.close()
-                    if not has_text:
-                        width_pt, height_pt = page.get_size()
-                        pixels = width_pt * height_pt * scale * scale
-                        if pixels > max_pixels:
-                            scale *= (max_pixels / pixels) ** 0.5
-                        bitmap = page.render(scale=scale)
-                        try:
-                            image = bitmap.to_pil().convert('RGB')  # A copy: the bitmap is freed under the lock.
-                        finally:
-                            bitmap.close()
+                    has_text = bool(textpage.get_text_range().strip())
                 finally:
-                    page.close()
+                    textpage.close()
+                if not has_text:
+                    width_pt, height_pt = page.get_size()
+                    pixels = width_pt * height_pt * scale * scale
+                    if pixels > max_pixels:
+                        scale *= (max_pixels / pixels) ** 0.5
+                    bitmap = page.render(scale=scale)
+                    try:
+                        image = bitmap.to_pil().convert('RGB')  # A copy: the bitmap is freed under the lock.
+                    finally:
+                        bitmap.close()
             finally:
-                document.close()
-        image_path = None
-        image_dpi = max(1, round(scale * 72))
-        if image is not None:
-            image_path = os.path.join(work_dir, f'page-{number:05d}.png')
-            image.save(image_path, format='PNG', dpi=(image_dpi, image_dpi))
-            image.close()
-        results[number] = (has_text, image_path, image_dpi)
-    return results
+                page.close()
+        finally:
+            document.close()
+    image_path = None
+    image_dpi = max(1, round(scale * 72))
+    if image is not None:
+        image_path = os.path.join(work_dir, f'page-{number:05d}.png')
+        image.save(image_path, format='PNG', dpi=(image_dpi, image_dpi))
+        image.close()
+    return has_text, image_path, image_dpi
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def _run_tesseract(tesseract_path, work_dir, image_path, language, dpi, psm):
@@ -288,7 +292,7 @@ def create_searchable_pdf(source_path, output_path, *, work_dir, language, page_
                           psm=None, max_pages=500, max_pixels=40_000_000, environ=os.environ, system=None):
     """Write a copy of the selected pages of source_path with an invisible text layer to output_path."""
     from pypdf import PdfReader, PdfWriter, Transformation
-    from pypdf.errors import PdfReadError
+    from pypdf.errors import PdfReadError, PyPdfError
 
     tesseract_path = find_tesseract(environ, system)
     if not tesseract_path:
@@ -314,32 +318,45 @@ def create_searchable_pdf(source_path, output_path, *, work_dir, language, page_
         raise SearchablePdfError('too_large', f'The PDF has {len(labels)} pages to process; the limit is '
                                               f'{max_pages}.', 413)
 
+    # A file pypdf could open can still have pages it cannot use (a page box that is not four numbers).
+    unreadable = (PdfReadError, PyPdfError, ValueError, KeyError)
     try:
-        rendered = _inspect_and_render(source_path, labels, work_dir, dpi, max_pixels)
-    except InputError as exc:
-        raise SearchablePdfError('pdf_invalid', str(exc)) from exc
+        if labels == list(range(1, page_count + 1)):
+            writer = PdfWriter(clone_from=reader)
+            target_pages = list(writer.pages)
+        else:
+            writer = PdfWriter()
+            target_pages = [writer.add_page(reader.pages[number - 1]) for number in labels]
+    except unreadable as exc:
+        raise SearchablePdfError('pdf_invalid', f'The PDF could not be read: {exc}') from exc
 
-    if labels == list(range(1, page_count + 1)):
-        writer = PdfWriter(clone_from=reader)
-        target_pages = list(writer.pages)
-    else:
-        writer = PdfWriter()
-        target_pages = [writer.add_page(reader.pages[number - 1]) for number in labels]
-
+    # One page at a time: render, read with Tesseract, then delete the render, so the scratch folder holds
+    # one page image (about 8 MB for a letter page at 300 dpi), not one for every page.
     added, skipped = [], []
     for number, target in zip(labels, target_pages):
-        has_text, image_path, image_dpi = rendered[number]
+        try:
+            has_text, image_path, image_dpi = _inspect_and_render_page(source_path, number, work_dir, dpi,
+                                                                       max_pixels)
+        except InputError as exc:
+            raise SearchablePdfError('pdf_invalid', str(exc)) from exc
         if has_text or image_path is None:
             skipped.append(number)
             continue
-        layer_path = _run_tesseract(tesseract_path, work_dir, image_path, language, image_dpi, psm)
-        layer_page = PdfReader(layer_path).pages[0]
+        try:
+            layer_path = _run_tesseract(tesseract_path, work_dir, image_path, language, image_dpi, psm)
+        finally:
+            _remove_quietly(image_path)
+        layer_page = PdfReader(layer_path).pages[0]  # pypdf reads the whole (small) file into memory.
+        _remove_quietly(layer_path)
         layer_width = float(layer_page.mediabox.width)
         layer_height = float(layer_page.mediabox.height)
-        box = target.cropbox
-        matrix = text_layer_transform((box.left, box.bottom, box.right, box.top), target.rotation,
-                                      layer_width, layer_height)
-        target.merge_transformed_page(layer_page, Transformation(matrix), over=True, expand=False)
+        try:
+            box = target.cropbox
+            matrix = text_layer_transform((box.left, box.bottom, box.right, box.top), target.rotation,
+                                          layer_width, layer_height)
+            target.merge_transformed_page(layer_page, Transformation(matrix), over=True, expand=False)
+        except unreadable as exc:
+            raise SearchablePdfError('pdf_invalid', f'Page {number} of the PDF could not be read: {exc}') from exc
         added.append(number)
 
     with open(output_path, 'wb') as handle:
