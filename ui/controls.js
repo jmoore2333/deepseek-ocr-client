@@ -36,7 +36,8 @@
    * snapshot: {
    *   backendState: 'starting'|'ready'|'exited'|'restarting'|'error',
    *   health: null | {reachable, modelLoaded, loadingInProgress},
-   *   modelLoadInFlight, ocrState: 'idle'|'waiting-model'|'preparing'|'processing',
+   *   modelLoadInFlight, modelLoadCancelRequested,
+   *   ocrState: 'idle'|'waiting-model'|'preparing'|'processing',
    *   queue: {active, paused, pending, total, canRetryFailed}, queueRunInFlight,
    *   hasInput
    * }
@@ -89,6 +90,13 @@
       loadModel = control(!backendReady, notReady, { label: 'Load Model', loaded: false });
     }
 
+    // Shown only while a load runs; the backend stops a download at once.
+    const cancelRequested = Boolean(snapshot.modelLoadCancelRequested);
+    const cancelModelLoad = control(!modelLoading || cancelRequested, '', {
+      visible: modelLoading,
+      label: cancelRequested ? 'Canceling…' : 'Cancel Load'
+    });
+
     let ocrTitle = '';
     if (!backendReady) {
       ocrTitle = notReady;
@@ -119,6 +127,7 @@
       server,
       model,
       loadModel,
+      cancelModelLoad,
       ocr,
       selectInput: control(ocrBusy, 'Wait for the current OCR run to finish.'),
       clearInput: control(ocrBusy, 'Wait for the current OCR run to finish.'),

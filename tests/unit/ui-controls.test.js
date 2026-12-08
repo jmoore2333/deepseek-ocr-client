@@ -63,6 +63,20 @@ describe('computeControlState', () => {
     assert.equal(state({ health: { ...READY_HEALTH, modelLoaded: true } }).loadModel.loaded, true);
   });
 
+  it('shows Cancel Load only while a load runs, and once while the cancel is on its way', () => {
+    for (const overrides of [{}, { health: { ...READY_HEALTH, modelLoaded: true } }, { backendState: 'exited', modelLoadInFlight: true }]) {
+      const idle = state(overrides).cancelModelLoad;
+      assert.equal(idle.visible, false, JSON.stringify(overrides));
+      assert.equal(idle.disabled, true, JSON.stringify(overrides));
+    }
+    for (const overrides of [{ modelLoadInFlight: true }, { health: { ...READY_HEALTH, loadingInProgress: true } }]) {
+      const loading = state(overrides).cancelModelLoad;
+      assert.deepEqual([loading.visible, loading.disabled, loading.label], [true, false, 'Cancel Load'], JSON.stringify(overrides));
+    }
+    const canceling = state({ modelLoadInFlight: true, modelLoadCancelRequested: true }).cancelModelLoad;
+    assert.deepEqual([canceling.visible, canceling.disabled, canceling.label], [true, true, 'Canceling…']);
+  });
+
   it('keeps Run OCR clickable while the model loads, and shows the waiting state once clicked', () => {
     const loading = state({ modelLoadInFlight: true });
     assert.equal(loading.ocr.disabled, false);

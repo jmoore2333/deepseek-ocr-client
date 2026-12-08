@@ -6,6 +6,11 @@ const uiGrounding = window.OcrUi.grounding;
 const uiControls = window.OcrUi.controls;
 const uiRetention = window.OcrUi.retention;
 const uiQueueSummary = window.OcrUi.queueSummary;
+const uiInputTypes = window.OcrUi.inputTypes;
+const uiQueueItems = window.OcrUi.queueItems;
+const uiResultNotes = window.OcrUi.resultNotes;
+const uiModelLoad = window.OcrUi.modelLoad;
+const uiSetupStatus = window.OcrUi.setupStatus;
 
 // DOM Elements
 const dropZone = document.getElementById('drop-zone');
@@ -18,6 +23,9 @@ const downloadSearchablePdfBtn = document.getElementById('download-searchable-pd
 const ocrBtn = document.getElementById('ocr-btn');
 const ocrBtnText = document.getElementById('ocr-btn-text');
 const loadModelBtn = document.getElementById('load-model-btn');
+const cancelLoadBtn = document.getElementById('cancel-load-btn');
+const openResultFolderBtn = document.getElementById('open-result-folder-btn');
+const resultNotes = document.getElementById('result-notes');
 const copyBtn = document.getElementById('copy-btn');
 const previewSection = document.getElementById('preview-section');
 const imagePreview = document.getElementById('image-preview');
@@ -55,6 +63,9 @@ const startupProgressBar = document.getElementById('startup-progress-bar');
 const startupDetails = document.getElementById('startup-details');
 const startupDetailsText = document.getElementById('startup-details-text');
 const startupActions = document.getElementById('startup-actions');
+const startupHint = document.getElementById('startup-hint');
+const startupCode = document.getElementById('startup-code');
+const cancelSetupBtn = document.getElementById('cancel-setup-btn');
 const restartBackendBtn = document.getElementById('restart-backend-btn');
 const copyStartupDetailsBtn = document.getElementById('copy-startup-details-btn');
 const startupDiagnosticsBtn = document.getElementById('startup-diagnostics-btn');
@@ -70,6 +81,7 @@ const customSettingsChip = document.getElementById('custom-settings-chip');
 const resetSettingsBtn = document.getElementById('reset-settings-btn');
 
 // Queue elements
+const queuePanel = document.getElementById('queue-panel');
 const queueCount = document.getElementById('queue-count');
 const addFilesBtn = document.getElementById('add-files-btn');
 const addFolderBtn = document.getElementById('add-folder-btn');
@@ -149,7 +161,6 @@ const DEFAULT_OCR_SETTINGS = Object.freeze({
     cropMode: true,
     pdfPageRange: ''
 });
-const QUEUE_STATUSES = ['pending', 'processing', 'completed', 'failed'];
 const UI_MODE_STORAGE_KEY = 'deepseek-ocr-ui-mode';
 const LABEL_FONT = '500 12px system-ui, -apple-system, "Segoe UI", sans-serif';
 const LABEL_PADDING = 4;
@@ -159,10 +170,12 @@ const SKIPPED_NAMES_SHOWN = 5;
 
 // Backend, model, OCR and queue state; every control is rendered from it.
 const appState = {
-    backend: { state: 'starting', message: '', code: null, stderrTail: '' },
+    backend: { state: 'starting', message: '', code: null, hint: '', stderrTail: '' },
     startup: null,
     health: null,
     modelLoadInFlight: false,
+    modelLoadCancelRequested: false,
+    setupCancelRequested: false,
     ocrState: 'idle',
     queue: { active: false, paused: false, pending: 0, total: 0, canRetryFailed: false },
     queueRunInFlight: false
@@ -186,6 +199,9 @@ let uiMode = 'basic';
 let retentionPolicyState = null;
 let retentionOutputsDir = '';
 const progressBarStates = new WeakMap();
+// The file types the app takes, from main (lib/input-types.js); see loadSupportedTypes().
+let supportedExtensions = [];
+let supportedTypesPromise = null;
 
 // Path helpers for POSIX and Windows paths alike (the renderer has no Node 'path').
 function getBaseName(filePath) {
@@ -397,10 +413,16 @@ function showMessage(message, type = 'info') {
     addMessageCard(card, { autoHideMs: transient ? 6000 : 0 });
 }
 
-// A readable error with the original text as details and, for an engine that
-// is not running, a Restart action.
-function showError(error, { title = '' } = {}) {
-    const described = uiErrors.describeError(error);
+// A readable error with the original text as details, and the next step as
+// an action: Restart for an engine that is not running, Export Diagnostics for
+// an internal failure. error: a string, an Error or an IPC failure
+// ({error, error_code, data}). note: one more sentence after the summary.
+function describeAppError(error) {
+    return uiErrors.describeError(error, { typesLabel: uiInputTypes.describeTypeList(supportedExtensions) || undefined });
+}
+
+function showError(error, { title = '', note = '' } = {}) {
+    const described = describeAppError(error);
     const actions = [];
     if (described.action === uiErrors.RESTART_BACKEND) {
         actions.push({
@@ -410,15 +432,31 @@ function showError(error, { title = '' } = {}) {
                 restartEngine();
             }
         });
+    } else if (described.action === uiErrors.EXPORT_DIAGNOSTICS) {
+        actions.push({
+            label: 'Export Diagnostics',
+            run: () => exportDiagnosticsBundle(diagnosticsBtn)
+        });
     }
-    const card = buildMessageCard('error', {
+    // A canceled load is what the user asked for: a notice, not an alarm.
+    const type = error && error.error_code === 'cancelled' ? 'warning' : 'error';
+    const card = buildMessageCard(type, {
         title,
-        summary: described.summary,
+        summary: [described.summary, note].filter(Boolean).join(' '),
         details: described.details,
         actions
     });
     addMessageCard(card);
     return described;
+}
+
+// An IPC failure ({error, error_code, data}) as an Error, so it can be thrown
+// and still be described by its code.
+function toAppError(failure, fallback) {
+    const error = new Error((failure && failure.error) || fallback);
+    error.error_code = failure && failure.error_code ? failure.error_code : undefined;
+    error.data = failure && failure.data ? failure.data : undefined;
+    return error;
 }
 
 // A notice that stays until it is dismissed, whatever other messages appear.
@@ -462,6 +500,7 @@ function renderControls() {
         backendState: appState.backend.state,
         health: appState.health,
         modelLoadInFlight: appState.modelLoadInFlight,
+        modelLoadCancelRequested: appState.modelLoadCancelRequested,
         ocrState: appState.ocrState,
         queue: appState.queue,
         queueRunInFlight: appState.queueRunInFlight,
@@ -484,6 +523,10 @@ function renderControls() {
         loadModelBtn.textContent = controls.loadModel.label;
     }
     loadModelBtn.classList.toggle('btn-loaded', controls.loadModel.loaded);
+    applyControl(cancelLoadBtn, controls.cancelModelLoad);
+    if (cancelLoadBtn.textContent !== controls.cancelModelLoad.label) {
+        cancelLoadBtn.textContent = controls.cancelModelLoad.label;
+    }
 
     applyControl(ocrBtn, controls.ocr);
     ocrBtnText.textContent = controls.ocr.label;
@@ -510,6 +553,14 @@ function renderControls() {
     startupActions.hidden = !(engineDown || restarting || startupFailed);
     restartBackendBtn.disabled = restarting;
     restartBackendBtn.textContent = restarting ? 'Restarting…' : 'Restart OCR engine';
+    // Only while a setup step runs that main can stop.
+    const canCancelSetup = uiSetupStatus.canCancelSetup(appState.startup);
+    if (!canCancelSetup) {
+        appState.setupCancelRequested = false;
+    }
+    cancelSetupBtn.hidden = !canCancelSetup;
+    cancelSetupBtn.disabled = appState.setupCancelRequested;
+    cancelSetupBtn.textContent = appState.setupCancelRequested ? 'Canceling…' : 'Cancel Setup';
 }
 
 function setOcrState(nextState) {
@@ -552,6 +603,9 @@ async function refreshStatus() {
     } catch (error) {
         appState.health = { reachable: false, modelLoaded: false, loadingInProgress: false };
     }
+    if (!appState.modelLoadInFlight && !appState.health.loadingInProgress) {
+        appState.modelLoadCancelRequested = false;
+    }
     renderControls();
 }
 
@@ -584,6 +638,7 @@ function applyBackendState(payload) {
         state: payload.state || 'starting',
         message: payload.message || '',
         code: payload.code ?? null,
+        hint: typeof payload.hint === 'string' ? payload.hint : '',
         stderrTail: payload.stderrTail || ''
     };
     if (appState.backend.state !== 'ready') {
@@ -617,7 +672,7 @@ async function restartEngine() {
     try {
         const result = await api.restartBackend();
         if (!result.success) {
-            showError(result.error, { title: 'The OCR engine could not restart' });
+            showError(result, { title: 'The OCR engine could not restart' });
         } else {
             showMessage('The OCR engine is running again.', 'success');
         }
@@ -632,49 +687,50 @@ async function restartEngine() {
     }
 }
 
-// Polls /progress until the model is loaded, fails or the time is up.
-async function waitForModelLoadCompletion(timeoutMs = 1200000, pollMs = 500) {
-    const startedAt = Date.now();
-    let lastPercent = 0;
-    let loopCount = 0;
+async function fetchHealthSnapshot() {
+    try {
+        const result = await api.checkServerStatus();
+        if (result.success && result.data) {
+            return {
+                modelLoaded: Boolean(result.data.model_loaded),
+                loadingInProgress: Boolean(result.data.loading_in_progress)
+            };
+        }
+    } catch (error) {
+        // A failed check is retried on the next poll.
+    }
+    return null;
+}
 
-    while (Date.now() - startedAt < timeoutMs) {
+// Follows /progress until the load succeeds or the backend reports its error
+// (error_code and error). No time limit: a stalled download ends on its own
+// with download_failed, and Cancel Load stops a load at any time.
+async function waitForModelLoadCompletion(pollMs = 500) {
+    let idlePolls = 0;
+    for (;;) {
         if (appState.backend.state !== 'ready') {
-            throw new Error('The OCR backend is not running.');
+            throw toAppError({ error: 'The OCR backend is not running.', error_code: 'backend_unreachable' });
         }
-        loopCount += 1;
+        let progress = null;
         try {
-            const data = await fetchProgress();
-
-            if (data.status === 'loading') {
-                lastPercent = Math.max(lastPercent, clampPercent(data.progress_percent));
-                const stageText = data.message || data.stage || 'Preparing model...';
-                showProgress(`Loading model ${lastPercent}% - ${stageText}`);
-            } else if (data.status === 'loaded') {
-                return data;
-            } else if (data.status === 'error') {
-                return data;
-            }
+            progress = await fetchProgress();
         } catch (error) {
-            // Transient polling failures are expected while backend state changes.
+            // Transient polling failures are expected while the backend state changes.
         }
-
-        // Some backends can report model loaded before progress leaves warmup.
-        if (loopCount % 3 === 0) {
-            try {
-                const statusResult = await api.checkServerStatus();
-                if (statusResult.success && statusResult.data?.model_loaded) {
-                    return { status: 'loaded', message: 'Model loaded (health endpoint confirmed)' };
-                }
-            } catch (error) {
-                // Ignore transient health-check failures while backend starts.
-            }
+        if (progress && progress.status === 'loading') {
+            showProgress(uiModelLoad.describeLoadProgress(progress, { cancelRequested: appState.modelLoadCancelRequested }));
         }
-
+        const health = await fetchHealthSnapshot();
+        const step = uiModelLoad.nextLoadStep(progress, health, idlePolls);
+        if (step.outcome === 'loaded') {
+            return;
+        }
+        if (step.outcome === 'failed' || step.outcome === 'ended') {
+            throw toAppError(step, 'Model loading failed.');
+        }
+        idlePolls = step.idlePolls;
         await sleep(pollMs);
     }
-
-    return { status: 'timeout', message: 'Timed out waiting for model loading progress' };
 }
 
 // One model load at a time: Load Model, Run OCR and Process Queue share it.
@@ -683,6 +739,7 @@ function startModelLoad() {
         return modelLoadPromise;
     }
     appState.modelLoadInFlight = true;
+    appState.modelLoadCancelRequested = false;
     renderControls();
     showProgress('Loading model…');
     const markLoaded = () => {
@@ -694,25 +751,15 @@ function startModelLoad() {
     modelLoadPromise = (async () => {
         const loadResult = await api.loadModel();
         if (!loadResult.success) {
-            throw new Error(loadResult.error || 'The model could not start loading.');
+            // 422 unsupported_hardware or 500 load_failed: nothing was downloaded.
+            throw toAppError(loadResult, 'The model could not start loading.');
         }
-        const finalProgress = await waitForModelLoadCompletion(1200000, 600);
-        if (finalProgress.status === 'loaded') {
-            markLoaded();
-            return;
-        }
-        if (finalProgress.status === 'error') {
-            throw new Error(finalProgress.message || 'Model loading failed');
-        }
-        const finalStatus = await api.checkServerStatus().catch(() => null);
-        if (finalStatus && finalStatus.success && finalStatus.data?.model_loaded) {
-            markLoaded();
-            return;
-        }
-        throw new Error('Model loading timed out. Check diagnostics and try again.');
+        await waitForModelLoadCompletion(600);
+        markLoaded();
     })().finally(() => {
         modelLoadPromise = null;
         appState.modelLoadInFlight = false;
+        appState.modelLoadCancelRequested = false;
         renderControls();
         refreshStatus();
     });
@@ -723,7 +770,7 @@ function startModelLoad() {
 async function ensureModelLoaded(onWait) {
     const statusResult = await api.checkServerStatus();
     if (!statusResult.success) {
-        throw new Error(statusResult.error || 'The OCR backend is not running.');
+        throw toAppError({ error_code: 'backend_unreachable', ...statusResult }, 'The OCR backend is not running.');
     }
     if (statusResult.data?.model_loaded) {
         return;
@@ -739,15 +786,43 @@ async function loadModel() {
         await startModelLoad();
         showMessage('Model loaded.', 'success');
     } catch (error) {
-        showError(error, { title: 'The model could not be loaded' });
+        showError(error, { title: error.error_code === 'cancelled' ? 'Model loading canceled' : 'The model could not be loaded' });
     } finally {
         hideProgress();
+    }
+}
+
+// The backend stops a download at once, and a load that reads weights when
+// that step ends; the load then reports error_code 'cancelled'.
+async function cancelModelLoad() {
+    if (!appState.modelLoadInFlight && !(appState.health && appState.health.loadingInProgress)) {
+        return;
+    }
+    appState.modelLoadCancelRequested = true;
+    renderControls();
+    showProgress(uiModelLoad.describeLoadProgress(null, { cancelRequested: true }));
+    try {
+        const result = await api.cancelModelLoad();
+        if (!result.success && result.error_code !== 'not_loading') {
+            appState.modelLoadCancelRequested = false;
+            showError(result, { title: 'The model load could not be canceled' });
+        }
+    } catch (error) {
+        appState.modelLoadCancelRequested = false;
+        showError(error, { title: 'The model load could not be canceled' });
+    }
+    renderControls();
+    if (!appState.modelLoadInFlight) {
+        // A load started elsewhere (MCP or an earlier window): show when it ends.
+        hideProgress();
+        await refreshStatus();
     }
 }
 
 // ============= Startup =============
 
 window.addEventListener('DOMContentLoaded', () => {
+    loadSupportedTypes();
     initializeUiMode();
     setupEventListeners();
     renderControls();
@@ -793,10 +868,25 @@ function renderStartupStatus(status) {
 
     let summary = status.message || 'Preparing application...';
     let details = '';
+    let hint = '';
+    let code = '';
     if (state === 'error') {
         const described = uiErrors.describeStartupFailure(status.message);
         summary = described.summary;
         details = described.details;
+        // A failed setup names its error code and what to do next.
+        const setupError = uiSetupStatus.describeSetupError(appState.backend);
+        if (setupError) {
+            if (setupError.code === 'setup_cancelled') {
+                details = '';
+            } else {
+                // The setup's own message stays under Details.
+                details = details || summary;
+                code = setupError.code;
+            }
+            summary = setupError.summary;
+            hint = setupError.hint;
+        }
         const tail = appState.backend.stderrTail;
         if (tail && !details.includes(tail)) {
             details = [details, 'Last backend output:', tail].filter(Boolean).join('\n');
@@ -805,6 +895,10 @@ function renderStartupStatus(status) {
     if (startupMessage.textContent !== summary) {
         startupMessage.textContent = summary;
     }
+    startupHint.textContent = hint;
+    startupHint.hidden = !hint;
+    startupCode.textContent = code ? `Error code: ${code}` : '';
+    startupCode.hidden = !code;
     startupDetails.hidden = !details;
     startupDetailsText.textContent = details;
     copyStartupDetailsBtn.hidden = !details;
@@ -818,6 +912,27 @@ function renderStartupStatus(status) {
             startupPanel.style.display = 'none';
         }, 1600);
     }
+}
+
+// Stops first-run setup; the start then fails with 'setup_cancelled' and the
+// panel says how to start it again (Restart OCR engine).
+async function cancelSetup() {
+    if (appState.setupCancelRequested) {
+        return;
+    }
+    appState.setupCancelRequested = true;
+    renderControls();
+    try {
+        const result = await api.cancelSetup();
+        if (!result.success) {
+            appState.setupCancelRequested = false;
+            showMessage(result.error || 'No setup is running.', 'info');
+        }
+    } catch (error) {
+        appState.setupCancelRequested = false;
+        showError(error, { title: 'Setup could not be canceled' });
+    }
+    renderControls();
 }
 
 async function initializeStartupStatus() {
@@ -886,23 +1001,30 @@ function setupEventListeners() {
     dropZone.addEventListener('drop', async (e) => {
         e.preventDefault();
         dropZone.classList.remove('is-drag-over');
+        await openDroppedFile(Array.from(e.dataTransfer.files || []));
+    });
 
-        const file = e.dataTransfer.files[0];
-        if (!file) {
+    // The queue panel takes every file dropped on it.
+    queuePanel.addEventListener('dragover', (e) => {
+        if (!isFileDrag(e)) {
             return;
         }
-        if (!(file.type.startsWith('image/') || file.type === 'application/pdf' || isPdfPath(file.name))) {
-            showMessage('Please drop an image or PDF file', 'error');
+        e.preventDefault();
+        e.dataTransfer.dropEffect = addFilesBtn.disabled ? 'none' : 'copy';
+        queuePanel.classList.toggle('is-drag-over', !addFilesBtn.disabled);
+    });
+    queuePanel.addEventListener('dragleave', (e) => {
+        if (!queuePanel.contains(e.relatedTarget)) {
+            queuePanel.classList.remove('is-drag-over');
+        }
+    });
+    queuePanel.addEventListener('drop', async (e) => {
+        if (!isFileDrag(e)) {
             return;
         }
-        // File objects carry no path; the preload resolves it (and main
-        // approves it for OCR) only for a file the user really dropped.
-        const filePath = await api.getPathForFile(file);
-        if (!filePath) {
-            showMessage('The dropped file could not be opened. Choose it with the file picker instead.', 'error');
-            return;
-        }
-        loadImage(filePath);
+        e.preventDefault();
+        queuePanel.classList.remove('is-drag-over');
+        await addDroppedFilesToQueue(Array.from(e.dataTransfer.files || []));
     });
 
     // OCR
@@ -910,9 +1032,11 @@ function setupEventListeners() {
 
     // Load model
     loadModelBtn.addEventListener('click', loadModel);
+    cancelLoadBtn.addEventListener('click', cancelModelLoad);
 
     // Copy results
     copyBtn.addEventListener('click', copyResults);
+    openResultFolderBtn.addEventListener('click', openResultFolder);
 
     // Download zip
     downloadZipBtn.addEventListener('click', downloadZip);
@@ -946,6 +1070,7 @@ function setupEventListeners() {
 
     // Startup panel
     restartBackendBtn.addEventListener('click', restartEngine);
+    cancelSetupBtn.addEventListener('click', cancelSetup);
     copyStartupDetailsBtn.addEventListener('click', () => copyText(startupDetailsText.textContent, copyStartupDetailsBtn));
     startupDiagnosticsBtn.addEventListener('click', () => exportDiagnosticsBundle(startupDiagnosticsBtn));
     preflightCloseBtn.addEventListener('click', () => {
@@ -963,6 +1088,7 @@ function setupEventListeners() {
     retryFailedBtn.addEventListener('click', retryFailedQueueItems);
     clearQueueBtn.addEventListener('click', clearQueue);
     openOutputBtn.addEventListener('click', openOutputFolder);
+    queueList.addEventListener('click', handleQueueItemClick);
     preflightBtn.addEventListener('click', runPreflightCheck);
     diagnosticsBtn.addEventListener('click', () => exportDiagnosticsBundle(diagnosticsBtn));
     uiModeBasicBtn.addEventListener('click', () => applyUiMode('basic'));
@@ -1439,7 +1565,7 @@ async function exportDiagnosticsBundle(button = diagnosticsBtn) {
             button.textContent = 'Diagnostics Saved';
             showMessage(`Diagnostics exported: ${result.filePath}`, 'success');
         } else if (!result.canceled) {
-            showError(result.error, { title: 'Diagnostics export failed' });
+            showError(result, { title: 'Diagnostics export failed' });
         }
     } catch (error) {
         showError(error, { title: 'Diagnostics export failed' });
@@ -1452,6 +1578,119 @@ async function exportDiagnosticsBundle(button = diagnosticsBtn) {
 }
 
 // ============= Input =============
+
+// The file types the app takes: main's one list (lib/input-types.js). Asked
+// again on the next drop if the first request failed.
+function loadSupportedTypes() {
+    if (!supportedTypesPromise) {
+        supportedTypesPromise = api.getSupportedInputTypes()
+            .then((result) => {
+                if (result && result.success && Array.isArray(result.extensions)) {
+                    supportedExtensions = result.extensions.filter((extension) => typeof extension === 'string');
+                }
+            })
+            .catch((error) => {
+                console.error('Failed to get the supported file types:', error);
+            })
+            .then(() => {
+                if (supportedExtensions.length === 0) {
+                    supportedTypesPromise = null;
+                }
+                return supportedExtensions;
+            });
+    }
+    return supportedTypesPromise;
+}
+
+// Dropped files by type. Without the list (main did not answer) every file
+// goes on: main and the backend still refuse other types, and say so.
+function splitDroppedFiles(files, extensions) {
+    return extensions.length > 0
+        ? uiInputTypes.partitionByType(files, extensions)
+        : { accepted: files, rejected: [] };
+}
+
+function isFileDrag(event) {
+    const types = event.dataTransfer ? Array.from(event.dataTransfer.types || []) : [];
+    return types.includes('Files');
+}
+
+// File objects carry no path; the preload resolves one (and main approves it,
+// like a file picked in the dialog) only for a file the user really dropped.
+async function resolveDroppedFiles(files) {
+    const paths = await Promise.all(files.map((file) => api.getPathForFile(file).catch(() => null)));
+    const resolved = [];
+    const unopened = [];
+    paths.forEach((filePath, index) => {
+        if (filePath) {
+            resolved.push(filePath);
+        } else {
+            unopened.push(files[index].name || 'Unnamed file');
+        }
+    });
+    return { resolved, unopened };
+}
+
+function describeUnopenedFiles(names) {
+    if (names.length === 0) {
+        return '';
+    }
+    const shown = names.slice(0, uiInputTypes.NAMES_SHOWN).map((name) => uiFormat.truncateGraphemes(name, 60));
+    const more = names.length > shown.length ? `, and ${names.length - shown.length} more` : '';
+    return `Could not open ${names.length} dropped ${names.length === 1 ? 'file' : 'files'}: ${shown.join(', ')}${more}. ` +
+        'Choose them with Add Files instead.';
+}
+
+// The input area opens one file; others dropped with it are named.
+async function openDroppedFile(files) {
+    if (files.length === 0) {
+        return;
+    }
+    const extensions = await loadSupportedTypes();
+    const { accepted, rejected } = splitDroppedFiles(files, extensions);
+    const skippedNote = uiInputTypes.describeUnsupportedFiles(rejected.map((file) => file.name), extensions);
+    if (accepted.length === 0) {
+        showMessage(skippedNote, 'warning');
+        return;
+    }
+    const filePath = await api.getPathForFile(accepted[0]).catch(() => null);
+    if (!filePath) {
+        showMessage('The dropped file could not be opened. Choose it with the file picker instead.', 'error');
+        return;
+    }
+    await loadImage(filePath);
+    const notes = [skippedNote];
+    if (accepted.length > 1) {
+        notes.push(`Opened only ${uiFormat.truncateGraphemes(accepted[0].name, 60)}. Drop several files on the queue to add them all.`);
+    }
+    const note = notes.filter(Boolean).join(' ');
+    if (note) {
+        showMessage(note, 'warning');
+    }
+}
+
+// Every supported file dropped on the queue panel is added to the queue.
+async function addDroppedFilesToQueue(files) {
+    if (files.length === 0) {
+        return;
+    }
+    if (addFilesBtn.disabled) {
+        showMessage(addFilesBtn.title || 'Files cannot be added to the queue right now.', 'warning');
+        return;
+    }
+    const extensions = await loadSupportedTypes();
+    const { accepted, rejected } = splitDroppedFiles(files, extensions);
+    const { resolved, unopened } = await resolveDroppedFiles(accepted);
+    const note = [
+        uiInputTypes.describeUnsupportedFiles(rejected.map((file) => file.name), extensions),
+        describeUnopenedFiles(unopened)
+    ].filter(Boolean).join(' ');
+    if (resolved.length === 0) {
+        showMessage(note || 'No files were added to the queue.', 'warning');
+        return;
+    }
+    await addToQueue(resolved, { note });
+}
 
 async function selectImage() {
     if (appState.ocrState !== 'idle') {
@@ -1482,10 +1721,42 @@ function clearStage() {
     clearOverlay();
 }
 
-// Forget the inspector's output: its actions disappear with it.
+// Forget the inspector's output: its actions and notes disappear with it.
 function clearOutput() {
     output = null;
+    renderResultNotes(null);
     updateResultActions();
+}
+
+// Under a single result: cut-off pages, the backend's warnings and settings it
+// changed, all as plain text.
+function renderResultNotes(data) {
+    const notes = data ? uiResultNotes.buildResultNotes(data) : null;
+    if (!uiResultNotes.hasNotes(notes)) {
+        resultNotes.hidden = true;
+        resultNotes.replaceChildren();
+        return;
+    }
+    const children = [];
+    if (notes.truncation) {
+        children.push(createElement('p', { className: 'result-note result-note-truncated', text: notes.truncation }));
+    }
+    if (notes.settings.length) {
+        const changes = notes.settings.map((change) => `${change.label} ${change.applied} (you chose ${change.requested})`);
+        children.push(createElement('p', {
+            className: 'result-note result-note-settings',
+            text: `The model ran with other settings: ${changes.join(', ')}.`
+        }));
+    }
+    if (notes.warnings.length) {
+        const list = createElement('ul', { className: 'result-note-warnings', attrs: { 'aria-label': 'Warnings' } });
+        for (const warning of notes.warnings) {
+            list.appendChild(createElement('li', { text: warning, attrs: { dir: 'auto' } }));
+        }
+        children.push(list);
+    }
+    resultNotes.replaceChildren(...children);
+    resultNotes.hidden = false;
 }
 
 function updateResultActions() {
@@ -1494,6 +1765,7 @@ function updateResultActions() {
         button.style.display = visible ? 'inline-block' : 'none';
     };
     show(copyBtn, Boolean(single && single.resultText));
+    show(openResultFolderBtn, Boolean(single && single.hasRunFolder));
     show(downloadZipBtn, Boolean(single && single.promptType === 'document' && single.resultText));
     show(downloadSearchablePdfBtn, Boolean(single && single.isPdf && isPdfPath(single.inputPath)));
     const advanced = uiMode === 'advanced';
@@ -1985,9 +2257,19 @@ function showSingleResult(data, run) {
         resultText,
         rawTokens,
         isPdf: Boolean(data.is_pdf),
-        pageLabels: Array.isArray(data.page_labels) ? data.page_labels : null
+        pageLabels: Array.isArray(data.page_labels) ? data.page_labels : null,
+        // main recorded this run's folder (outputs/single_…) for Open Folder.
+        hasRunFolder: typeof data.run_folder === 'string' && RUN_FOLDER_NAME.test(data.run_folder)
     };
+    renderResultNotes(data);
     updateResultActions();
+}
+
+async function openResultFolder() {
+    const result = await api.openFolder('single');
+    if (!result.success) {
+        showError(result, { title: "The results folder couldn't be opened" });
+    }
 }
 
 function showRunError(error) {
@@ -1997,6 +2279,10 @@ function showRunError(error) {
     const box = createElement('div', { className: 'result-error', attrs: { role: 'note' } });
     box.appendChild(createElement('p', { className: 'result-error-title', text: 'OCR failed' }));
     box.appendChild(createElement('p', { text: described.summary, attrs: { dir: 'auto' } }));
+    if (described.details) {
+        // The OCR engine's own words, kept in view after the message is dismissed.
+        box.appendChild(createElement('p', { className: 'result-error-details', text: described.details, attrs: { dir: 'auto' } }));
+    }
     resultsContent.classList.remove('is-plain', 'is-document');
     resultsContent.replaceChildren(box);
 }
@@ -2056,9 +2342,9 @@ async function performOCR() {
                 const data = await fetchProgress();
 
                 if (data.status === 'loading') {
-                    const percent = clampPercent(data.progress_percent || 0);
-                    const stageText = data.message || data.stage || 'Loading model...';
-                    progressStatus.textContent = `Loading model ${percent}% - ${stageText}`;
+                    progressStatus.textContent = uiModelLoad.describeLoadProgress(data, {
+                        cancelRequested: appState.modelLoadCancelRequested
+                    });
                     return;
                 }
 
@@ -2122,7 +2408,7 @@ async function performOCR() {
             showSingleResult(result.data, run);
             showMessage('OCR completed.', 'success');
         } else {
-            showRunError(result.error);
+            showRunError(result);
         }
     } catch (error) {
         if (!reportInputError(error)) {
@@ -2163,7 +2449,7 @@ async function downloadZip() {
             downloadZipBtn.textContent = 'Saved';
             showMessage('ZIP file saved.', 'success');
         } else if (!result.canceled) {
-            showError(result.error || 'Unknown error', { title: 'The ZIP could not be saved' });
+            showError(result, { title: 'The ZIP could not be saved' });
         }
     } catch (error) {
         showError(error, { title: 'The ZIP could not be saved' });
@@ -2196,7 +2482,7 @@ async function downloadSearchablePdf() {
             downloadSearchablePdfBtn.textContent = 'Saved';
             showMessage(`Searchable PDF saved: ${result.filePath}`, 'success');
         } else if (!result.canceled) {
-            showError(result.error || 'Unknown error', { title: 'The searchable PDF could not be saved' });
+            showError(result, { title: 'The searchable PDF could not be saved' });
         }
     } catch (error) {
         showError(error, { title: 'The searchable PDF could not be saved' });
@@ -2248,7 +2534,7 @@ async function addFolderToQueue() {
     }
     const listResult = await api.listFolderInputs(result.folderPath);
     if (!listResult.success) {
-        showError(listResult.error, { title: "The folder couldn't be read" });
+        showError(listResult, { title: "The folder couldn't be read" });
         return;
     }
 
@@ -2264,14 +2550,16 @@ async function addToQueue(filePaths, { note = '' } = {}) {
     try {
         const settings = collectOcrSettings({ includesPdf: filePaths.some(isPdfPath) });
         const result = await api.addToQueue({ filePaths, ...settings });
+        // Files main or the backend skipped, each with its reason.
+        const extra = [note, uiInputTypes.describeSkippedUploads(result.data?.skipped)].filter(Boolean).join(' ');
 
         if (result.success) {
             const added = Number(result.data?.added) || 0;
-            showMessage([`Added ${added} ${added === 1 ? 'file' : 'files'} to the queue.`, note].filter(Boolean).join(' '), note ? 'warning' : 'success');
-            await updateQueueDisplay();
+            showMessage([`Added ${added} ${added === 1 ? 'file' : 'files'} to the queue.`, extra].filter(Boolean).join(' '), extra ? 'warning' : 'success');
         } else {
-            showError(result.error, { title: "Files couldn't be added to the queue" });
+            showError(result, { title: "Files couldn't be added to the queue", note: extra });
         }
+        await updateQueueDisplay();
     } catch (error) {
         if (!reportInputError(error)) {
             showError(error, { title: "Files couldn't be added to the queue" });
@@ -2303,11 +2591,7 @@ async function updateQueueDisplay() {
 
         queueCount.textContent = String(appState.queue.total);
 
-        if (queueItems.length === 0) {
-            queueList.replaceChildren(createElement('p', { className: 'queue-empty', text: 'Queue is empty. Add files to begin.' }));
-        } else {
-            queueList.replaceChildren(...queueItems.map(createQueueItemElement));
-        }
+        renderQueueItems();
 
         const totalFiles = appState.queue.total;
         const completedFiles = (Number(queueData.completed) || 0) + (Number(queueData.failed) || 0);
@@ -2337,16 +2621,19 @@ function queueStatusText(item, status) {
         return `Processing... ${clampPercent(item.progress)}%${detail}`;
     }
     if (status === 'completed') {
-        return 'Completed ✓';
+        return item.truncated ? 'Completed, may be incomplete' : 'Completed ✓';
     }
     if (status === 'failed') {
-        return `Failed: ${uiErrors.describeError(item.error || 'Unknown error').summary}`;
+        return `Failed: ${describeAppError(item.error || 'Unknown error').summary}`;
+    }
+    if (status === 'canceled') {
+        return 'Canceled';
     }
     return 'Unknown';
 }
 
 function createQueueItemElement(item) {
-    const status = QUEUE_STATUSES.includes(item.status) ? item.status : 'unknown';
+    const status = uiQueueItems.normalizeStatus(item.status);
     const fileName = String(item.filename ?? '');
     const div = createElement('div', { className: `queue-item ${status}` });
     div.dataset.id = String(item.id);
@@ -2361,24 +2648,109 @@ function createQueueItemElement(item) {
     const badge = createElement('span', { className: `status-badge ${status}`, text: queueStatusText(item, status) });
     if (status === 'failed' && item.error) {
         badge.title = String(item.error);
+    } else if (status === 'completed') {
+        // Cut-off pages and the backend's warnings, as plain text.
+        const notes = uiResultNotes.buildResultNotes(item);
+        const lines = [notes.truncation, ...notes.warnings].filter(Boolean);
+        if (lines.length) {
+            badge.title = lines.join('\n');
+        }
     }
     statusEl.appendChild(badge);
     info.appendChild(statusEl);
 
+    // Buttons carry their action; queueList handles every click (handleQueueItemClick).
     const actions = createElement('div', { className: 'queue-item-actions' });
-    if (status === 'pending' && !appState.queue.active) {
-        const removeBtn = createElement('button', {
-            className: 'queue-item-remove',
-            text: 'Remove',
-            attrs: { 'aria-label': `Remove ${fileName} from the queue` }
+    const itemActions = uiQueueItems.queueItemActions(item, {
+        queueBusy: appState.queue.active || appState.queueRunInFlight,
+        platform: api.platform
+    });
+    for (const entry of itemActions) {
+        const button = createElement('button', {
+            className: `queue-item-action queue-item-${entry.action}`,
+            text: entry.label,
+            attrs: { type: 'button', 'aria-label': entry.ariaLabel, 'data-action': entry.action }
         });
-        removeBtn.addEventListener('click', () => removeFromQueue(item.id));
-        actions.appendChild(removeBtn);
+        button.disabled = appState.backend.state !== 'ready';
+        actions.appendChild(button);
     }
 
     div.appendChild(info);
     div.appendChild(actions);
     return div;
+}
+
+// Rebuilds the list, keeping keyboard focus on the same item's same button.
+function renderQueueItems() {
+    const focused = document.activeElement;
+    const focusedButton = focused && queueList.contains(focused) && focused.dataset ? focused.dataset.action : null;
+    const focusedItem = focusedButton ? focused.closest('.queue-item')?.dataset.id : null;
+    if (queueItems.length === 0) {
+        queueList.replaceChildren(createElement('p', { className: 'queue-empty', text: 'Queue is empty. Add files or drop them here.' }));
+    } else {
+        queueList.replaceChildren(...queueItems.map(createQueueItemElement));
+    }
+    if (focusedButton && focusedItem) {
+        const again = Array.from(queueList.querySelectorAll('.queue-item'))
+            .find((element) => element.dataset.id === focusedItem)
+            ?.querySelector(`[data-action="${focusedButton}"]`);
+        if (again) {
+            again.focus();
+        }
+    }
+}
+
+const QUEUE_ACTION_FAILURE_TITLES = {
+    open: "The results folder couldn't be opened",
+    show: "The result file couldn't be shown",
+    copy: "The result couldn't be copied",
+    retry: "The item couldn't be retried"
+};
+
+async function handleQueueItemClick(event) {
+    const button = event.target instanceof Element ? event.target.closest('button[data-action]') : null;
+    const row = button ? button.closest('.queue-item') : null;
+    if (!button || !row || button.disabled) {
+        return;
+    }
+    const action = button.dataset.action;
+    const item = queueItems.find((entry) => String(entry.id) === row.dataset.id);
+    if (!item) {
+        return;
+    }
+    const name = uiFormat.truncateGraphemes(String(item.filename ?? ''), 60);
+    let result;
+    try {
+        if (action === 'open') {
+            result = await api.openQueueItemFolder(item.id);
+        } else if (action === 'show') {
+            result = await api.showQueueItemResult(item.id);
+        } else if (action === 'copy') {
+            result = await api.copyQueueItemResult(item.id);
+            if (result.success) {
+                showMessage(`Copied the text of ${name}.`, 'success');
+            }
+        } else if (action === 'retry') {
+            result = await api.retryQueueItem(item.id);
+            if (result.success) {
+                showMessage(`${name} will run again. Choose Process Queue to start.`, 'success');
+                await updateQueueDisplay();
+            }
+        } else if (action === 'remove') {
+            await removeFromQueue(item.id);
+            return;
+        } else {
+            return;
+        }
+    } catch (error) {
+        result = { success: false, error: error.message };
+    }
+    if (!result.success) {
+        showError(result, { title: QUEUE_ACTION_FAILURE_TITLES[action] });
+        if (['not_found', 'not_retryable', 'input_missing', 'busy'].includes(result.error_code)) {
+            await updateQueueDisplay();
+        }
+    }
 }
 
 // The completion summary, built from text nodes in the app's theme.
@@ -2433,7 +2805,7 @@ async function processQueue() {
             output = { source: 'queue', runId: ++runCounter, queueFolder: currentQueueFolder };
             clearStage();
         } else {
-            showError(result.error, { title: 'The queue could not run' });
+            showError(result, { title: 'The queue could not run' });
         }
     } catch (error) {
         showError(error, { title: 'The queue could not run' });
@@ -2456,8 +2828,9 @@ async function pollQueueOnce() {
     const progressData = await fetchProgress();
 
     if (progressData.status === 'loading') {
-        const percent = clampPercent(progressData.progress_percent || 0);
-        progressStatus.textContent = `Loading model ${percent}% before processing queue...`;
+        progressStatus.textContent = uiModelLoad.describeLoadProgress(progressData, {
+            cancelRequested: appState.modelLoadCancelRequested
+        });
         return;
     }
     if (progressData.status !== 'processing') {
@@ -2535,7 +2908,7 @@ function stopQueuePolling() {
 async function pauseQueue() {
     const result = await api.pauseQueue();
     if (!result.success) {
-        showError(result.error, { title: 'The queue could not pause' });
+        showError(result, { title: 'The queue could not pause' });
         return;
     }
     progressStatus.textContent = 'Queue paused';
@@ -2545,7 +2918,7 @@ async function pauseQueue() {
 async function resumeQueue() {
     const result = await api.resumeQueue();
     if (!result.success) {
-        showError(result.error, { title: 'The queue could not resume' });
+        showError(result, { title: 'The queue could not resume' });
         return;
     }
     progressStatus.textContent = 'Queue resumed';
@@ -2558,7 +2931,7 @@ async function cancelQueue() {
     }
     const result = await api.cancelQueue();
     if (!result.success) {
-        showError(result.error, { title: 'The queue could not be canceled' });
+        showError(result, { title: 'The queue could not be canceled' });
         return;
     }
     progressStatus.textContent = 'Queue cancellation requested...';
@@ -2568,7 +2941,7 @@ async function cancelQueue() {
 async function retryFailedQueueItems() {
     const result = await api.retryFailedQueue();
     if (!result.success) {
-        showError(result.error, { title: 'Retry failed' });
+        showError(result, { title: 'Retry failed' });
         return;
     }
     const retriedCount = Number(result.data?.retried || 0);
@@ -2590,7 +2963,7 @@ async function clearQueue() {
             showMessage('Queue cleared.', 'success');
             await updateQueueDisplay();
         } else {
-            showError(result.error, { title: 'The queue could not be cleared' });
+            showError(result, { title: 'The queue could not be cleared' });
         }
     } catch (error) {
         showError(error, { title: 'The queue could not be cleared' });
@@ -2604,16 +2977,18 @@ async function removeFromQueue(itemId) {
         if (result.success) {
             await updateQueueDisplay();
         } else {
-            showError(result.error, { title: 'The item could not be removed' });
+            showError(result, { title: 'The item could not be removed' });
         }
     } catch (error) {
         showError(error, { title: 'The item could not be removed' });
     }
 }
 
+// main opens the folder it recorded for the last queue run, never a path from here.
 async function openOutputFolder() {
-    if (currentQueueFolder) {
-        await api.openFolder(currentQueueFolder);
+    const result = await api.openFolder('queue');
+    if (!result.success) {
+        showError(result, { title: "The results folder couldn't be opened" });
     }
 }
 
