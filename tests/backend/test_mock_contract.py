@@ -698,7 +698,7 @@ STATUS_VALUES = ('$.total', '$.pending', '$.processing', '$.completed', '$.faile
                  '$.is_processing', '$.can_retry_failed', '$.items[*].id', '$.items[*].filename',
                  '$.items[*].input_type', '$.items[*].status', '$.items[*].progress', '$.items[*].progress_detail',
                  '$.items[*].error', '$.items[*].truncated', '$.items[*].warnings', '$.items[*].page_truncated',
-                 '$.items[*].result_files', '$.current_file.id', '$.current_file.filename',
+                 '$.items[*].page_labels', '$.items[*].result_files', '$.current_file.id', '$.current_file.filename',
                  '$.current_file.prompt_type', '$.current_file.progress', '$.current_file.progress_detail')
 RUN_VALUES = ('$.completed', '$.failed', '$.total', '$.canceled', '$.truncated', '$.results[*].id',
               '$.results[*].filename', '$.results[*].status', '$.results[*].error', '$.results[*].result_files',

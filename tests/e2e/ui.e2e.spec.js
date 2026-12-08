@@ -695,6 +695,31 @@ test.describe('Queue items, drops, result notes, loading and setup', () => {
     await expect(window.locator('#process-queue-btn')).toBeEnabled();
   });
 
+  test('a cut-off queue PDF names its page from the page range, and a failed item can be removed', async () => {
+    const pdf = path.join(scratch, 'report-mock-truncated.pdf');
+    fs.copyFileSync(fixtures.pdfPath, pdf);
+    const failing = path.join(scratch, 'scan-mock-fail.png');
+    fs.writeFileSync(failing, makePng(8, 8));
+    ({ electronApp, window } = await launchApp(profile));
+    await useAdvancedMode(window);
+    await window.locator('#pdf-page-range').fill('2-3');
+    await stubOpenDialog(electronApp, [pdf, failing]);
+    await window.locator('#add-files-btn').click();
+    await expect(window.locator('.queue-item')).toHaveCount(2);
+    await window.locator('#process-queue-btn').click();
+    await expect(window.locator('.queue-summary')).toBeVisible({ timeout: 30000 });
+
+    // The mock cuts off the last page read: page 3 of the PDF, the second page of the range.
+    const badge = window.locator('.queue-item.completed .status-badge');
+    await expect(badge).toHaveText('Completed, may be incomplete');
+    await expect(badge).toHaveAttribute('title', /^The text of page 3 may be incomplete: /);
+
+    // A failed item can be removed while no run is going.
+    await window.locator('.queue-item.failed').locator('button', { hasText: 'Remove' }).click();
+    await expect(window.locator('.queue-item')).toHaveCount(1);
+    await expect(window.locator('.queue-item.completed')).toHaveCount(1);
+  });
+
   test('files dropped on the queue panel are all added, and other types are named', async () => {
     const notes = path.join(scratch, 'notes.txt');
     fs.writeFileSync(notes, 'not an image');

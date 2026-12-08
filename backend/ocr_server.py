@@ -1691,6 +1691,7 @@ def reset_queue_item(item, status='pending'):
     item['output_dir'] = None
     item['truncated'] = False
     item['page_truncated'] = [] if item.get('input_type') == 'pdf' else None
+    item['page_labels'] = [] if item.get('input_type') == 'pdf' else None
     item['warnings'] = []
 
 
@@ -1712,6 +1713,8 @@ def public_queue_item(item, include_results=True):
         entry['result_files'] = list(item.get('result_files') or [])
     if item.get('input_type') == 'pdf':
         entry['page_truncated'] = list(item.get('page_truncated') or [])
+        # page_truncated[i] belongs to PDF page page_labels[i] (a page range skips pages).
+        entry['page_labels'] = list(item.get('page_labels') or [])
     return entry
 
 
@@ -2253,6 +2256,7 @@ def process_queue_item(item, queue_folder, done_count, total_estimate):
             item['result_files'] = list(result['result_files'])
             item['truncated'] = result['truncated']
             item['page_truncated'] = result.get('page_truncated') if item['input_type'] == 'pdf' else None
+            item['page_labels'] = list(result.get('page_labels') or []) if item['input_type'] == 'pdf' else None
             item['warnings'] = list(item.get('warnings') or []) + [
                 warning for warning in result['warnings'] if warning not in (item.get('warnings') or [])]
         remove_queue_input(item)  # Completed: the uploaded copy is no longer needed.

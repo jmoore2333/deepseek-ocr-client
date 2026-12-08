@@ -1356,6 +1356,7 @@ function resetQueueItem(item, status = 'pending') {
     output_dir: null,
     truncated: false,
     page_truncated: item.input_type === 'pdf' ? [] : null,
+    page_labels: item.input_type === 'pdf' ? [] : null,
     warnings: []
   });
 }
@@ -1379,6 +1380,7 @@ function publicQueueItem(item, includeResults = true) {
   }
   if (item.input_type === 'pdf') {
     entry.page_truncated = [...(item.page_truncated || [])];
+    entry.page_labels = [...(item.page_labels || [])];
   }
   return entry;
 }
@@ -1566,6 +1568,7 @@ async function processQueueItem(item, queueFolder, doneCount, totalEstimate) {
       result_files: [...result.result_files],
       truncated: result.truncated,
       page_truncated: item.input_type === 'pdf' ? result.page_truncated : null,
+      page_labels: item.input_type === 'pdf' ? [...(result.page_labels || [])] : null,
       warnings: [...earlier, ...result.warnings.filter((warning) => !earlier.includes(warning))]
     });
     removeQueueInput(item); // Completed: the uploaded copy is no longer needed.

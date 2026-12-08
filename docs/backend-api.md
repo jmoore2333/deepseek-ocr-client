@@ -325,7 +325,8 @@ Item life cycle:
 `output_dir` (the item's folder in its queue run, full path; `null` while
 the item is pending), `result_files` (file names in `output_dir`, as in the
 `/queue/process` results; empty until the item completes), and for PDFs
-`page_truncated`. `GET /diagnostics` leaves out `output_dir` and
+`page_truncated` and `page_labels` (`page_truncated[i]` belongs to PDF page
+`page_labels[i]`; both empty until the item completes). `GET /diagnostics` leaves out `output_dir` and
 `result_files`, because the folder names come from the document names.
 
 ### Queue controls
