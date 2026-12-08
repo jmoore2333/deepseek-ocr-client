@@ -7,6 +7,7 @@ const path = require('path');
 const { test, expect } = require('@playwright/test');
 const {
   PNG_1X1,
+  chooseFilesInApp,
   createFixtures,
   createIsolatedProfile,
   launchApp,
@@ -20,7 +21,23 @@ function copyFixture(source, folder, name) {
   return target;
 }
 
+// The app only accepts paths the user chose (lib/ipc-guard.js), so every path a
+// payload hands to main is "chosen" through the file dialog first.
+let currentApp = null;
+
+function chosenPaths(method, payload) {
+  if (!payload) return [];
+  if (method === 'performOCR' && payload.imagePath) return [payload.imagePath];
+  if (method === 'addToQueue' && Array.isArray(payload.filePaths)) return payload.filePaths;
+  if (method === 'saveSearchablePdf' && payload.sourcePdfPath) return [payload.sourcePdfPath];
+  return [];
+}
+
 async function api(window, method, payload) {
+  const paths = chosenPaths(method, payload);
+  if (paths.length && currentApp) {
+    await chooseFilesInApp(currentApp, window, paths);
+  }
   return window.evaluate(
     async ({ name, argument }) => window.appAPI[name](argument),
     { name: method, argument: payload }
@@ -39,6 +56,7 @@ test.describe('OCR engine contract', () => {
       dataDir: profile.dataDir,
       env
     }));
+    currentApp = electronApp;
   }
 
   test.beforeEach(() => {
@@ -50,6 +68,7 @@ test.describe('OCR engine contract', () => {
     if (electronApp) {
       await electronApp.close().catch(() => {});
       electronApp = null;
+      currentApp = null;
       window = null;
     }
     removeIsolatedProfile(profile);
@@ -102,6 +121,7 @@ test.describe('OCR engine contract', () => {
     const rawFile = fs.readFileSync(path.join(profile.dataDir, 'outputs', 'raw_tokens.txt'), 'utf-8');
     expect(rawFile).toContain('--- Page 3 ---');
 
+    await chooseFilesInApp(electronApp, window, [fixtures.pdfPath]);
     await window.evaluate((pdfPath) => window.loadImage(pdfPath), fixtures.pdfPath);
     await window.evaluate(() => {
       const select = document.getElementById('prompt-type');

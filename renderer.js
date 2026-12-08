@@ -440,20 +440,26 @@ function setupEventListeners() {
         dropZone.classList.remove('is-drag-over');
     });
 
-    dropZone.addEventListener('drop', (e) => {
+    dropZone.addEventListener('drop', async (e) => {
         e.preventDefault();
         dropZone.classList.remove('is-drag-over');
 
-        const files = e.dataTransfer.files;
-        if (files.length > 0) {
-            const file = files[0];
-            const droppedPath = file.path || '';
-            if (file.type.startsWith('image/') || file.type === 'application/pdf' || isPdfPath(droppedPath)) {
-                loadImage(file.path);
-            } else {
-                showMessage('Please drop an image or PDF file', 'error');
-            }
+        const file = e.dataTransfer.files[0];
+        if (!file) {
+            return;
         }
+        if (!(file.type.startsWith('image/') || file.type === 'application/pdf' || isPdfPath(file.name))) {
+            showMessage('Please drop an image or PDF file', 'error');
+            return;
+        }
+        // File objects carry no path; the preload resolves it (and main
+        // approves it for OCR) only for a file the user really dropped.
+        const filePath = await api.getPathForFile(file);
+        if (!filePath) {
+            showMessage('The dropped file could not be opened. Choose it with the file picker instead.', 'error');
+            return;
+        }
+        loadImage(filePath);
     });
 
     // OCR

@@ -6,6 +6,7 @@ const path = require('path');
 const { test, expect } = require('@playwright/test');
 const {
   PNG_1X1,
+  chooseFilesInApp,
   createFixtures,
   createIsolatedProfile,
   launchApp,
@@ -167,6 +168,7 @@ test.describe('Renderer bridge', () => {
       };
     });
 
+    await chooseFilesInApp(electronApp, window, [fixtures.imagePath]);
     await window.evaluate((imagePath) => window.loadImage(imagePath), fixtures.imagePath);
     await window.locator('#ocr-btn').click();
     await expect(window.locator('#results-content table')).toBeVisible();
