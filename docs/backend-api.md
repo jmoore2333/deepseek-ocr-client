@@ -63,7 +63,7 @@ named below.
 | `busy` | 409 | Another job runs (see Jobs); adds `running_job` and `requested_job`. Also: clearing, retrying or removing the processing item during a queue run. |
 | `not_processing` | 409 | Pause, resume or cancel without a queue run. |
 | `not_loading` | 409 | `/load_model/cancel` without a load in progress. |
-| `not_found` | 404 | Unknown queue item or route. |
+| `not_found` | 404 | Unknown queue item, a missing `/outputs` file, no page being read (`/current_page_image`), or an unknown route: an unknown path, a known path with another method, or a path with `//`. |
 | `not_retryable` | 409 | `POST /queue/retry/<id>` for an item that is not failed or canceled; adds `item_status`. |
 | `input_missing` | 409 | `POST /queue/retry/<id>` for an item whose uploaded copy is gone. |
 | `unsupported_hardware` | 422 | See Supported hardware. |
@@ -253,7 +253,8 @@ path is never used.
 ### GET /outputs/&lt;path&gt;
 
 Serves a file below `<data root>/outputs/`, e.g. a figure referenced by
-`result`: `/outputs/<run_folder>/images/0.jpg`.
+`result`: `/outputs/<run_folder>/images/0.jpg`. A path that leaves `outputs/`, a
+folder or a missing file is `404 not_found`.
 
 ## Queue
 
@@ -378,7 +379,7 @@ rotation. Pages that already contain text are copied unchanged. Errors:
 | `GET /health` | `status: "ok"`, `instance`, `app_version`, `runtime_backend` (`mlx`, `torch` or `unavailable`), `model_name`, `model_revision`, `model_loaded`, `loading_in_progress`, `active_job`, device fields. |
 | `GET /model_info` | Model name, revision, `model_pinned`, `model_download_bytes`, cache folder and device fields. |
 | `GET /diagnostics` | Runtime, model (`last_load_error` included), cache sizes, disk space, queue, progress and the log tail. Cache sizes come from a walk bounded to 2 seconds and 200,000 entries per folder; `sizes_complete` is false when a walk stopped early. `total_cache_bytes` is models plus outputs. |
-| `GET /current_page_image` | The page image being processed. |
+| `GET /current_page_image` | The page image being processed; `404 not_found` when no page is being read. |
 
 ## Data folders
 

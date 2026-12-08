@@ -38,7 +38,8 @@ For the tag, the workflow:
    (x64 `.deb` and AppImage) with `npm ci`, the pinned uv and
    `npm run test:dist:host`, which also checks each build: bundled uv version,
    backend files, no Python bytecode or updater metadata, version and source
-   commit (`gitCommit` in the packaged `package.json`), and on macOS the ad-hoc
+   commit (`gitCommit` in the packaged `package.json` and in
+   `resources/build-info.json`), and on macOS the ad-hoc
    signature, `LSMinimumSystemVersion` 14.0 and the Gatekeeper verdict
    ("rejected" is expected for unsigned builds, "damaged" fails the build);
 2. launches each build in an isolated profile, and installs and launches the
@@ -65,7 +66,10 @@ checks and keeps the installers as workflow artifacts, without a release.
 
 Replace the draft's notes with the release notes (changes, security fixes,
 supported systems, a link to [docs/install.md](install.md)), then publish. Keep
-the generated title and assets.
+the generated title and assets. The notes are drafted in
+[docs/release-notes/](release-notes/) (`v<version>.md`); paste the installer
+checksums from the draft's `SHA256SUMS.txt` into them first. Set the date of the
+version's `CHANGELOG.md` entry when you tag.
 
 ## Building locally
 
@@ -74,11 +78,12 @@ the generated title and assets.
 `dist:win` and `dist:linux` do the build step alone. They keep older releases in
 `dist/`, embed the current commit and never publish.
 
-Every build records its source in the packaged `package.json`: `gitCommit` (the
-commit) and `gitDirty` (`true` if the working tree had uncommitted or untracked,
-not ignored, files). Installers are only built from a clean working tree, so that
-`gitCommit` describes exactly what they contain; commit or remove your changes
-first. For a throwaway test build of a dirty tree, set
+Every build records its source in the packaged `package.json` and in
+`resources/build-info.json`: `gitCommit` (the commit) and `gitDirty` (`true` if
+the working tree had uncommitted or untracked, not ignored, files). **Export
+Diagnostics** and, on macOS, the About panel show them. Installers are only
+built from a clean working tree, so that `gitCommit` describes exactly what they
+contain; commit or remove your changes first. For a throwaway test build of a dirty tree, set
 `DEEPSEEK_OCR_ALLOW_DIRTY_BUILD=1` (`gitDirty` is then `true`); never publish
 such a build. Unpacked `--dir` builds (`npm run test:build:smoke`) are always
 allowed and record `gitDirty` too.

@@ -165,6 +165,13 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
 - One OCR job runs at a time. A single OCR and a queue run can no longer
   overwrite each other's progress and results.
 - Retry Failed works. A failed item keeps its file, so it can run again.
+- Each item has its own buttons: Copy its text, Open its folder, Show its result
+  file in Finder or Explorer, Retry it after a failure, and Remove it while it
+  waits.
+- Files can be dropped on the queue. Unsupported files are named, not silently
+  skipped.
+- A finished item whose text was cut off reads "Completed, may be incomplete",
+  with the reason in its tooltip.
 - Cancel keeps the items that finished. A PDF stopped between pages goes back
   to pending.
 - Removing a pending item during a run skips it.
@@ -182,6 +189,10 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
 - The MCP server finds the running app through a file the app writes at
   start, and sends the app's token with every request. Fixed port 5000 is
   gone.
+- Every error from the app's local server, including an unknown address or
+  method, is JSON with an `error_code`. `POST /queue/retry/<id>` retries one
+  item, and `/queue/status` names each item's result folder and files
+  ([docs/backend-api.md](docs/backend-api.md)).
 - Every tool is asynchronous. Long waits return `timeout` so the client can
   call again, and progress is reported while the queue runs.
 - Results are deleted only after the user confirms the exact list of run
@@ -208,15 +219,17 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
 - Setup and model downloads use the system proxy settings (including automatic
   proxy configuration) and the certificates the system trusts. Your own `uv`
   and Python settings no longer change what setup installs.
-- Setup checks free disk space first, can be cancelled, and keeps the working
-  environment until a new one passes its checks.
+- Setup checks free disk space first, can be cancelled with Cancel Setup, and
+  keeps the working environment until a new one passes its checks.
 - Setup errors say what went wrong: a missing Visual C++ runtime on Windows, a
   full disk, a certificate or proxy problem, or a failed download. Details and
   Export Diagnostics are one click away.
 - The model is pinned to reviewed versions and checked file by file. A cached
   model loads without network access, downloads show their progress, can be
   cancelled and stop when they stall, and damaged files are downloaded again.
-- Model loading shows its stages: checking, downloading and loading.
+- Model loading shows its stages: checking, downloading and loading. Cancel
+  Load stops it at any point, and a load no longer gives up after 20 minutes
+  while it is still making progress.
 
 ### Interface
 
@@ -224,9 +237,16 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
   Advanced mode marks custom settings and can reset them.
 - Buttons follow the state of the OCR engine and say why they are disabled.
   Run OCR during a model load waits for the model.
-- Errors are one plain sentence, with the original text under Details.
-  Startup failures show a short summary with Restart, Copy details and Export
-  Diagnostics.
+- Errors are one plain sentence, with the original text under Details. Every
+  error code of the OCR engine and of setup has its own message and says what
+  to try next. Startup failures show a short summary with Restart, Copy details
+  and Export Diagnostics.
+- A note under each result says when it may be incomplete: pages cut off by the
+  length limit, the engine's warnings, and the settings it used when they differ
+  from yours.
+- Open Folder opens the folder of the result you are looking at.
+- The window opens at 1440 by 900 pixels (smaller on smaller screens) and can
+  shrink to 1024 by 700 without hiding any button.
 - The page range is checked as you type and accepts full-width digits.
 - Keyboard and screen reader support: the image viewer works with the keyboard
   and Escape, status changes are announced, focus is visible, and the app

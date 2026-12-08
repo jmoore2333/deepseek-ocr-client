@@ -115,7 +115,14 @@ Try it for one session:
 claude --plugin-dir /path/to/deepseek-ocr-client/mcp-plugin
 ```
 
-Install it permanently (the folder contains a local marketplace):
+Install it permanently from the repository's marketplace on GitHub:
+
+```bash
+claude plugin marketplace add jmoore2333/deepseek-ocr-client
+claude plugin install deepseek-ocr@deepseek-ocr-client
+```
+
+Or from your copy of the folder (it contains a local marketplace):
 
 ```bash
 claude plugin marketplace add /path/to/deepseek-ocr-client/mcp-plugin

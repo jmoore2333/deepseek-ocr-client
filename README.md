@@ -73,7 +73,7 @@ Windows warn you the first time:
 Each release lists the SHA-256 checksum of every installer in
 `SHA256SUMS.txt`. [docs/install.md](docs/install.md) explains how to check
 your download, the exact steps for each system, AppImage notes and how to
-uninstall.
+uninstall. [CHANGELOG.md](CHANGELOG.md) lists what changed in each version.
 
 To run the app from source instead, see [Development](#development).
 
@@ -119,10 +119,13 @@ gets, the free disk space, the download size and the time it may take.
 
 ### Stopping setup or a download
 
-Quit the app to stop setup or a model download at any point. Nothing
-half-installed is used. The next start runs setup again and reuses the
-packages already downloaded. The model download continues with the files that
-are still missing.
+- **Cancel Setup** in the setup panel stops setup. To start it again, choose
+  **Restart OCR engine**. It reuses the packages already downloaded.
+- **Cancel Load** stops a model download or load. **Load Model** later
+  continues the download with the files that are still missing.
+- Quitting the app stops either one too.
+
+Nothing half-installed is used.
 
 ### Upgrading from 2.0.x
 
@@ -159,7 +162,8 @@ mode you chose.
 ![Advanced mode with a custom page range](docs/screenshots/advanced-mode.png)
 
 The model reads views of 768 and 1024 pixels only, so the backend adjusts
-other sizes to the nearest one it can use. PDF pages are read in fast mode by
+other sizes to the nearest one it can use. The result then notes the settings
+it used. PDF pages are read in fast mode by
 default: one 1024-pixel view per page, with Crop off. Set
 `DEEPSEEK_OCR_PDF_FAST_MODE=0` to read PDF pages with your settings instead.
 
@@ -184,11 +188,20 @@ The **Preview Stage** shows the page with the blocks the model found. The
 
 - **Copy to Clipboard** copies the text.
 - **Download ZIP** saves the result as `output.md` with its figures.
+- **Open Folder** opens the folder this run was saved in.
 - **Save Searchable PDF** appears for PDF inputs (see [Searchable PDF](#searchable-pdf)).
 
 Every run is also saved in its own new folder, `outputs/single_<date>_<time>`
 (see [Where your results are](#where-your-results-are)). A new run never
 replaces an earlier result.
+
+A note under the result tells you when it may be incomplete or differs from
+what you asked for. It lists the pages where the model reached its length
+limit, any warnings from the backend, and the settings that were used when
+they differ from yours.
+
+When OCR or loading the model fails, the app says what went wrong and what to
+try next. The backend's own message is under **Details**.
 
 Supported inputs: PNG, JPEG, GIF, BMP, WebP and PDF. TIFF is not supported.
 Limits: 512 MB per file, 100 megapixels per image, 500 pages per PDF.
@@ -197,8 +210,9 @@ Limits: 512 MB per file, 100 megapixels per image, 500 pages per PDF.
 
 The queue processes many files in one run:
 
-1. Click **Add Files**, or **Add Folder**. Add Folder adds the supported files
-   directly in that folder. It skips subfolders, hidden files and links.
+1. Click **Add Files** or **Add Folder**, or drop files on the queue. Add
+   Folder adds the supported files directly in that folder. It skips
+   subfolders, hidden files and links.
 2. Click **Process Queue**.
 3. While it runs, you can use these buttons:
    - **Pause** takes effect after the current page, and **Resume** continues.
@@ -208,6 +222,17 @@ The queue processes many files in one run:
    - **Clear Queue** empties the list when no run is active. Results already
      saved stay where they are.
 4. **Open Output Folder** opens the folder of the latest queue run.
+
+Each file in the list has its own buttons:
+
+- **Copy** copies its text, and **Show in Finder** (**Show in Explorer** on
+  Windows, **Show in Folder** on Linux) shows its result file.
+- **Open** opens its results folder.
+- **Retry** runs a failed file again, and **Remove** takes a waiting file off
+  the list. Both appear only while no run is going.
+
+A file whose result may be incomplete shows **Completed, may be incomplete**.
+Point at it to see why.
 
 Each queue run gets its own new folder, `outputs/queue_<date>_<time>`. In it,
 each file gets a subfolder with its result. The queue holds up to 1000 files.
@@ -311,8 +336,15 @@ Ways to run it:
   two dependencies (`mcp` and `httpx`) on first start. In a checkout of this
   repository, `.mcp.json` starts it this way.
 - **As a Claude Code plugin**: the [`mcp-plugin/`](mcp-plugin/README.md)
-  folder of this repository. It needs uv and a copy of that folder (a
-  `git clone` or a ZIP download):
+  folder of this repository. It needs uv. Install it from this repository's
+  marketplace:
+
+  ```bash
+  claude plugin marketplace add jmoore2333/deepseek-ocr-client
+  claude plugin install deepseek-ocr@deepseek-ocr-client
+  ```
+
+  Or try it for one session from a copy of the repository:
 
   ```bash
   git clone https://github.com/jmoore2333/deepseek-ocr-client
@@ -369,8 +401,8 @@ details in a public issue.
 
 - Click **Run Preflight**. It shows whether your system is supported, the free
   disk space and how much is needed.
-- The setup panel shows the step that failed and what to do. **Copy details**
-  copies the full message.
+- The setup panel says what went wrong, what to do next and the error code.
+  **Copy details** copies the full message.
 - A model download that fails can be restarted with **Load Model**. It
   continues with the files that are still missing.
 
@@ -413,8 +445,8 @@ lists every supported variable.
 ### Export Diagnostics
 
 **Export Diagnostics** in the header saves a ZIP file, in Downloads by
-default. It contains `diagnostics.json`: the app and runtime versions, setup
-state, the preflight report, the retention policy and the backend status.
+default. It contains `diagnostics.json`: the app version and the commit it
+was built from, the runtime versions, setup state, the preflight report, the retention policy and the backend status.
 The app asks whether to add the recent logs. Your home folder is shown as `~`,
 document names are replaced by placeholders, and the ZIP contains no document
 text and no token. Check it before you attach it to an issue.
@@ -431,7 +463,7 @@ Windows installer was built before that fix, so it still fails there (the
 
 On Linux the backend sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
 A page that runs out of GPU memory is retried once with lower settings, and
-the result carries a warning. `DEEPSEEK_OCR_LINUX_CUDA_OOM_RETRY=0` turns the
+the note under the result shows a warning. `DEEPSEEK_OCR_LINUX_CUDA_OOM_RETRY=0` turns the
 retry off.
 
 ### More

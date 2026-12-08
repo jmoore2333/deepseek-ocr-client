@@ -11,9 +11,10 @@ Requirements:
 - [uv](https://docs.astral.sh/uv/) on your PATH. The plugin starts its MCP
   server with `uv run --script`, which installs the server's two dependencies
   (`mcp>=1.25,<2` and `httpx>=0.27,<1`) into uv's cache on first start;
-- this folder. It is not part of the installed app: get it from the
-  repository, <https://github.com/jmoore2333/deepseek-ocr-client>, with
-  `git clone` or as a ZIP download (**Code > Download ZIP** on GitHub).
+- this folder. It is not part of the installed app. The marketplace install
+  below fetches it from the repository,
+  <https://github.com/jmoore2333/deepseek-ocr-client>; for the other ways, get
+  it with `git clone` or as a ZIP download (**Code > Download ZIP** on GitHub).
 
 ```bash
 git clone https://github.com/jmoore2333/deepseek-ocr-client
@@ -25,7 +26,14 @@ Try it for one session:
 claude --plugin-dir /path/to/deepseek-ocr-client/mcp-plugin
 ```
 
-Install it permanently from this folder (it contains a local marketplace):
+Install it permanently from the repository's marketplace on GitHub:
+
+```bash
+claude plugin marketplace add jmoore2333/deepseek-ocr-client
+claude plugin install deepseek-ocr@deepseek-ocr-client
+```
+
+Or from your copy of the folder (it contains a local marketplace):
 
 ```bash
 claude plugin marketplace add /path/to/deepseek-ocr-client/mcp-plugin
