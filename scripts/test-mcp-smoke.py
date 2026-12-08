@@ -10,7 +10,7 @@ over stdio with raw JSON-RPC:
   queue and waiting for it, with a ping, a pause and a resume answered while the
   wait is in progress;
 - which run a wait reports: this server's run, or a later run started outside it
-  (as the app's Process button would);
+  (as the app's Process Queue button would);
 - single-file OCR of an image and a PDF, and two OCR calls at once (never two jobs
   in the backend at the same time);
 - the results cleanup flow: preview, refusal without confirmation or with a
@@ -505,7 +505,7 @@ def check_queue_flow(client, inputs, outputs_dir):
 
 
 def start_external_run(record):
-    """POST /queue/process the way the app's Process button does; returns (thread, response holder)."""
+    """POST /queue/process the way the app's Process Queue button does; returns (thread, response holder)."""
     response = {}
 
     def run():

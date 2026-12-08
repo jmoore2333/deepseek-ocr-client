@@ -29,5 +29,11 @@ claude plugin install deepseek-ocr@deepseek-ocr-local
 repository, so the plugin works when Claude Code copies it into its plugin
 cache. Keep the two identical: `tests/mcp` fails when they differ.
 
-Full documentation, including setups without uv: `docs/mcp-server.md` in the
-repository.
+This folder is not part of the installed app: get it from the repository (a
+`git clone` or a ZIP download). Without uv or the repository, register the
+server that ships inside the installed app with the app's own Python instead,
+as `docs/mcp-server.md` in the repository describes.
+
+Results are never deleted unless the user confirmed the exact list:
+`retention_cleanup_run` needs the run folder names, `confirm=true` and the
+`confirmation_id` of the list that was shown.

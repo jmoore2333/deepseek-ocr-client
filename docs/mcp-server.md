@@ -22,11 +22,11 @@ Backend of the running DeepSeek OCR app (backend/ocr_server.py)
 - The DeepSeek OCR app, version 2.1.0 or later, **running**. The server works
   only while the app is open.
 - One way to run the server, any of:
-  - [uv](https://docs.astral.sh/uv/) (recommended). `uv run --script` reads
-    the dependencies from the header of `mcp_server.py` and installs them into
-    uv's cache on first start.
   - The app's own Python environment, which the app creates on first start and
-    which already contains `mcp` and `httpx`.
+    which already contains `mcp` and `httpx`. Nothing else to install.
+  - [uv](https://docs.astral.sh/uv/). `uv run --script` reads the dependencies
+    from the header of `mcp_server.py` and installs them into uv's cache on
+    first start. The Claude Code plugin uses it.
   - Any Python 3.10 or later with `mcp>=1.25,<2` and `httpx>=0.27,<1`.
 
 ## How the server finds the app
@@ -50,7 +50,7 @@ Overrides, for development and tests:
 | Variable | Effect |
 |---|---|
 | `DEEPSEEK_OCR_DISCOVERY_FILE` | Read this discovery file instead (for an app started with another `--user-data-dir`). |
-| `DEEPSEEK_OCR_URL` and `DEEPSEEK_OCR_API_TOKEN` | Both set: skip the discovery file and use this backend. |
+| `DEEPSEEK_OCR_URL` and `DEEPSEEK_OCR_API_TOKEN` | Both set: skip the discovery file and use this backend. The URL must be a local `http://127.0.0.1`, `localhost` or `[::1]` address like the discovery file's; any other address is refused, so the token and your documents never leave the computer. |
 | `DEEPSEEK_OCR_DATA_DIR` | With the two above: the app's data folder, needed by the results tools. |
 
 `DEEPSEEK_OCR_URL` alone is ignored, so an old configuration that still sets
@@ -59,35 +59,16 @@ file. Remove it anyway.
 
 ## Setup for app users
 
-You do not need the source code. Pick one of the following.
+The installed app contains the server script and, after its first-run setup, a
+Python environment with the server's dependencies. Registering those two paths
+(first option below) needs no source code and no extra software, except with
+the Linux AppImage (see the table).
 
-### Claude Code plugin (needs uv)
+The Claude Code plugin (second option) adds three skills, but it is not part of
+the installed app: it needs uv and the `mcp-plugin/` folder of the source
+repository (a `git clone`, or the repository downloaded as a ZIP from GitHub).
 
-The repository folder `mcp-plugin/` is a Claude Code plugin: the MCP server and
-three skills (single file, batch folder, system check). It contains its own
-copy of the server and starts it with `uv run --quiet --script`.
-
-Try it for one session:
-
-```bash
-claude --plugin-dir /path/to/deepseek-ocr-client/mcp-plugin
-```
-
-Install it permanently (the folder contains a local marketplace):
-
-```bash
-claude plugin marketplace add /path/to/deepseek-ocr-client/mcp-plugin
-claude plugin install deepseek-ocr@deepseek-ocr-local
-```
-
-The first start downloads `mcp` and `httpx` into uv's cache. On a slow
-connection, prepare it first so the client does not time out:
-
-```bash
-uv sync --script /path/to/deepseek-ocr-client/mcp-plugin/server/mcp_server.py
-```
-
-### Claude Code or another client with the app's own Python (no uv)
+### Claude Code or another client with the app's own Python (no uv, no source code)
 
 The app ships the server inside its installation and its Python environment
 already has the dependencies. Register those two paths:
@@ -118,6 +99,35 @@ claude mcp add -s user deepseek-ocr -- uv run --quiet --script "<script>"
 ```
 
 An app update replaces the bundled script, so the registration keeps working.
+
+### Claude Code plugin (needs uv and the repository's `mcp-plugin/` folder)
+
+The repository folder `mcp-plugin/` is a Claude Code plugin: the MCP server and
+three skills (single file, batch folder, system check). It contains its own
+copy of the server and starts it with `uv run --quiet --script`. Get the folder
+with `git clone https://github.com/jmoore2333/deepseek-ocr-client` or by
+downloading the repository as a ZIP, and keep it where it is: a plugin added
+with `--plugin-dir` or a local marketplace is read from that folder.
+
+Try it for one session:
+
+```bash
+claude --plugin-dir /path/to/deepseek-ocr-client/mcp-plugin
+```
+
+Install it permanently (the folder contains a local marketplace):
+
+```bash
+claude plugin marketplace add /path/to/deepseek-ocr-client/mcp-plugin
+claude plugin install deepseek-ocr@deepseek-ocr-local
+```
+
+The first start downloads `mcp` and `httpx` into uv's cache. On a slow
+connection, prepare it first so the client does not time out:
+
+```bash
+uv sync --script /path/to/deepseek-ocr-client/mcp-plugin/server/mcp_server.py
+```
 
 ### Codex
 
@@ -184,11 +194,16 @@ cp backend/mcp_server.py mcp-plugin/server/mcp_server.py
 Tests:
 
 ```bash
-python -m unittest discover -s tests/mcp            # unit and config checks (needs mcp, httpx)
+python -m unittest discover -s tests/mcp            # unit, config and parity checks (needs mcp, httpx, node)
 python scripts/test-mcp-smoke.py                    # end to end against the mock backend (needs node)
 python scripts/test-mcp-smoke.py --uv --server-script mcp-plugin/server/mcp_server.py
 claude plugin validate ./mcp-plugin
 ```
+
+The unit tests skip themselves when `mcp` or `httpx` is missing, and the parity
+tests (which run `lib/retention.js` and `lib/diagnostics-privacy.js` with node
+and compare them with the server's Python versions) when node is missing. Set
+`DEEPSEEK_OCR_REQUIRE_MCP_TESTS=1` (as CI should) to make either an error.
 
 The smoke test runs the server against `tests/e2e/mock_backend.js` with a
 temporary home folder, data folder and discovery file; it never touches the
@@ -202,10 +217,10 @@ clients can ask for confirmation before D tools.
 
 | Tool | | What it does |
 |---|---|---|
-| `ocr_process_file` | | OCR one image or PDF and return its text. Loads the model first when needed. Images go straight to OCR; PDFs go through the queue so the result is also saved. Returns status `model_loading` or `running` instead of blocking past `timeout_seconds`. |
+| `ocr_process_file` | | OCR one image or PDF and return its text. Loads the model first when needed. Images go straight to OCR; PDFs go through the queue so the result is also saved. Returns status `model_loading` or `running` instead of blocking past `timeout_seconds`. `include_page_texts` returns a PDF's text per page. |
 | `queue_add_files` | | Add files and/or folders to the queue. Folders add their supported files (`recursive` for subfolders). Every file not added is listed in `skipped` with the reason. |
 | `queue_start_processing` | | Start the queue and return at once. |
-| `queue_wait_for_completion` | R | Wait for the queue, with progress notifications. Returns status `timeout` when `timeout_seconds` passes; call it again. The final result names the output folder and each file's result file. |
+| `queue_wait_for_completion` | R | Wait for the queue, with progress notifications. Returns status `timeout` when `timeout_seconds` passes; call it again. The final result names the output folder and each file's result file, or says (`last_run_started_here: false`) that a later run was started outside this server. |
 | `queue_status` | R | The queue with every item, and the last run this server started. |
 | `queue_pause` / `queue_resume` | I | Pause after the current page; resume. |
 | `queue_cancel` | I | Stop the run; unfinished items go back to pending. Saved results are kept. |
@@ -216,9 +231,9 @@ clients can ask for confirmation before D tools.
 | `backend_status` | R | Whether the app is running, model, runtime and device, progress, queue counts, data folder. Never fails when the app is down; reports why instead. |
 | `outputs_list_runs` | R | The saved queue runs (`queue_*` folders) in the app's outputs folder, newest first, with sizes. |
 | `retention_cleanup_preview` | R | Which run folders a cleanup would delete, by the app's policy or by `older_than_days` / `keep_latest`. Deletes nothing. |
-| `retention_cleanup_run` | D, I | Delete exactly the run folders named in `run_folders`, only with `confirm=true`. See below. |
+| `retention_cleanup_run` | D, I | Delete exactly the run folders named in `run_folders`, only with `confirm=true` and the `confirmation_id` of the list the user approved. See below. |
 | `retention_policy_update` | I | Change the retention limits (0 = unlimited). Cannot turn on startup cleanup. |
-| `diagnostics_export` | D | Diagnostics (runtime, model, cache, queue, logs; no document text, no token), inline or saved as a `.json` file in allowed folders only. |
+| `diagnostics_export` | D | Diagnostics (runtime, model, cache, queue, backend log lines), redacted like the app's own export, inline or saved as a `.json` file in allowed folders only. See below. |
 
 ### Inputs
 
@@ -229,10 +244,23 @@ clients can ask for confirmation before D tools.
 - Folder scans skip hidden files, unsupported files and links. `max_files`
   (default 1000) refuses unexpectedly large batches; uploads go in chunks of 50.
 - Defaults match DeepSeek-OCR-2: `base_size=1024`, `image_size=768`,
-  `crop_mode=true`. `crop_mode=false` is faster with less detail. Other sizes
-  are accepted and adapted by the backend (`applied_settings` shows what ran).
+  `crop_mode=true`. Other sizes are accepted and adapted by the backend
+  (`applied_settings` shows what ran).
+- `base_size`, `image_size` and `crop_mode` only take effect on the NVIDIA
+  (PyTorch/CUDA) runtime, where `crop_mode=false` is faster with less detail.
+  The Apple Silicon runtime (`runtime_backend: "mlx"`) ignores all three, so
+  the prompts' `fast` and `balanced` presets run the same way there.
 - A PDF given to `ocr_process_file` needs an empty queue (it runs through the
-  queue); with pending items, use the queue tools.
+  queue); with pending items, use the queue tools. Its text marks each page
+  (`## Page N` in document mode, `--- Page N ---` otherwise) and `page_labels`
+  lists the pages. With `include_page_texts=true` the text comes as
+  `page_texts: [{page, text}]` instead (`max_chars` counts all pages together);
+  if the saved text cannot be split exactly at those markers, it comes as one
+  text with `page_texts_unavailable` saying why.
+- One job at a time: while an `ocr_process_file` or `queue_start_processing`
+  call of this server is starting a job (or reading an image), another one is
+  refused with "already starting or running an OCR job" instead of running
+  next to it. The backend refuses a second queue run on its own.
 
 ### Long-running work and client timeouts
 
@@ -248,6 +276,15 @@ notifications (stage and percentage, never document text).
 Keep `timeout_seconds` below your client's limit, or raise the limit: Codex
 `tool_timeout_sec` (default 60 s), Claude Code `MCP_TOOL_TIMEOUT` (milliseconds).
 
+`queue_wait_for_completion` reports the last run this server started
+(`last_mcp_run`) only while nothing newer happened in the queue. When the queue
+shows a later run (it is processing again, or files finished that were not part
+of that run, for example after the app's Process Queue button), the answer has
+`last_run_started_here: false`, no `queue_folder`, and
+`last_mcp_run.superseded_by_later_run: true`; use `outputs_list_runs` to find
+the newest results. The backend does not name its runs, so a later run whose
+files were removed from the queue list before the wait cannot be noticed.
+
 ### Results and deletion
 
 The app keeps every queue run in `<data folder>/outputs/queue_<timestamp>/`
@@ -255,18 +292,28 @@ The app keeps every queue run in `<data folder>/outputs/queue_<timestamp>/`
 `metadata.json`). These folders are the only copy of batch results, so the MCP
 server never deletes them on its own:
 
-1. `retention_cleanup_preview` (or `outputs_list_runs`) lists candidates with
-   dates and sizes. Nothing is deleted.
+1. Get the exact list with dates, sizes and a `confirmation_id`:
+   `retention_cleanup_preview` (by the app's policy, `older_than_days` or
+   `keep_latest`), or `retention_cleanup_run` with `run_folders` and without
+   `confirm` (for folders picked from `outputs_list_runs`, or a part of a
+   preview). Nothing is deleted.
 2. Show the user that exact list.
 3. Only after the user agrees, call `retention_cleanup_run` with
-   `run_folders` set to the approved names and `confirm=true`.
+   `run_folders` set to the approved names, `confirm=true` and that list's
+   `confirmation_id`.
 
-`retention_cleanup_run` without `run_folders` returns the preview; with
-`run_folders` but without `confirm=true` it returns `confirmation_required` and
-what would be deleted. Only real `queue_*` folders directly inside
-`<data folder>/outputs` are deleted. Links are never followed or deleted, other
-folders and files are never touched, and nothing is deleted while the queue is
-processing.
+The `confirmation_id` ties the deletion to the list the user saw. It matches
+only the same folders (all of them, no more and no fewer) in the same state
+(modification time, size and number of files), and it expires after 15 minutes
+or when the MCP server restarts. Without it, `retention_cleanup_run` returns
+`confirmation_required` with the list and its id; with an id that does not
+match, it returns `confirmation_mismatch` with the current list and a new id to
+show the user again. Either way nothing is deleted. A folder that changes
+between that check and the deletion is skipped.
+
+Only real `queue_*` folders directly inside `<data folder>/outputs` are
+deleted. Links are never followed or deleted, other folders and files are never
+touched, and nothing is deleted while the queue is processing.
 
 `retention_policy_update` saves the limits the app's Settings show (0 means
 unlimited) and keeps any other settings in the file. It deletes nothing. It can
@@ -275,6 +322,21 @@ app), stricter limits are refused unless the same call turns it off, because
 they would delete results at the next start without showing them.
 
 ### Diagnostics export
+
+The bundle is redacted with the rules of the app's own diagnostics export
+(`lib/diagnostics-privacy.js`):
+
+- document text, raw tokens and page image paths are replaced by
+  `[omitted: document content]`;
+- the names of documents (those in the queue, those this server sent, and any
+  other image or PDF name in the text, including the `file_NNN_<name>` output
+  folders) become `<file:xxxxxxxx>`, with ids that differ in every export;
+- the home folder is shown as `~` and the API token is never included.
+
+The backend's recent log lines are included (redacted the same way) unless
+`include_logs=false`. A document whose name matches a folder of a path (for
+example a home folder named like a document) hides that folder as
+`<file:...>` instead of `~`, as in the app's export.
 
 Without `output_path` the diagnostics are returned inline. With it, the server
 saves a `.json` file only inside your Downloads folder or
@@ -291,7 +353,7 @@ with `overwrite=true`.
 | `deepseek-ocr://progress` | Current operation (status, stage, message, percentage) |
 | `deepseek-ocr://model-info` | Model name, cache folder, runtime and device |
 | `deepseek-ocr://queue/status` | The queue with every item |
-| `deepseek-ocr://diagnostics` | Backend diagnostics without document text |
+| `deepseek-ocr://diagnostics` | The redacted diagnostics bundle, as `diagnostics_export` returns it |
 | `deepseek-ocr://retention-policy` | The retention policy, its file and whether it exists |
 | `deepseek-ocr://preflight` | Platform support, discovery file, data folder, free disk space, backend and model state |
 
@@ -299,7 +361,7 @@ with `overwrite=true`.
 
 | Prompt | Use |
 |---|---|
-| `ocr_single_file` | OCR one file; asks for the PDF page range first. `quality`: `fast` (no crops) or `balanced` (crops; `quality` is the same). |
+| `ocr_single_file` | OCR one file; asks for the PDF page range first. `quality`: `fast` (no crops) or `balanced` (crops; `quality` is the same); they differ only on the NVIDIA runtime. |
 | `ocr_batch_folder` | Queue a folder, start it and wait until done. |
 | `system_check` | Read-only setup and health report. |
 
@@ -309,7 +371,8 @@ Configuration:
 
 - No fixed port. Remove `DEEPSEEK_OCR_URL=http://127.0.0.1:5000` from your MCP
   configuration; the server reads the discovery file. To bypass the file, set
-  both `DEEPSEEK_OCR_URL` and `DEEPSEEK_OCR_API_TOKEN`.
+  both `DEEPSEEK_OCR_URL` and `DEEPSEEK_OCR_API_TOKEN`; the URL must be a local
+  (`127.0.0.1`, `localhost`, `[::1]`) `http://` address.
 - The plugin no longer refers to `../backend` (Claude Code rejects such paths
   and installed plugins cannot reach them); it ships its own copy of the server
   and needs uv. Reinstall it as described above.
@@ -321,14 +384,14 @@ Tools (all names are unchanged; four are new):
 | Tool | Change |
 |---|---|
 | `queue_status`, `backend_status`, `outputs_list_runs`, `retention_cleanup_preview` | New. |
-| `retention_cleanup_run` | Used to delete by the saved policy at once. Now deletes only the folders named in `run_folders` and only with `confirm=true`; without them it returns a preview. |
+| `retention_cleanup_run` | Used to delete by the saved policy at once. Now deletes only the folders named in `run_folders`, only with `confirm=true` and the new `confirmation_id` of the list the user approved (from the preview or from a call without `confirm`); without names it returns a preview. |
 | `retention_policy_update` | `download_cache_retention_days` removed (the app no longer prunes download caches). `cleanup_on_startup=true` is refused, and stricter limits are refused while startup cleanup is on. Values are limited like in the app (days ≤ 3650, runs ≤ 1000). It now uses the app's real settings file; it used to write to a wrong folder. |
-| `diagnostics_export` | Saves only `.json` files in Downloads or `<data folder>/diagnostics`, needs `overwrite=true` to replace a file, and never creates other folders. The bundle no longer contains document text. |
+| `diagnostics_export` | Saves only `.json` files in Downloads or `<data folder>/diagnostics`, needs `overwrite=true` to replace a file, and never creates other folders. The bundle is redacted like the app's export (no document text, document names as `<file:id>`, home folder as `~`, no token). New `include_logs` (default true). |
 | `model_load` | New `wait_seconds`. Returns `{"status": "loaded"|"loading", ...}` instead of the backend's raw answer. |
-| `ocr_process_file` | Defaults changed to `image_size=768` (DeepSeek-OCR-2). New `timeout_seconds`, `max_chars`, `include_raw_tokens`. Returns the text once in `text` (the old `result` field is gone; raw tokens only on request). PDFs run through the queue, so their results are saved. |
+| `ocr_process_file` | Defaults changed to `image_size=768` (DeepSeek-OCR-2). New `timeout_seconds`, `max_chars`, `include_raw_tokens`, `include_page_texts`. Returns the text once: in `text` (the old `result` field is gone), or per page in `page_texts` with `include_page_texts=true` (a PDF's `page_texts` used to come back with every call; raw tokens only on request). PDFs run through the queue, so their results are saved. A call while another OCR job of this server is starting is refused. |
 | `queue_add_files` | Accepts folders and `~`; new `recursive` and `max_files`; reports skipped files with reasons; default `image_size=768`. |
 | `queue_start_processing` | Errors (already processing, nothing pending) are now tool errors instead of `{"status": "error"}` results. |
-| `queue_wait_for_completion` | Default `poll_interval` 2 s; returns a short `queue_summary`, `queue_folder` and the result files of the run instead of the full queue; sends progress notifications. |
+| `queue_wait_for_completion` | Default `poll_interval` 2 s; returns a short `queue_summary`, `queue_folder` and the result files of the run instead of the full queue; sends progress notifications. New `last_run_started_here`: false when a later run was started outside this server, whose results are then not reported as this server's. |
 | All tools | Failures are MCP tool errors (`isError: true`) with a message saying what to do, instead of results with `status: "error"`. TIFF is no longer accepted. |
 
 ## Troubleshooting
@@ -340,6 +403,16 @@ Open the app and wait until it has started. If the app runs with a custom
 **"... is not reachable" or "did not answer like the DeepSeek OCR backend"**
 The discovery file is stale: the app exited without removing it, and the port
 may now belong to another program. Start or restart the app.
+
+**"DEEPSEEK_OCR_URL=... is not a local http://127.0.0.1 (or localhost/::1) address"**
+The override points at another computer or uses `https`. The backend only
+listens on this computer; use its `http://127.0.0.1:<port>` address, or remove
+both override variables and let the server read the discovery file.
+
+**"This server is already starting or running an OCR job"**
+Another `ocr_process_file` or `queue_start_processing` call of the same server
+has not finished starting its job. Wait for it (`queue_wait_for_completion` for
+queue runs) and try again.
 
 **"rejected the API token"**
 The app restarted with a new token, or two app instances share a profile.

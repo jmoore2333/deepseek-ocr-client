@@ -20,4 +20,4 @@ Report:
 - **Results and retention**: number and size of saved runs; the cleanup policy.
 - **Problems**: each one with a suggested fix.
 
-For a support request, `diagnostics_export` returns a diagnostics bundle without document text or the API token; it saves a file only when given an `output_path` inside `~/Downloads`.
+For a support request, `diagnostics_export` returns a diagnostics bundle redacted like the app's own export: no document text, document names replaced by `<file:id>`, the home folder shown as `~`, and no API token (`include_logs=false` leaves out the backend log lines). It saves a file only when given an `output_path` inside `~/Downloads` or the app's diagnostics folder. Tell the user what it contains before they share it.
