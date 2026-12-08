@@ -471,6 +471,40 @@ def compare_files(backend_side, mock_side, differences):
 # ---------------------------------------------------------------------------
 
 
+def output_paths(value, outputs_dir, path='$'):
+    """Every string in a reply that names something in outputs/, as (JSON path, relative path).
+
+    The two sides use different outputs folders, so these are compared by
+    their place below outputs/ (run stamps masked): a queue item's output_dir
+    must name the item's own folder in the same run on both sides.
+    """
+    roots = {str(outputs_dir), os.path.realpath(outputs_dir)}
+    found = []
+    if isinstance(value, dict):
+        for key in sorted(value):
+            found += output_paths(value[key], outputs_dir, f'{path}.{key}')
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found += output_paths(item, outputs_dir, f'{path}[{index}]')
+    elif isinstance(value, str):
+        for root in roots:
+            if value == root or value.startswith(root + os.sep):
+                relative = os.path.relpath(value, root).replace(os.sep, '/')
+                found.append((path, RUN_STAMP.sub(r'\1_*', relative)))
+                break
+    return found
+
+
+def compare_output_paths(sides, replies, differences):
+    found = [dict(output_paths(reply.json, side.outputs_dir)) if reply.json is not None else {}
+             for side, reply in zip(sides, replies)]
+    for path in sorted(set(found[0]) | set(found[1])):
+        backend_value, mock_value = found[0].get(path, MISSING), found[1].get(path, MISSING)
+        if backend_value != mock_value:
+            differences.append((f'{path} (below outputs/)', f'{backend_value!r} in the backend, '
+                                                             f'{mock_value!r} in the mock'))
+
+
 def saved_reply(reply):
     """A reply's JSON for later {name[key]} paths, plus the folder names of its absolute output paths."""
     body = reply.json or {}
@@ -503,6 +537,7 @@ class Call:
         paths = [self.path.format_map(side.saved) for side in sides]
         replies = [side.request(self.method, path, self.form) for side, path in zip(sides, paths)]
         compare_replies(*replies, self.values, self.headers, differences, paths[0])
+        compare_output_paths(sides, replies, differences)
         if self.name:
             for side, reply in zip(sides, replies):
                 side.saved[self.name] = saved_reply(reply)
@@ -673,13 +708,14 @@ def upload_limit_backend(case):
 def processing(count=1):
     """count items processing, and the current one is reading a page.
 
-    An item is 'processing' a moment before its folder, page image and progress
-    detail are set (one by one, on both sides); comparing in between would race.
+    The backend marks an item 'processing' (with progress detail "Page 1/1") a
+    moment before it creates the item's folder and sets the page image; the
+    mock does it all at once. The page image is set last, and together with
+    the page's progress detail, so once it is there both sides agree.
     """
     def reading(status):
         current = status.get('current_file') or {}
-        return status['processing'] == count and bool(current.get('image_path')) \
-            and bool(current.get('progress_detail'))
+        return status['processing'] == count and bool(current.get('image_path'))
     return reading
 
 

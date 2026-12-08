@@ -2226,7 +2226,10 @@ def process_queue_item(item, queue_folder, done_count, total_estimate):
                 state.update(fraction_base=index / total, fraction_span=1.0 / total, image=image_path,
                              pages=(index + 1, total), detail=f'(page {number}, {index + 1}/{total})')
                 with queue_lock:
+                    # With its page number in the same step: /queue/status never shows
+                    # this page's image beside the previous page's "Page i/n".
                     item['current_image_path'] = image_path
+                    item['progress_detail'] = format_queue_progress_detail(index + 1, total, paused=queue_paused)
                 report(index / total, f"{label} {item['filename']} {state['detail']}", image=image_path)
 
             result = ocr_pdf_file(item['input_path'], options, output_dir=item_dir, work_dir=work_dir,
