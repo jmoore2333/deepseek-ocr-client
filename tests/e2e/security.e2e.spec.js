@@ -360,9 +360,11 @@ test.describe('Window security', () => {
         probe.destroy();
       }
     }, path.join(APP_ROOT, 'preload.js'));
+    // Both the probe page and its sub-frame are refused for being in another
+    // window; the sub-frame rule is checked in the app window below.
     expect(outcome.page).toMatch(/^refused: .*not sent by the app window/);
     expect(outcome.frameHasApi).toBe('object');
-    expect(outcome.frame).toMatch(/^refused: /);
+    expect(outcome.frame).toMatch(/^refused: .*not sent by the app window/);
 
     // A srcdoc frame in the app window gets no preload (no appAPI of its own)
     // and inherits the CSP, so its inline script cannot reach the parent's.
@@ -379,6 +381,30 @@ test.describe('Window security', () => {
       };
     });
     expect(srcdoc).toEqual({ frameApi: 'undefined', fromFrame: null });
+
+    // So a sub-frame of the app window cannot send IPC at all. Should one
+    // ever get the preload, the guard still refuses it: the registered
+    // get-progress handler is called as Electron would call it for that
+    // frame, i.e. with the app window as sender and the frame as senderFrame.
+    // (Electron keeps ipcMain.handle() handlers in ipcMain._invokeHandlers.)
+    const verdicts = await electronApp.evaluate(async ({ BrowserWindow, ipcMain }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      const handler = ipcMain._invokeHandlers && ipcMain._invokeHandlers.get('get-progress');
+      if (typeof handler !== 'function') {
+        return { error: 'ipcMain._invokeHandlers has no get-progress handler' };
+      }
+      const callFrom = (senderFrame) => Promise.resolve(handler({ sender: contents, senderFrame }))
+        .then((result) => `accepted: ${result.status}`, (error) => `refused: ${error.message}`);
+      const subFrame = contents.mainFrame.frames[0];
+      return {
+        frames: contents.mainFrame.frames.length,
+        subFrameHasParent: Boolean(subFrame && subFrame.parent),
+        mainFrame: await callFrom(contents.mainFrame),
+        subFrame: await callFrom(subFrame)
+      };
+    });
+    expect(verdicts).toMatchObject({ frames: 1, subFrameHasParent: true, mainFrame: 'accepted: idle' });
+    expect(verdicts.subFrame).toMatch(/^refused: .*sent by a sub-frame/);
   });
 
   test('the app document carries a strict CSP and the window serves only its own files', async () => {
