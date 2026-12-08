@@ -1,0 +1,12 @@
+# Apple Silicon (macOS 14+): MLX runtime with mlx-community/DeepSeek-OCR-2-8bit.
+# No torch: the backend imports it lazily and the MLX path never needs it.
+-r base.in
+-r mcp.in
+
+# The tested set. mlx-vlm 0.5.0 is the first release with the deepseekocr_2
+# model type; mlx-lm and mlx-audio are its dependencies, pinned to the versions
+# that work with transformers 4.46.3 (see mlx-overrides.txt).
+mlx==0.31.2
+mlx-vlm==0.5.0
+mlx-lm==0.31.3
+mlx-audio==0.4.3

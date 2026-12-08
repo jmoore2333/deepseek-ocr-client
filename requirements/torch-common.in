@@ -1,0 +1,11 @@
+# Shared by the CUDA (torch) locks. torch and torchvision are pinned per CUDA
+# variant in torch-cu124.in / torch-cu128.in; torchaudio is not needed.
+-r base.in
+-r mcp.in
+
+# Imported by deepseek-ai/DeepSeek-OCR-2's remote modeling code.
+accelerate>=1.2.1
+addict>=2.4.0
+easydict>=1.13
+einops>=0.8.0
+matplotlib>=3.9

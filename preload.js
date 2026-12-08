@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('appAPI', {
   onBackendState: (callback) => subscribe('backend-state', callback),
   getBackendState: () => ipcRenderer.invoke('get-backend-state'),
   restartBackend: () => ipcRenderer.invoke('restart-backend'),
+  cancelSetup: () => ipcRenderer.invoke('cancel-setup'),
 
   checkServerStatus: () => ipcRenderer.invoke('check-server-status'),
   getProgress: () => ipcRenderer.invoke('get-progress'),
