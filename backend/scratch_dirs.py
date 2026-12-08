@@ -9,8 +9,10 @@ of backends that are no longer running (killed, crashed, power loss).
 
 The data root can be a folder the user chose (DEEPSEEK_OCR_DATA_DIR), so the
 sweep is deliberately narrow: it acts only inside a tmp folder that carries
-the backend's marker file, only on entries named session-*, never follows
-symbolic links and never touches a session whose owner process is alive.
+the backend's marker file, which the backend writes only into a tmp folder it
+created itself; only on entries named session-* that hold a readable owner
+file; never follows symbolic links and never touches a session whose owner
+process is alive.
 """
 import json
 import os
@@ -78,11 +80,12 @@ class ScratchSpace:
     def _ensure_root(self):
         if os.path.islink(self.root):
             raise RuntimeError(f'Scratch folder {self.root} is a symbolic link; refusing to use it.')
-        os.makedirs(self.root, exist_ok=True)
-        marker = os.path.join(self.root, MARKER_NAME)
-        if not os.path.exists(marker):
-            with open(marker, 'w', encoding='utf-8') as handle:
-                handle.write(MARKER_TEXT)
+        try:
+            os.makedirs(self.root)
+        except FileExistsError:
+            return  # Ours from an earlier run (marked), or the user's own: then it is never swept.
+        with open(os.path.join(self.root, MARKER_NAME), 'w', encoding='utf-8') as handle:
+            handle.write(MARKER_TEXT)
 
     def ensure_session(self):
         """Create (once) and return this process's session folder."""
@@ -126,12 +129,12 @@ class ScratchSpace:
                 continue
             if not entry.is_dir(follow_symlinks=False):
                 continue
-            owner_pid = None
             try:
                 with open(os.path.join(entry.path, OWNER_FILE), 'r', encoding='utf-8') as handle:
                     owner_pid = json.load(handle).get('pid')
             except (OSError, ValueError, AttributeError):
-                owner_pid = None
+                # Not a session folder of ours (or one whose owner is still writing its owner file).
+                continue
             if owner_pid is not None and is_process_alive(owner_pid):
                 continue
             _remove_tree(entry.path)
