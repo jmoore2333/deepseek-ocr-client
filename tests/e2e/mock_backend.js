@@ -2081,6 +2081,11 @@ async function handleQueueProcess(res) {
         keepProgress = true;
         throw error;
       }
+      // Items can be removed while the model loads.
+      if (!queueItems.some((item) => item.status === 'pending')) {
+        emptyQueueRun(res);
+        return;
+      }
     }
     // Only a run with work gets a folder.
     const queueFolder = createRunFolder('queue_');

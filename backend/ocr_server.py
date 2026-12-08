@@ -2235,7 +2235,10 @@ def process_queue_item(item, queue_folder, done_count, total_estimate):
             result = ocr_pdf_file(item['input_path'], options, output_dir=item_dir, work_dir=work_dir,
                                   on_page=on_page, on_text=on_text, should_stop=lambda: not queue_wait_if_paused(item))
             if result['stopped']:
-                write_item_metadata(item_dir, item, result, 'canceled')
+                # The item runs again from its first page, so the figures of the pages it read are not
+                # kept: the folder holds only metadata.json with status canceled.
+                scratch_dirs.remove_dir_quietly(os.path.join(item_dir, 'images'))
+                write_item_metadata(item_dir, item, dict(result, figures=[]), 'canceled')
                 with queue_lock:
                     reset_queue_item(item)  # Back to pending; its input is kept for the next run.
                 return {'id': item['id'], 'filename': item['filename'], 'status': 'canceled',
@@ -2336,6 +2339,11 @@ def process_queue():
             except ModelLoadError:
                 keep_progress = True
                 raise
+            # Items can be removed while the model loads.
+            with queue_lock:
+                has_pending = any(item['status'] == 'pending' for item in processing_queue)
+            if not has_pending:
+                return empty_queue_run()
 
         # Only a run with work gets a folder, so empty runs never count against retention.
         queue_folder = create_queue_output_folder()

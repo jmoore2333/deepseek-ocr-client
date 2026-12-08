@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from backend_fixtures import png_bytes, raster_pdf_bytes
@@ -71,6 +72,30 @@ class RunningQueueTestCase(StubbedEngineTestCase):
 
 
 class ChangesDuringARunTests(RunningQueueTestCase):
+    def test_a_run_whose_items_were_removed_while_the_model_loaded_creates_no_folder(self):
+        [item_id] = self.add((png_bytes(), 'a.png'))
+        loading, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        model = ocr_server.model
+        ocr_server.model = None
+
+        def wait_for_model(should_stop=None):
+            loading.set()
+            release.wait(10)
+            ocr_server.model = model
+            return True
+
+        with mock.patch.object(ocr_server, 'wait_for_model', wait_for_model):
+            thread, result = self.in_thread(self.post, '/queue/process')
+            self.assertTrue(loading.wait(10))
+            self.assertEqual(self.delete(f'/queue/remove/{item_id}').status_code, 200)
+            release.set()
+            thread.join(30)
+        body = result['response'].get_json()
+        self.assertEqual((body['queue_folder'], body['total']), (None, 0))
+        outputs = Path(ocr_server.OUTPUT_DIR)
+        self.assertEqual(list(outputs.glob('queue_*')) if outputs.exists() else [], [])
+
     def test_the_item_being_processed_cannot_be_removed(self):
         first, second = self.add((png_bytes(), 'first.png'), (png_bytes(), 'second.png'))
         thread, result = self.start_run()

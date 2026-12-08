@@ -420,8 +420,10 @@ class MidRunTests(QueueTestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.items()['long.pdf']['status'], 'pending')
         item_dir = next(Path(body['queue_folder']).glob('file_*_long'))
-        self.assertEqual(json.loads((item_dir / 'metadata.json').read_text())['status'], 'canceled')
-        self.assertFalse((item_dir / 'result.mmd').exists())
+        metadata = json.loads((item_dir / 'metadata.json').read_text())
+        self.assertEqual((metadata['status'], metadata['figures'], metadata['result_files']), ('canceled', [], []))
+        # Page 1 had a figure; the item runs again from page 1, so its folder keeps only metadata.json.
+        self.assertEqual(sorted(path.name for path in item_dir.iterdir()), ['metadata.json'])
 
     def test_pause_and_resume(self):
         gate = threading.Event()
