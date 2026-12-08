@@ -15,7 +15,7 @@ built from source on the user's machine.
 | `mcp.in` | The MCP server's dependencies; part of every runtime lock. |
 | `mlx.in` | Apple Silicon: `mlx`, `mlx-vlm` 0.5.0 and its dependencies. No torch. |
 | `mlx-overrides.txt` | Lets the MLX lock keep transformers 4.46.3 although mlx-vlm 0.5.0 declares transformers 5 (explained in the file). |
-| `torch-common.in`, `torch-cu124.in`, `torch-cu128.in` | NVIDIA: PyTorch 2.6.0 for CUDA 12.4 (compute capability 5.0-9.x) or PyTorch 2.7.1 for CUDA 12.8 (Blackwell, 10.x-12.x), plus what DeepSeek-OCR-2's remote code imports. |
+| `torch-common.in`, `torch-cu124.in`, `torch-cu128.in` | NVIDIA: PyTorch 2.6.0 for CUDA 12.4 (compute capability 6.0-9.x) or PyTorch 2.7.1 for CUDA 12.8 (Blackwell, 10.x-12.x), plus what DeepSeek-OCR-2's remote code imports. |
 | `locks/*.txt` | The compiled hash locks. Never edit by hand. |
 
 Locks:
@@ -23,7 +23,7 @@ Locks:
 | Lock | Installed on |
 | --- | --- |
 | `locks/mlx-macos-arm64.txt` | Apple Silicon Macs, macOS 14+ |
-| `locks/torch-cu124-windows-x64.txt`, `locks/torch-cu124-linux-x64.txt` | Windows/Linux x64, NVIDIA GPU with compute capability 5.0-9.x |
+| `locks/torch-cu124-windows-x64.txt`, `locks/torch-cu124-linux-x64.txt` | Windows/Linux x64, NVIDIA GPU with compute capability 6.0-9.x |
 | `locks/torch-cu128-windows-x64.txt`, `locks/torch-cu128-linux-x64.txt` | Windows/Linux x64, NVIDIA Blackwell GPU (compute capability 10.x-12.x) |
 | `locks/base-universal.txt` | Not installed by the app: backend + MCP dependencies without a model framework, for CI and MCP-only environments (`uv pip sync --require-hashes requirements/locks/base-universal.txt`) |
 

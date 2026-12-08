@@ -228,8 +228,8 @@ Each file in the list has its own buttons:
 - **Copy** copies its text, and **Show in Finder** (**Show in Explorer** on
   Windows, **Show in Folder** on Linux) shows its result file.
 - **Open** opens its results folder.
-- **Retry** runs a failed file again, and **Remove** takes a waiting file off
-  the list. Both appear only while no run is going.
+- **Retry** runs a failed file again, and **Remove** takes a waiting, failed
+  or canceled file off the list. Both appear only while no run is going.
 
 A file whose result may be incomplete shows **Completed, may be incomplete**.
 Point at it to see why.

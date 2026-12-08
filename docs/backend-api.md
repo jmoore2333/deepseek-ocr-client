@@ -63,7 +63,7 @@ named below.
 | `busy` | 409 | Another job runs (see Jobs); adds `running_job` and `requested_job`. Also: clearing, retrying or removing the processing item during a queue run. |
 | `not_processing` | 409 | Pause, resume or cancel without a queue run. |
 | `not_loading` | 409 | `/load_model/cancel` without a load in progress. |
-| `not_found` | 404 | Unknown queue item, a missing `/outputs` file, no page being read (`/current_page_image`), or an unknown route: an unknown path, a known path with another method, or a path with `//`. |
+| `not_found` | 404 | Unknown queue item, a missing `/outputs` file, no page being read (`/current_page_image`), or an unknown route: an unknown path, a known path with another method, or `//` in a route's fixed part (`//health`, `/queue//status`; below `/outputs/` it is part of the file path). |
 | `not_retryable` | 409 | `POST /queue/retry/<id>` for an item that is not failed or canceled; adds `item_status`. |
 | `input_missing` | 409 | `POST /queue/retry/<id>` for an item whose uploaded copy is gone. |
 | `unsupported_hardware` | 422 | See Supported hardware. |

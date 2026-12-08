@@ -167,17 +167,20 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
 - Retry Failed works. A failed item keeps its file, so it can run again.
 - Each item has its own buttons: Copy its text, Open its folder, Show its result
   file in Finder or Explorer, Retry it after a failure, and Remove it while it
-  waits.
+  waits or after it failed or was canceled. Retry and Remove appear only while
+  no run is going.
 - Files can be dropped on the queue. Unsupported files are named, not silently
   skipped.
 - A finished item whose text was cut off reads "Completed, may be incomplete",
   with the reason in its tooltip.
 - Cancel keeps the items that finished. A PDF stopped between pages goes back
   to pending.
-- Removing a pending item during a run skips it.
+- An item removed through the MCP server or the API while a run is going is
+  skipped, unless it is the one being read.
 - Every item saves its text, the raw model output, its figures and a
   `metadata.json` in a short folder name that works on every system, even for
-  very long or non-Latin file names.
+  very long or non-Latin file names. A folder name never ends in what looks
+  like an extension, so macOS never takes it for an app (`Invoice.app.pdf`).
 - Files are checked when you add them. The app lists every skipped file with
   the reason, and large selections are sent in batches.
 - Add Folder skips hidden files and the `._` files macOS writes on external
@@ -190,9 +193,10 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
   start, and sends the app's token with every request. Fixed port 5000 is
   gone.
 - Every error from the app's local server, including an unknown address or
-  method, is JSON with an `error_code`. `POST /queue/retry/<id>` retries one
-  item, and `/queue/status` names each item's result folder and files
-  ([docs/backend-api.md](docs/backend-api.md)).
+  method, is JSON. All but the access checks' 401 and 403 answers carry an
+  `error_code`. `POST /queue/retry/<id>` retries one
+  item, and `/queue/status` names each item's result folder and files, and
+  for a PDF the pages it read ([docs/backend-api.md](docs/backend-api.md)).
 - Every tool is asynchronous. Long waits return `timeout` so the client can
   call again, and progress is reported while the queue runs.
 - Results are deleted only after the user confirms the exact list of run
