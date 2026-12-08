@@ -76,7 +76,10 @@ jobs:
         run: python -m compileall -q backend start.py scripts tests/backend
 
   # Separate job so a newly published advisory shows up on its own instead of
-  # hiding the test results. Only the packages shipped in the app are audited.
+  # hiding the test results. Only the packages shipped in the app are audited:
+  # the production dependencies, plus Electron (the app's runtime) and DOMPurify
+  # and marked (copied into vendor/), which package.json lists as dev
+  # dependencies.
   npm-audit:
     name: Audit production dependencies
     runs-on: ubuntu-24.04
@@ -94,6 +97,24 @@ jobs:
 
       - name: npm audit (high and critical)
         run: npm audit --omit=dev --audit-level=high
+
+      - name: npm audit of Electron, DOMPurify and marked (high and critical)
+        run: |
+          npm audit --json > "$RUNNER_TEMP/audit.json" || true
+          if ! jq -e '.vulnerabilities | type == "object"' "$RUNNER_TEMP/audit.json" > /dev/null; then
+            echo "::error::npm audit returned no report"
+            cat "$RUNNER_TEMP/audit.json"
+            exit 1
+          fi
+          found="$(jq -r '[.vulnerabilities | to_entries[]
+            | select(.key == "electron" or .key == "dompurify" or .key == "marked")
+            | select(.value.severity == "high" or .value.severity == "critical")
+            | "\(.key) (\(.value.severity))"] | join(", ")' "$RUNNER_TEMP/audit.json")"
+          if [[ -n "$found" ]]; then
+            echo "::error::Advisories for packages the app ships: $found (run npm audit for details)"
+            exit 1
+          fi
+          echo "No high or critical advisories for electron, dompurify or marked."
 
   # Same idea for the Python runtime: every hash lock the app installs from
   # (requirements/locks/*.txt), read without installing anything. Skipped until the
@@ -238,6 +259,8 @@ jobs:
         env:
           DEEPSEEK_OCR_DISCOVERY_FILE: ${{ runner.temp }}/mcp/backend.json
           DEEPSEEK_OCR_DATA_DIR: ${{ runner.temp }}/mcp/data
+          # The parity tests need Node; fail instead of skipping them (docs/mcp-server.md).
+          DEEPSEEK_OCR_REQUIRE_MCP_TESTS: "1"
         run: python -m unittest discover -s tests/mcp -v
 
       - name: MCP smoke test
