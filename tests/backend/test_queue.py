@@ -67,12 +67,14 @@ class AddTests(QueueTestCase):
         with mock.patch.object(ocr_server, 'MAX_QUEUE_ITEMS', 1):
             self.assertEqual(self.add((png_bytes(), 'a.png')).status_code, 200)
             full = self.add((png_bytes(), 'b.png'))
-        self.assertEqual((full.status_code, full.get_json()['error_code']), (413, 'too_large'))
+        self.assertEqual((full.status_code, full.get_json()['error_code'], full.get_json()['queue_full']),
+                         (413, 'too_large', True))
         with mock.patch.object(ocr_server, 'MAX_QUEUE_BYTES', 10):
             self.assertEqual(self.add((png_bytes(), 'c.png')).status_code, 413)
         with mock.patch.object(ocr_server, 'MAX_IMAGE_PIXELS', 100):
-            self.assertEqual(self.add((png_bytes((50, 50)), 'd.png')).get_json()['skipped'][0]['error_code'],
-                             'too_large')
+            too_big = self.add((png_bytes((50, 50)), 'd.png')).get_json()
+        self.assertEqual((too_big['skipped'][0]['error_code'], too_big['queue_full']), ('too_large', False))
+        self.assertIs(self.add((png_bytes(), 'e.png')).get_json()['queue_full'], False)
 
 
 class ProcessTests(QueueTestCase):

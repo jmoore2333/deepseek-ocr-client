@@ -42,6 +42,13 @@ const {
   createRedactor,
   sanitizeBackendDiagnostics
 } = require('./lib/diagnostics-privacy');
+const {
+  backendFailure,
+  mergeQueueAddOutcomes,
+  planUploadBatches,
+  postFormData,
+  skippedEntries
+} = require('./lib/backend-requests');
 
 let mainWindow;
 const TORCH_PRIMARY_PACKAGES = ['torch>=2.6.0', 'torchvision>=0.21.0', 'torchaudio>=2.6.0'];
@@ -1041,7 +1048,6 @@ async function prepareBackendLaunch(paths) {
       ...linuxCudaAllocatorEnv,
       PYTHONUNBUFFERED: '1',
       DEEPSEEK_OCR_GPU_TARGET: runtimeGpuTarget.id,
-      TRANSFORMERS_CACHE: paths.modelCacheDir,
       PIP_CACHE_DIR: path.join(paths.pythonEnvRoot, 'pip-cache')
     },
     label: 'Python',
@@ -1565,9 +1571,32 @@ async function saveDocumentZip(markdownText) {
   return { success: true, filePath: saveResult.filePath, imageCount: imageNames.length };
 }
 
-async function saveSearchablePdf({ sourcePdfPath, pageLabels }) {
+async function saveSearchablePdf({ sourcePdfPath, pageLabels, language }) {
   if (!sourcePdfPath || path.extname(sourcePdfPath).toLowerCase() !== '.pdf' || !fs.existsSync(sourcePdfPath)) {
-    return { success: false, error: 'A source PDF is required for searchable export.' };
+    return { success: false, error: 'A source PDF is required for searchable export.', error_code: 'pdf_invalid' };
+  }
+
+  // Missing Tesseract or language data is reported before the user picks a file name.
+  const client = getBackendClient();
+  const capabilities = (await client.get('/searchable_pdf/capabilities', { timeout: 30000 })).data || {};
+  if (!capabilities.tesseract_available) {
+    return {
+      success: false,
+      error: `Searchable PDF export needs Tesseract OCR. ${capabilities.install_hint || ''}`.trim(),
+      error_code: 'tesseract_missing',
+      data: capabilities
+    };
+  }
+  const selectedLanguage = String(language || capabilities.default_language || 'eng').trim();
+  const installed = Array.isArray(capabilities.languages) ? capabilities.languages : [];
+  const missing = installed.length ? selectedLanguage.split('+').filter((code) => !installed.includes(code)) : [];
+  if (missing.length) {
+    return {
+      success: false,
+      error: `Tesseract has no language data for ${missing.join(', ')}. Installed: ${installed.join(', ')}.`,
+      error_code: 'language_missing',
+      data: capabilities
+    };
   }
 
   const sourceName = path.basename(sourcePdfPath, path.extname(sourcePdfPath));
@@ -1583,24 +1612,29 @@ async function saveSearchablePdf({ sourcePdfPath, pageLabels }) {
   rememberDocumentNames([sourcePdfPath]);
   const FormData = require('form-data');
   const formData = new FormData();
-  formData.append('pdf', fs.readFileSync(sourcePdfPath), {
+  formData.append('pdf', fs.createReadStream(sourcePdfPath), {
     filename: path.basename(sourcePdfPath),
     contentType: 'application/pdf'
   });
+  formData.append('language', selectedLanguage);
   if (Array.isArray(pageLabels)) {
     formData.append('page_labels_json', JSON.stringify(pageLabels));
   }
 
-  const response = await getBackendClient().post('/searchable_pdf', formData, {
-    headers: formData.getHeaders(),
-    maxContentLength: Infinity,
-    maxBodyLength: Infinity,
+  const response = await postFormData(client, '/searchable_pdf', formData, {
     responseType: 'arraybuffer',
     timeout: 0
   });
 
   fs.writeFileSync(saveResult.filePath, Buffer.from(response.data));
-  return { success: true, filePath: saveResult.filePath };
+  const headers = response.headers || {};
+  return {
+    success: true,
+    filePath: saveResult.filePath,
+    language: headers['x-tesseract-language'] || selectedLanguage,
+    pagesWithNewText: Number(headers['x-text-layer-pages']) || 0,
+    pagesWithExistingText: Number(headers['x-skipped-text-pages']) || 0
+  };
 }
 
 // IPC Handlers
@@ -1645,7 +1679,16 @@ ipcMain.handle('load-model', async () => {
     const response = await getBackendClient().post('/load_model');
     return { success: true, data: response.data };
   } catch (error) {
-    return { success: false, error: error.message };
+    return backendFailure(error);
+  }
+});
+
+ipcMain.handle('cancel-model-load', async () => {
+  try {
+    const response = await getBackendClient().post('/load_model/cancel');
+    return { success: true, data: response.data };
+  } catch (error) {
+    return backendFailure(error);
   }
 });
 
@@ -1733,38 +1776,30 @@ ipcMain.handle('perform-ocr', async (event, {
   pdfPageRange
 }) => {
   try {
+    const stats = imagePath ? fs.statSync(imagePath, { throwIfNoEntry: false }) : null;
+    if (!stats || !stats.isFile()) {
+      return { success: false, error: `File not found: ${path.basename(String(imagePath || ''))}`, error_code: 'file_missing' };
+    }
     rememberDocumentNames([imagePath]);
     const FormData = require('form-data');
     const formData = new FormData();
-
-    // Read image file and append to form data
-    const imageBuffer = fs.readFileSync(imagePath);
-    formData.append('image', imageBuffer, {
+    formData.append('image', fs.createReadStream(imagePath), {
       filename: path.basename(imagePath),
       contentType: getMimeTypeForFile(imagePath)
     });
-
     formData.append('prompt_type', promptType || 'document');
-    formData.append('base_size', baseSize || 1024);
-    formData.append('image_size', imageSize || 640);
+    formData.append('base_size', String(baseSize || 1024));
+    formData.append('image_size', String(imageSize || 768));
     formData.append('crop_mode', cropMode ? 'true' : 'false');
     if (pdfPageRange) {
       formData.append('pdf_page_range', String(pdfPageRange));
     }
 
-    const response = await getBackendClient().post('/ocr', formData, {
-      headers: formData.getHeaders(),
-      maxContentLength: Infinity,
-      maxBodyLength: Infinity
-    });
-
+    const response = await postFormData(getBackendClient(), '/ocr', formData);
     return { success: true, data: response.data };
   } catch (error) {
-    console.error('OCR Error:', error);
-    return {
-      success: false,
-      error: error.response?.data?.message || error.message
-    };
+    console.error('OCR Error:', error.message);
+    return backendFailure(error);
   }
 });
 
@@ -1778,40 +1813,65 @@ ipcMain.handle('add-to-queue', async (event, {
   pdfPageRange
 }) => {
   try {
-    rememberDocumentNames(filePaths);
+    const selected = Array.isArray(filePaths) ? filePaths.filter((filePath) => typeof filePath === 'string' && filePath) : [];
+    rememberDocumentNames(selected);
+    const files = [];
+    const unreadable = [];
+    for (const filePath of selected) {
+      const stats = fs.statSync(filePath, { throwIfNoEntry: false });
+      if (stats && stats.isFile()) {
+        files.push({ path: filePath, name: path.basename(filePath), size: stats.size });
+      } else {
+        unreadable.push(...skippedEntries([{ name: path.basename(filePath) }], 'File not found', 'file_missing'));
+      }
+    }
+
+    // Large selections go in several requests, each well under the backend's upload limits.
     const FormData = require('form-data');
-    const formData = new FormData();
+    const client = getBackendClient();
+    const batches = planUploadBatches(files);
+    const outcomes = [];
+    for (let index = 0; index < batches.length; index += 1) {
+      const batch = batches[index];
+      const formData = new FormData();
+      for (const file of batch) {
+        formData.append('files', fs.createReadStream(file.path), {
+          filename: file.name,
+          contentType: getMimeTypeForFile(file.path)
+        });
+      }
+      formData.append('prompt_type', promptType || 'document');
+      formData.append('base_size', String(baseSize || 1024));
+      formData.append('image_size', String(imageSize || 768));
+      formData.append('crop_mode', cropMode ? 'true' : 'false');
+      if (pdfPageRange) {
+        formData.append('pdf_page_range', String(pdfPageRange));
+      }
 
-    // Add all files to form data
-    for (const filePath of filePaths) {
-      const imageBuffer = fs.readFileSync(filePath);
-      formData.append('files', imageBuffer, {
-        filename: path.basename(filePath),
-        contentType: getMimeTypeForFile(filePath)
-      });
+      let body;
+      try {
+        body = (await postFormData(client, '/queue/add', formData)).data || {};
+        outcomes.push({ ok: true, data: body });
+      } catch (error) {
+        if (!error.response) {
+          throw error;
+        }
+        const failure = backendFailure(error);
+        body = failure.data || {};
+        outcomes.push({ ok: false, failure, files: batch });
+      }
+      if (body.queue_full && index + 1 < batches.length) {
+        const queueFull = { error: 'The queue is full; this file was not added.', error_code: 'too_large' };
+        for (const rest of batches.slice(index + 1)) {
+          outcomes.push({ ok: false, failure: queueFull, files: rest });
+        }
+        break;
+      }
     }
-
-    formData.append('prompt_type', promptType || 'document');
-    formData.append('base_size', baseSize || 1024);
-    formData.append('image_size', imageSize || 640);
-    formData.append('crop_mode', cropMode ? 'true' : 'false');
-    if (pdfPageRange) {
-      formData.append('pdf_page_range', String(pdfPageRange));
-    }
-
-    const response = await getBackendClient().post('/queue/add', formData, {
-      headers: formData.getHeaders(),
-      maxContentLength: Infinity,
-      maxBodyLength: Infinity
-    });
-
-    return { success: true, data: response.data };
+    return mergeQueueAddOutcomes(outcomes, unreadable);
   } catch (error) {
-    console.error('Add to queue error:', error);
-    return {
-      success: false,
-      error: error.response?.data?.message || error.message
-    };
+    console.error('Add to queue error:', error.message);
+    return backendFailure(error);
   }
 });
 
@@ -1820,7 +1880,7 @@ ipcMain.handle('get-queue-status', async () => {
     const response = await getBackendClient().get('/queue/status');
     return { success: true, data: response.data };
   } catch (error) {
-    return { success: false, error: error.message };
+    return backendFailure(error);
   }
 });
 
@@ -1831,11 +1891,8 @@ ipcMain.handle('process-queue', async () => {
     });
     return { success: true, data: response.data };
   } catch (error) {
-    console.error('Process queue error:', error);
-    return {
-      success: false,
-      error: error.response?.data?.message || error.message
-    };
+    console.error('Process queue error:', error.message);
+    return backendFailure(error);
   }
 });
 
@@ -1844,7 +1901,7 @@ ipcMain.handle('clear-queue', async () => {
     const response = await getBackendClient().post('/queue/clear');
     return { success: true, data: response.data };
   } catch (error) {
-    return { success: false, error: error.message };
+    return backendFailure(error);
   }
 });
 
@@ -1853,7 +1910,7 @@ ipcMain.handle('remove-from-queue', async (event, itemId) => {
     const response = await getBackendClient().delete(`/queue/remove/${encodeURIComponent(String(itemId))}`);
     return { success: true, data: response.data };
   } catch (error) {
-    return { success: false, error: error.message };
+    return backendFailure(error);
   }
 });
 
@@ -1862,10 +1919,7 @@ ipcMain.handle('pause-queue', async () => {
     const response = await getBackendClient().post('/queue/pause');
     return { success: true, data: response.data };
   } catch (error) {
-    return {
-      success: false,
-      error: error.response?.data?.message || error.message
-    };
+    return backendFailure(error);
   }
 });
 
@@ -1874,10 +1928,7 @@ ipcMain.handle('resume-queue', async () => {
     const response = await getBackendClient().post('/queue/resume');
     return { success: true, data: response.data };
   } catch (error) {
-    return {
-      success: false,
-      error: error.response?.data?.message || error.message
-    };
+    return backendFailure(error);
   }
 });
 
@@ -1886,10 +1937,7 @@ ipcMain.handle('cancel-queue', async () => {
     const response = await getBackendClient().post('/queue/cancel');
     return { success: true, data: response.data };
   } catch (error) {
-    return {
-      success: false,
-      error: error.response?.data?.message || error.message
-    };
+    return backendFailure(error);
   }
 });
 
@@ -1898,10 +1946,7 @@ ipcMain.handle('retry-failed-queue', async () => {
     const response = await getBackendClient().post('/queue/retry_failed');
     return { success: true, data: response.data };
   } catch (error) {
-    return {
-      success: false,
-      error: error.response?.data?.message || error.message
-    };
+    return backendFailure(error);
   }
 });
 
@@ -1941,7 +1986,16 @@ ipcMain.handle('save-searchable-pdf', async (event, payload) => {
   try {
     return await saveSearchablePdf(payload || {});
   } catch (error) {
-    return { success: false, error: error.response?.data?.message || error.message };
+    return backendFailure(error);
+  }
+});
+
+ipcMain.handle('get-searchable-pdf-capabilities', async () => {
+  try {
+    const response = await getBackendClient().get('/searchable_pdf/capabilities', { timeout: 30000 });
+    return { success: true, data: response.data };
+  } catch (error) {
+    return backendFailure(error);
   }
 });
 

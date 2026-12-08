@@ -1968,6 +1968,7 @@ def add_to_queue():
         options = parse_ocr_options(request.form)
         uploads_root = SCRATCH.subdir('uploads')
         added, skipped = [], []
+        queue_full = False
         for upload in files:
             with queue_lock:
                 item_id = queue_next_id
@@ -1978,10 +1979,13 @@ def add_to_queue():
             upload_dir = os.path.join(uploads_root, f'item-{item_id}')
             try:
                 if queued_items >= MAX_QUEUE_ITEMS:
-                    raise ocr_inputs.InputError(f'The queue is full ({MAX_QUEUE_ITEMS} items).', 'too_large', 413)
+                    queue_full = True
+                    raise ocr_inputs.InputError(f'The queue is full ({MAX_QUEUE_ITEMS} items); clear finished items '
+                                                'first.', 'too_large', 413)
                 input_path = save_upload(upload, upload_dir)
                 size_bytes = os.path.getsize(input_path)
                 if queued_bytes + size_bytes > MAX_QUEUE_BYTES:
+                    queue_full = True
                     raise ocr_inputs.InputError(f'The queue is full ({MAX_QUEUE_BYTES // (1024 * 1024)} MB of '
                                                 'files waiting).', 'too_large', 413)
                 input_kind = ocr_inputs.detect_input_kind(input_path, upload.filename)
@@ -2034,7 +2038,7 @@ def add_to_queue():
             status = 413 if first['error_code'] == 'too_large' else 400
             return error_response(status, first['error_code'],
                                   f'No file was added: {first["reason"]}', skipped=skipped, added=0,
-                                  queue_length=queue_length)
+                                  queue_length=queue_length, queue_full=queue_full)
         return jsonify({
             'status': 'success',
             'success': True,
@@ -2042,6 +2046,7 @@ def add_to_queue():
             'files': added,
             'skipped': skipped,
             'queue_length': queue_length,
+            'queue_full': queue_full,
             'requested_settings': options.requested_settings(),
         })
     except ocr_inputs.InputError as exc:
