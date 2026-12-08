@@ -22,6 +22,18 @@
 //                                        then fail like a taken port (exit 98)
 //   MOCK_IMPORT_ERROR_ONCE_FILE=<file>   likewise, but fail like a missing Python
 //                                        package (traceback, exit 1)
+//   MOCK_STARTUP_DELAY_MS=<ms>           wait this long before binding (slow start)
+//   MOCK_MODEL_LOAD_HOLD_FILE=<file>     model loading stays at 'loading' while
+//                                        <file> exists (a stuck first download)
+//   MOCK_OCR_RESPONSE_FILE=<file>        JSON object keyed by prompt type; the
+//                                        entry is merged into the /ocr response
+//                                        (its raw_tokens are also streamed)
+//   MOCK_OCR_ERROR_MESSAGE=<text>        /ocr fails with HTTP 500 and this message
+//   MOCK_REQUEST_LOG_FILE=<file>         append one JSON line per /ocr and
+//                                        /queue/add request with its form fields
+//
+// Like the real backend, /queue/process with nothing pending answers
+// queue_folder: null and creates no folder.
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -144,6 +156,40 @@ function readDocumentMarkdownOverride() {
   return filePath ? fs.readFileSync(filePath, 'utf-8') : null;
 }
 
+function readOcrResponseOverride(promptType) {
+  const filePath = process.env.MOCK_OCR_RESPONSE_FILE;
+  if (!filePath) {
+    return null;
+  }
+  const overrides = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+  const entry = overrides && Object.prototype.hasOwnProperty.call(overrides, promptType) ? overrides[promptType] : null;
+  return entry && typeof entry === 'object' ? entry : null;
+}
+
+function logRequest(route, bodyText) {
+  const filePath = process.env.MOCK_REQUEST_LOG_FILE;
+  if (!filePath) {
+    return;
+  }
+  const record = {
+    route,
+    filenames: parseMultipartFilenames(bodyText),
+    prompt_type: parseMultipartField(bodyText, 'prompt_type', null),
+    base_size: parseMultipartField(bodyText, 'base_size', null),
+    image_size: parseMultipartField(bodyText, 'image_size', null),
+    crop_mode: parseMultipartField(bodyText, 'crop_mode', null),
+    pdf_page_range: parseMultipartField(bodyText, 'pdf_page_range', null)
+  };
+  fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`);
+}
+
+async function holdWhileMarkerExists(markerFile, onHold) {
+  while (markerFile && fs.existsSync(markerFile)) {
+    onHold();
+    await sleep(100);
+  }
+}
+
 function queueSummary() {
   const currentItem = queueItems.find((item) => item.status === 'processing');
   return {
@@ -263,6 +309,11 @@ async function kickModelLoading() {
   for (const item of stages) {
     updateProgress('loading', item.stage, item.message, item.percent);
     await sleep(120);
+    if (item.stage === 'model') {
+      await holdWhileMarkerExists(process.env.MOCK_MODEL_LOAD_HOLD_FILE, () => {
+        updateProgress('loading', item.stage, item.message, item.percent);
+      });
+    }
   }
 
   modelLoaded = true;
@@ -290,7 +341,7 @@ async function processMockQueue() {
   const results = [];
   const totalItems = Math.max(pendingItems.length, 1);
   const rawTokens = buildMockRawTokens();
-  const queueFolder = path.join(OUTPUT_DIR || DATA_DIR, `queue_${Date.now()}`);
+  const queueFolder = pendingItems.length > 0 ? path.join(OUTPUT_DIR || DATA_DIR, `queue_${Date.now()}`) : null;
 
   for (let itemIdx = 0; itemIdx < pendingItems.length; itemIdx += 1) {
     if (queueCancelRequested) {
@@ -432,11 +483,18 @@ async function handleRequest(req, res) {
     await ensureModelLoaded();
     const body = await readBody(req);
     const bodyText = body.toString('latin1');
+    logRequest('/ocr', bodyText);
     const promptType = parseMultipartField(bodyText, 'prompt_type', 'document');
     const filename = parseMultipartFilenames(bodyText)[0] || 'input.jpg';
+    if (process.env.MOCK_OCR_ERROR_MESSAGE) {
+      log('ERROR', `OCR failed for ${filename}`);
+      sendJson(res, { status: 'error', message: process.env.MOCK_OCR_ERROR_MESSAGE }, 500);
+      return;
+    }
     const isPdf = filename.toLowerCase().endsWith('.pdf');
     const pageCount = isPdf ? 3 : 1;
-    const rawTokens = buildMockRawTokens();
+    const override = readOcrResponseOverride(promptType);
+    const rawTokens = override && typeof override.raw_tokens === 'string' ? override.raw_tokens : buildMockRawTokens();
     const pageImagePath = isPdf && OUTPUT_DIR ? path.join(OUTPUT_DIR, 'pdf_pages', 'page_1.png') : '';
     log('INFO', `OCR request for ${filename} (prompt ${promptType})`);
 
@@ -471,7 +529,8 @@ async function handleRequest(req, res) {
       page_labels: isPdf ? ['1', '2', '3'] : [],
       page_texts: isPdf
         ? ['Mock PDF OCR output page 1.', 'Mock PDF OCR output page 2.', 'Mock PDF OCR output page 3.']
-        : []
+        : [],
+      ...(override || {})
     });
     return;
   }
@@ -479,6 +538,7 @@ async function handleRequest(req, res) {
   if (req.method === 'POST' && pathname === '/queue/add') {
     const body = await readBody(req);
     const bodyText = body.toString('latin1');
+    logRequest('/queue/add', bodyText);
     const filenames = parseMultipartFilenames(bodyText);
     const promptType = parseMultipartField(bodyText, 'prompt_type', 'document');
     const baseSize = Number(parseMultipartField(bodyText, 'base_size', '1024'));
@@ -739,11 +799,13 @@ server.on('error', (error) => {
   }
   log('ERROR', `Server error: ${error.message}`);
 });
-server.listen({ port: REQUESTED_PORT, host: HOST, exclusive: true }, () => {
-  boundPort = server.address().port;
-  writeDiscoveryFile();
-  log('INFO', `Mock backend listening on http://${HOST}:${boundPort}`);
-});
+setTimeout(() => {
+  server.listen({ port: REQUESTED_PORT, host: HOST, exclusive: true }, () => {
+    boundPort = server.address().port;
+    writeDiscoveryFile();
+    log('INFO', `Mock backend listening on http://${HOST}:${boundPort}`);
+  });
+}, Math.max(0, Number(process.env.MOCK_STARTUP_DELAY_MS) || 0));
 
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
