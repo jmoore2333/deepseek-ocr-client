@@ -160,7 +160,8 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
   top, so vector text and image quality stay as they were. Pages that already
   have text are copied unchanged. You can choose the OCR language per export,
   and the app finds Tesseract in more places, including its Windows install
-  folders.
+  folders. The export reads one page at a time, so a long scan needs little
+  free disk space.
 - On NVIDIA computers the model loads in half precision straight from disk,
   which needs much less memory while loading. GPUs older than the RTX 30 series
   get the data-type fix in every installer.
@@ -191,6 +192,10 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
 - Add Folder skips hidden files and the `._` files macOS writes on external
   drives, and says how many files and subfolders it left out.
 - Progress never passes 100%, and the queue summary is readable in both themes.
+- A queue the MCP server adds and starts shows in the app, with its Pause and
+  Cancel. A run that fails shows the error in place of the live preview. The
+  queue lives in the OCR engine, so after the engine stops the app says it
+  came back empty.
 
 ### MCP server and plugin
 
@@ -216,7 +221,8 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
   this repository's marketplace:
   `/plugin marketplace add jmoore2333/deepseek-ocr-client`, then
   `/plugin install deepseek-ocr@deepseek-ocr-client`.
-- The server needs `mcp` 1.25 or newer, below 2.
+- The server needs `mcp` 1.25 or newer, below 2. The plugin installs the
+  package versions of the release date, the ones this release was tested with.
 
 ### Platforms and runtime
 
@@ -237,7 +243,8 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
   Export Diagnostics are one click away.
 - The model is pinned to reviewed versions and checked file by file. A cached
   model loads without network access, downloads show their progress, can be
-  cancelled and stop when they stall, and damaged files are downloaded again.
+  cancelled and stop when no data arrives (a slow connection is not taken for
+  a stalled one), and damaged files are downloaded again.
   A cancelled or interrupted download continues where it stopped: the model
   is downloaded over plain HTTPS, without the Xet client, unless
   `HF_HUB_DISABLE_XET=0` is set.
@@ -263,8 +270,9 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
   shrink to 1024 by 700 without hiding any button.
 - The page range is checked as you type and accepts full-width digits.
 - Keyboard and screen reader support: the image viewer works with the keyboard
-  and Escape, status changes are announced, focus is visible, and the app
-  follows the system's reduced-motion setting.
+  and Escape, progress stages and messages are announced, focus is visible and
+  stays in the queue after Retry or Remove, and the app follows the system's
+  reduced-motion setting.
 - The link to the third-party model blog is gone.
 
 ### Build and release
