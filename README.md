@@ -218,7 +218,8 @@ The queue processes many files in one run:
    - **Pause** takes effect after the current page, and **Resume** continues.
    - **Cancel** stops the run. An image that is being read still finishes. A
      PDF that is stopped between two pages goes back to waiting.
-   - **Retry Failed** runs the failed files again once the run has stopped.
+   - **Retry Failed** puts the failed files back in line once the run has
+     stopped. Click **Process Queue** to run them again.
    - **Clear Queue** empties the list when no run is active. Results already
      saved stay where they are.
 4. **Open Output Folder** opens the folder of the latest queue run.

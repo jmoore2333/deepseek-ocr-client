@@ -201,7 +201,11 @@ test.describe('Queue controls', () => {
     removeDirQuietly(uploadDir);
 
     await window.locator('#retry-failed-btn').click();
-    await expect(window.locator('.message-card.success')).toContainText('Moved 1 failed item back to pending.');
+    await expect(window.locator('.message-card.success'))
+      .toContainText('Moved 1 failed item back to pending. Choose Process Queue to start.');
+    // Nothing runs until Process Queue.
+    await window.waitForTimeout(1000);
+    await expect(queueItem(window, 'mock-fail-once.png')).toHaveClass(/pending/);
     await expect(queueItem(window, 'mock-fail-once.png')).toHaveClass(/pending/);
     await expect(queueItem(window, 'mock-fail.png')).toHaveClass(/failed/);
     await expect(queueItem(window, 'mock-fail.png').locator('.status-badge')).toHaveAttribute(
@@ -214,7 +218,7 @@ test.describe('Queue controls', () => {
     // The item that cannot run is still listed as failed, so Retry Failed stays available for it.
     await expect(queueItem(window, 'mock-fail.png')).toHaveClass(/failed/);
     await window.locator('#retry-failed-btn').click();
-    await expect(window.locator('.message-card.success')).toContainText('Moved 0 failed items back to pending.');
+    await expect(window.locator('.message-card.success .message-text')).toHaveText('Moved 0 failed items back to pending.');
   });
 
   test('the item being read cannot be removed; a waiting one can', async () => {

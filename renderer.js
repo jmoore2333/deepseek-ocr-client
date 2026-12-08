@@ -3098,7 +3098,9 @@ async function retryFailedQueueItems() {
         return;
     }
     const retriedCount = Number(result.data?.retried || 0);
-    showMessage(`Moved ${retriedCount} failed ${retriedCount === 1 ? 'item' : 'items'} back to pending.`, 'success');
+    // Retry Failed only moves the items back; nothing runs until Process Queue (as per-item Retry says).
+    const next = retriedCount > 0 ? ' Choose Process Queue to start.' : '';
+    showMessage(`Moved ${retriedCount} failed ${retriedCount === 1 ? 'item' : 'items'} back to pending.${next}`, 'success');
     await updateQueueDisplay();
 }
 
