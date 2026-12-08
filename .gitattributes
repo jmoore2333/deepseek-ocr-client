@@ -1,0 +1,4 @@
+# Batch files need CRLF for cmd.exe; stored with LF (the Windows release runner
+# uses core.autocrlf=true, and a CRLF blob would make its tree look dirty).
+*.bat text eol=crlf
+*.cmd text eol=crlf
