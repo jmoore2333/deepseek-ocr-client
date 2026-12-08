@@ -23,7 +23,8 @@
 // scratch folder (kept for failed items so Retry Failed can run them again),
 // pause and cancel between items and PDF pages, and searchable PDF export.
 //
-// Simulated (the allowlist in the contract test lists each difference):
+// Simulated (the contract test's fixtures and stub follow these; its allowlist
+// names each difference that still shows in an answer):
 // inference (fixed texts, see below), every PDF has MOCK_PDF_PAGES pages (3)
 // for OCR, PDFs are not parsed (only their header, /Encrypt and, for
 // searchable export, their /Type /Page objects), searchable export treats
