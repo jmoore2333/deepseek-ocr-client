@@ -289,12 +289,13 @@ followed.
 
 **Clean up at startup** applies your limits each time the app starts. When
 you turn it on, the app shows what it would delete with these limits and asks
-you to confirm. It runs only with exactly the limits you confirmed. If you
-change the limits, it stops until you confirm again.
+you to confirm. It runs only with exactly the limits you confirmed, and only
+in the results folder it named. If you change the limits or the data folder,
+it stops until you confirm again.
 
 If you had automatic cleanup on in 2.0.x, it is paused after the upgrade.
 The app shows the notice "Cleanup at startup is paused" and deletes nothing
-until you confirm the list under Results Retention.
+until you turn it on again under Results Retention and confirm what it deletes.
 
 Uninstalling never deletes your results without asking. See
 [docs/install.md](docs/install.md#uninstalling).

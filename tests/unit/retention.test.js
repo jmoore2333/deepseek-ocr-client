@@ -18,7 +18,8 @@ const {
   prepareRetentionPolicyUpdate,
   previewRetentionCleanup,
   readRetentionPolicy,
-  runStartupCleanup
+  runStartupCleanup,
+  isSameOutputsDir
 } = require('../../lib/retention');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -29,9 +30,10 @@ function exists(filePath) {
   return Boolean(fs.lstatSync(filePath, { throwIfNoEntry: false }));
 }
 
-function confirmedPolicy(criteria) {
+function confirmedPolicy(criteria, outputsDir = null) {
   const result = prepareRetentionPolicyUpdate(null, { ...criteria, cleanupOnStartup: true, confirmStartupCleanup: true }, {
-    now: new Date('2026-05-01T00:00:00Z')
+    now: new Date('2026-05-01T00:00:00Z'),
+    outputsDir
   });
   assert.equal(result.ok, true);
   return result.policy;
@@ -108,6 +110,42 @@ describe('startup cleanup confirmation', () => {
       { cleanupOnStartup: readRetentionPolicy(edited).policy.cleanupOnStartup, needs: readRetentionPolicy(edited).startupCleanupNeedsConfirmation },
       { cleanupOnStartup: false, needs: true }
     );
+  });
+
+  it('is confirmed only for the results folder the dialog named', () => {
+    const confirmedDir = path.join(path.sep, 'data', 'ocr', 'outputs');
+    const policy = confirmedPolicy({ outputRetentionDays: 30, maxQueueRuns: 5 }, confirmedDir);
+    assert.deepEqual(policy.startupCleanupConfirmedFor, { outputRetentionDays: 30, maxQueueRuns: 5, outputsDir: confirmedDir });
+    assert.equal(isStartupCleanupConfirmed(policy, { outputsDir: confirmedDir }), true);
+    assert.equal(isStartupCleanupConfirmed(policy, { outputsDir: path.join(confirmedDir, '..', 'outputs') }), true);
+    // Another data folder (DEEPSEEK_OCR_DATA_DIR set for one launch, not for another).
+    const otherDir = path.join(path.sep, 'archive', 'outputs');
+    assert.equal(isStartupCleanupConfirmed(policy, { outputsDir: otherDir }), false);
+    assert.deepEqual(
+      { on: readRetentionPolicy(policy, { outputsDir: otherDir }).policy.cleanupOnStartup, needs: readRetentionPolicy(policy, { outputsDir: otherDir }).startupCleanupNeedsConfirmation },
+      { on: false, needs: true }
+    );
+    // A confirmation that names no folder (an earlier 2.1 build) holds for none.
+    const { outputsDir: _unused, ...withoutFolder } = policy.startupCleanupConfirmedFor;
+    assert.equal(isStartupCleanupConfirmed({ ...policy, startupCleanupConfirmedFor: withoutFolder }, { outputsDir: confirmedDir }), false);
+    // Names compare like the default disks do.
+    assert.equal(isSameOutputsDir('/Users/me/OCR/outputs', '/users/me/ocr/outputs', 'darwin'), true);
+    assert.equal(isSameOutputsDir('C:\\OCR\\outputs', 'c:\\ocr\\outputs\\', 'win32'), true);
+    assert.equal(isSameOutputsDir('/home/me/OCR/outputs', '/home/me/ocr/outputs', 'linux'), false);
+  });
+
+  it('keeps the confirmed results folder when the same limits are saved again', () => {
+    const confirmedDir = path.join(path.sep, 'data', 'ocr', 'outputs');
+    const policy = confirmedPolicy({ outputRetentionDays: 30, maxQueueRuns: 5 }, confirmedDir);
+    const again = prepareRetentionPolicyUpdate(policy, { outputRetentionDays: 30, maxQueueRuns: 5, cleanupOnStartup: true }, { outputsDir: confirmedDir });
+    assert.equal(again.ok, true);
+    assert.equal(again.policy.startupCleanupConfirmedFor.outputsDir, confirmedDir);
+    // From another data folder, keeping it on needs a new confirmation.
+    const elsewhere = prepareRetentionPolicyUpdate(policy, { outputRetentionDays: 30, maxQueueRuns: 5, cleanupOnStartup: true }, {
+      outputsDir: path.join(path.sep, 'archive', 'outputs')
+    });
+    assert.equal(elsewhere.ok, false);
+    assert.equal(elsewhere.errorCode, 'startup_cleanup_unconfirmed');
   });
 
   it('rejects confirmations without a schema version, a valid time or exact limits', () => {
@@ -349,10 +387,18 @@ describe('run folders', () => {
       assert.ok(exists(path.join(outputsDir, 'queue_old')));
     });
 
+    it('deletes nothing in a results folder other than the confirmed one', () => {
+      makeQueueRun('queue_old', 400);
+      const stored = confirmedPolicy({ outputRetentionDays: 30, maxQueueRuns: 0 }, path.join(outputsDir, '..', 'other-outputs'));
+      const result = runStartupCleanup(outputsDir, stored, { nowMs: NOW_MS });
+      assert.deepEqual(result, { ran: false, startupCleanupNeedsConfirmation: true, preview: null, report: null });
+      assert.ok(exists(path.join(outputsDir, 'queue_old')));
+    });
+
     it('applies a confirmed policy and reports what it removed', () => {
       makeQueueRun('queue_new', 1);
       makeQueueRun('queue_old', 40, 9);
-      const stored = confirmedPolicy({ outputRetentionDays: 30, maxQueueRuns: 0 });
+      const stored = confirmedPolicy({ outputRetentionDays: 30, maxQueueRuns: 0 }, outputsDir);
 
       const result = runStartupCleanup(outputsDir, stored, { nowMs: NOW_MS });
 

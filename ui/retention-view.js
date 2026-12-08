@@ -184,7 +184,7 @@
       result.push({
         tone: 'warning',
         title: 'Cleanup at startup is paused',
-        text: 'It was turned on by an older version of the app or changed outside it, so nothing was deleted at startup. It stays off until you confirm what it deletes under Results Retention (Advanced mode).'
+        text: 'It was turned on by an older version of the app, changed outside it, or confirmed for another results folder, so nothing was deleted at startup. It stays off until you confirm what it deletes under Results Retention (Advanced mode).'
       });
     }
     const report = notices.lastStartupCleanup;

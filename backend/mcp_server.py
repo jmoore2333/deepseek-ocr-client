@@ -1159,6 +1159,13 @@ def is_startup_cleanup_confirmed(stored) -> bool:
     return all(_same_js_number(confirmed.get(key), current[key]) for key in ("outputRetentionDays", "maxQueueRuns"))
 
 
+def _confirmed_outputs_dir(confirmed) -> dict:
+    """lib/retention.js confirmedOutputsDir: the results folder a confirmation names, as a dict."""
+    if isinstance(confirmed, dict) and isinstance(confirmed.get("outputsDir"), str) and confirmed["outputsDir"]:
+        return {"outputsDir": confirmed["outputsDir"]}
+    return {}
+
+
 def retention_policy_state(stored) -> tuple[dict, bool]:
     """lib/retention.js readRetentionPolicy: (effective policy, startup cleanup needs confirmation)."""
     criteria = normalize_retention_criteria(stored)
@@ -1168,7 +1175,9 @@ def retention_policy_state(stored) -> tuple[dict, bool]:
         **criteria,
         "cleanupOnStartup": confirmed,
         "startupCleanupConfirmedAt": stored["startupCleanupConfirmedAt"] if confirmed else None,
-        "startupCleanupConfirmedFor": dict(criteria) if confirmed else None,
+        "startupCleanupConfirmedFor": (
+            {**criteria, **_confirmed_outputs_dir(stored.get("startupCleanupConfirmedFor"))} if confirmed else None
+        ),
     }
     needs_confirmation = isinstance(stored, dict) and stored.get("cleanupOnStartup") is True and not confirmed
     return policy, needs_confirmation
@@ -1205,7 +1214,8 @@ def prepare_retention_policy_update(stored, request) -> tuple[dict | None, str |
         policy.update(
             cleanupOnStartup=True,
             startupCleanupConfirmedAt=previous["startupCleanupConfirmedAt"],
-            startupCleanupConfirmedFor=dict(criteria),
+            # The app checks this folder at startup; the MCP server only keeps it.
+            startupCleanupConfirmedFor={**criteria, **_confirmed_outputs_dir(previous["startupCleanupConfirmedFor"])},
         )
         return policy, None
     return None, "Startup cleanup must be confirmed for these limits before it can be turned on."

@@ -69,8 +69,9 @@ cases.
 
 **Results are never deleted automatically.** Unless you turned it off, 2.0.x
 deleted queue runs older than 30 days, and all but the newest 40, at every
-start. 2.1.0 deletes a result folder only after it has shown you the exact list
-and you confirmed it, and by default it keeps everything. If you saved
+start. 2.1.0 deletes result folders only when you ask: Run Cleanup shows you the
+exact list first, and cleanup at startup runs only after you turned it on and
+confirmed what it deletes. By default it keeps everything. If you saved
 retention settings in 2.0.x with cleanup at startup on, that cleanup is paused:
 nothing is deleted at startup, and a notice says so in both Basic and Advanced
 mode. Your old limits stay filled in under Results Retention (Advanced mode).
@@ -123,7 +124,7 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
   the exact runs first, Cancel deletes nothing, and only the runs you confirmed
   are deleted. A run created after the list is never deleted.
 - Cleanup at startup needs its own confirmation. It pauses when its limits
-  change until you confirm again.
+  change, or when the app uses another data folder, until you confirm again.
 - A limit of 0 means unlimited.
 - The Windows uninstaller asks before it deletes the data folder. The default
   answer is No, and it never asks during an update.

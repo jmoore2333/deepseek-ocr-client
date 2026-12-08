@@ -414,10 +414,11 @@ function getRetentionPolicyPath() {
 // What the last startup cleanup removed this session (shown in the UI), or null.
 let lastStartupCleanupReport = null;
 
-// The effective policy (cleanupOnStartup only when confirmed for its limits)
-// and whether a stored startup cleanup still waits for that confirmation.
+// The effective policy (cleanupOnStartup only when confirmed for its limits
+// and this data folder's outputs) and whether a stored startup cleanup still
+// waits for that confirmation.
 function loadRetentionPolicyState() {
-  return readRetentionPolicy(readJsonFile(getRetentionPolicyPath()));
+  return readRetentionPolicy(readJsonFile(getRetentionPolicyPath()), { outputsDir: getAppPaths().outputsDir });
 }
 
 function loadRetentionPolicy() {
@@ -426,7 +427,9 @@ function loadRetentionPolicy() {
 
 // request: {outputRetentionDays, maxQueueRuns, cleanupOnStartup, confirmStartupCleanup}
 function saveRetentionPolicy(request) {
-  const update = prepareRetentionPolicyUpdate(readJsonFile(getRetentionPolicyPath()), request);
+  const update = prepareRetentionPolicyUpdate(readJsonFile(getRetentionPolicyPath()), request, {
+    outputsDir: getAppPaths().outputsDir
+  });
   if (!update.ok) {
     const error = new Error(update.error);
     error.code = update.errorCode;
@@ -1035,9 +1038,9 @@ function getBackendClient() {
 function runStartupRetention(paths) {
   try {
     const stored = readJsonFile(getRetentionPolicyPath());
-    const { policy, startupCleanupNeedsConfirmation } = readRetentionPolicy(stored);
+    const { policy, startupCleanupNeedsConfirmation } = readRetentionPolicy(stored, { outputsDir: paths.outputsDir });
     if (startupCleanupNeedsConfirmation) {
-      appendMainLog('info', 'retention', 'Startup cleanup is off until it is confirmed again in the app (saved by an older version or changed elsewhere).');
+      appendMainLog('info', 'retention', 'Startup cleanup is off until it is confirmed again in the app (saved by an older version, changed elsewhere, or confirmed for another results folder).');
       return;
     }
     if (!policy.cleanupOnStartup) {

@@ -389,7 +389,7 @@ Below the data root (`DEEPSEEK_OCR_DATA_DIR`, set by the desktop app):
 | Folder | Content |
 | --- | --- |
 | `models/` | Hugging Face cache (`HF_HOME`/`HF_HUB_CACHE`, or `DEEPSEEK_OCR_MODEL_CACHE_DIR`). |
-| `outputs/` | One folder per run, which the backend never deletes or replaces: `queue_*` for each queue run (POST /queue/process) and `single_*` for each single OCR (POST /ocr). Only the app's retention cleanup, or the MCP server's, deletes them, and only after the user confirmed the exact list. |
+| `outputs/` | One folder per run, which the backend never deletes or replaces: `queue_*` for each queue run (POST /queue/process) and `single_*` for each single OCR (POST /ocr). Only the app's retention cleanup, or the MCP server's, deletes them: after the user confirmed the exact list (Run Cleanup, `retention_cleanup_run`), or at app start after the user turned on cleanup at startup for these limits and this folder and confirmed what it deletes. |
 | `tmp/session-<instance>/` | Copies of uploaded documents and rendered pages while they are needed. Removed when the backend exits; folders of backends that are gone are removed at the next start. |
 
 ## Limits

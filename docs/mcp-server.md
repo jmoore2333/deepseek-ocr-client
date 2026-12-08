@@ -326,7 +326,7 @@ touched, and nothing is deleted while the queue is processing.
 `retention_policy_update` saves the limits the app's Settings show (0 means
 unlimited) and keeps any other settings in the file. It deletes nothing. It can
 turn startup cleanup off but never on. The app runs startup cleanup only when
-the user confirmed it for exactly the current limits, so while it is on, other
+the user confirmed it for exactly the current limits and results folder, so while it is on, other
 limits are refused unless the same call turns it off. A policy saved by 2.0.x
 that asked for startup cleanup without that confirmation deletes nothing; the
 `deepseek-ocr://retention-policy` resource reports it as
