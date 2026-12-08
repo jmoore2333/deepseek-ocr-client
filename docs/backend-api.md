@@ -410,6 +410,6 @@ backend's error body (for example `skipped` or `running_job`).
 | `loadModel()` | `load-model` | |
 | `cancelModelLoad()` | `cancel-model-load` | `POST /load_model/cancel` |
 | `performOCR({imagePath, promptType, baseSize, imageSize, cropMode, pdfPageRange})` | `perform-ocr` | |
-| `addToQueue({filePaths, …})` | `add-to-queue` | Sends batches; `data.skipped` also lists unreadable files and files not sent once the queue was full. |
+| `addToQueue({filePaths, …})` | `add-to-queue` | Sends batches; `data.skipped` also lists unreadable files and files not sent once the queue was full or the backend stopped answering. |
 | `getSearchablePdfCapabilities()` | `get-searchable-pdf-capabilities` | |
 | `saveSearchablePdf({sourcePdfPath, pageLabels, language})` | `save-searchable-pdf` | Checks Tesseract and the language before the save dialog; answers `{success, filePath, language, pagesWithNewText, pagesWithExistingText}`. |

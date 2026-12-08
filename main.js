@@ -1853,12 +1853,16 @@ ipcMain.handle('add-to-queue', async (event, {
         body = (await postFormData(client, '/queue/add', formData)).data || {};
         outcomes.push({ ok: true, data: body });
       } catch (error) {
-        if (!error.response) {
-          throw error;
-        }
         const failure = backendFailure(error);
-        body = failure.data || {};
         outcomes.push({ ok: false, failure, files: batch });
+        if (failure.error_code === 'backend_unreachable') {
+          // Earlier batches stay added; the rest of the selection is reported as not sent.
+          for (const rest of batches.slice(index + 1)) {
+            outcomes.push({ ok: false, failure, files: rest });
+          }
+          break;
+        }
+        body = failure.data || {};
       }
       if (body.queue_full && index + 1 < batches.length) {
         const queueFull = { error: 'The queue is full; this file was not added.', error_code: 'too_large' };

@@ -118,6 +118,21 @@ describe('planUploadBatches', () => {
 });
 
 describe('mergeQueueAddOutcomes', () => {
+  it('keeps earlier batches when the backend goes away and lists the files not sent', () => {
+    const gone = { success: false, error: 'connect ECONNREFUSED 127.0.0.1:5000', error_code: 'backend_unreachable' };
+    const result = mergeQueueAddOutcomes([
+      { ok: true, data: { added: 1, files: [{ id: 1 }], skipped: [], queue_length: 1 } },
+      { ok: false, failure: gone, files: [{ name: 'b.png' }] },
+      { ok: false, failure: gone, files: [{ name: 'c.png' }] }
+    ]);
+    assert.equal(result.success, true);
+    assert.equal(result.data.added, 1);
+    assert.deepEqual(result.data.skipped, [
+      { filename: 'b.png', reason: gone.error, error_code: 'backend_unreachable' },
+      { filename: 'c.png', reason: gone.error, error_code: 'backend_unreachable' }
+    ]);
+  });
+
   it('adds up successful batches and keeps every skipped file', () => {
     const result = mergeQueueAddOutcomes([
       { ok: true, data: { added: 2, files: [{ id: 1 }, { id: 2 }], skipped: [], queue_length: 2,
