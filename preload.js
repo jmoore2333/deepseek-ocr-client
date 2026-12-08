@@ -1,5 +1,5 @@
 // Only 'electron' may be required here, so the preload also runs in a sandboxed renderer.
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 function subscribe(channel, callback) {
   if (typeof callback !== 'function') {
@@ -27,6 +27,15 @@ contextBridge.exposeInMainWorld('appAPI', {
   selectImage: () => ipcRenderer.invoke('select-image'),
   selectImages: () => ipcRenderer.invoke('select-images'),
   selectFolder: () => ipcRenderer.invoke('select-folder'),
+  // Path of a File the user dropped (File.path no longer exists); null for a
+  // File that does not come from the file system.
+  getPathForFile: async (file) => {
+    try {
+      return webUtils.getPathForFile(file) || null;
+    } catch (error) {
+      return null;
+    }
+  },
   listFolderInputs: (folderPath) => ipcRenderer.invoke('list-folder-inputs', folderPath),
   openFolder: (folderPath) => ipcRenderer.invoke('open-folder', folderPath),
 
