@@ -1413,14 +1413,26 @@ function confirmCloseWhileBusy(browserWindow) {
   });
 }
 
+// At most maxChars of text: the head, an ellipsis line, and the tail.
+function capDialogText(text, maxChars) {
+  const value = String(text || '');
+  if (value.length <= maxChars) {
+    return value;
+  }
+  const head = Math.floor(maxChars * 0.4);
+  const tail = maxChars - head;
+  return `${value.slice(0, head)}\n…\n${value.slice(-tail)}`;
+}
+
+// The dialog stays small: the full log is in the window's Details and in Export Diagnostics.
 function showStartupError(error) {
-  const detail = [error.message];
+  const detail = [capDialogText(error.message, 600)];
   if (error.stage === 'setup') {
     detail.push('', 'Ensure internet access is available for first-run dependency setup and try again.');
   } else if (error.stderrTail) {
-    detail.push('', 'Last backend output:', error.stderrTail);
+    detail.push('', 'Last backend output:', capDialogText(error.stderrTail, 400));
   }
-  detail.push('', 'The app will remain open so you can review setup status.');
+  detail.push('', 'The app will remain open: the window shows the details, and Export Diagnostics saves the full log.');
   const options = {
     type: 'error',
     title: 'Startup Error',
