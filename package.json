@@ -46,6 +46,15 @@
     "appId": "com.jmoore.deepseekocrclient",
     "productName": "DeepSeek-OCR-2 Client",
     "asar": true,
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "resetAdHocDarwinSignature": true
+    },
     "files": [
       "index.html",
       "main.js",
