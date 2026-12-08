@@ -20,6 +20,7 @@
     "test:e2e:headed": "playwright test --headed",
     "test:build:smoke": "node ./scripts/test-build-smoke.js",
     "test:dist:host": "node ./scripts/test-dist-host.js",
+    "screenshots": "node ./scripts/capture-screenshots.js",
     "vendor:update": "node ./scripts/update-vendor.js",
     "vendor:check": "node ./scripts/update-vendor.js --check",
     "dist:win": "node ./scripts/dist.js --win",

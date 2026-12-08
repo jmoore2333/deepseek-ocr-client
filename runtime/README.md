@@ -34,10 +34,18 @@ from the environment the app is started with.
   (loopback is always added to `NO_PROXY`).
 - Certificates: setup's uv trusts the operating system's certificate store
   (`UV_SYSTEM_CERTS=1`), so a corporate root CA installed there is enough for
-  setup. `SSL_CERT_FILE` (uv and Python) and `REQUESTS_CA_BUNDLE` (the
-  model download through `requests`) point at a PEM bundle instead. Every
-  runtime lock contains `truststore`, so the backend can verify against the
-  OS store the same way once it calls `truststore.inject_into_ssl()`.
+  setup; `SSL_CERT_FILE` points uv at a PEM bundle instead. The backend
+  process verifies TLS against the OS store too (`truststore`, in every
+  runtime lock). The model files, however, are downloaded by a separate
+  helper process (`backend/model_store.py --download-worker`) that does not
+  load `truststore` and uses certifi's bundle. On a network that inspects
+  HTTPS, set `REQUESTS_CA_BUNDLE` to a PEM file that contains the corporate
+  root CA (`huggingface_hub` downloads through `requests`).
+- Xet downloads: the `hf-xet` client in the locks downloads Xet-backed files
+  with its own TLS stack, which `truststore` and `REQUESTS_CA_BUNDLE` do not
+  configure. If the model download fails on a network that inspects HTTPS,
+  set `HF_HUB_DISABLE_XET=1` as well, so that every file is downloaded
+  through `requests`.
 - Mirrors: `HF_ENDPOINT` (model download) and `UV_PYTHON_INSTALL_MIRROR`
   (CPython download; uv still checks its SHA-256) pass through. A custom
   package index is not supported: setup only installs the hash-locked
@@ -46,4 +54,10 @@ from the environment the app is started with.
 
 A Finder, Dock or Start-menu launch does not see variables exported in a
 shell profile; start the app from a shell that has them (or set them for the
-user session) when the OS proxy settings are not enough.
+user session) when the OS proxy settings are not enough. For example, on
+macOS:
+
+```bash
+HF_HUB_DISABLE_XET=1 REQUESTS_CA_BUNDLE="$HOME/company-root.pem" \
+  "/Applications/DeepSeek-OCR-2 Client.app/Contents/MacOS/DeepSeek-OCR-2 Client"
+```

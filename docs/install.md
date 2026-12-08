@@ -14,11 +14,12 @@ check that the file you downloaded is the one that was published.
 | Windows | Windows 10 or 11, x64, with a supported NVIDIA GPU and driver (below) | `DeepSeek-OCR-2-Client-<version>-win-x64.exe` |
 | Linux | x64 with a supported NVIDIA GPU and driver (below) | `.deb` for Debian and Ubuntu, or the `.AppImage` |
 
-Supported NVIDIA GPUs and minimum drivers (Windows and Linux):
+Supported NVIDIA GPUs and minimum drivers (Windows and Linux). The GPU also
+needs about 8 GB of video memory:
 
 | NVIDIA GPU | Compute capability | Driver on Windows | Driver on Linux |
 | ---------- | ------------------ | ----------------- | --------------- |
-| Maxwell to Hopper: GeForce GTX 750 and 900 series up to RTX 40 series | 5.0 to 9.x | 527.41 or newer | 525.60.13 or newer |
+| Pascal to Hopper: GeForce GTX 10 series up to RTX 40 series | 6.0 to 9.x | 527.41 or newer | 525.60.13 or newer |
 | Blackwell: GeForce RTX 50 series and newer data-center GPUs | 10.0 to 12.x | 570.65 or newer | 570.26 or newer |
 
 NVIDIA lists the compute capability of every GPU at
@@ -27,12 +28,30 @@ driver before it downloads anything, and tells you what is missing if your
 computer is not supported.
 
 Not supported: Intel Macs, macOS 13 and older, Windows or Linux computers
-without an NVIDIA GPU (CPU-only), and NVIDIA GPUs below compute capability 5.0.
+without an NVIDIA GPU (CPU-only), ARM Windows or Linux, and NVIDIA GPUs below
+compute capability 6.0.
+
+Maxwell GPUs (GeForce GTX 750 and 900 series, compute capability 5.x) are a
+known gap: setup accepts them, because the CUDA 12.4 runtime supports compute
+capability 5.0 and newer, but the OCR model then refuses to load. Do not
+install the app on these GPUs.
 
 You do not need to install Python, CUDA or the model yourself. On first launch
-the app sets up its own Python environment and downloads the model. That needs
-an internet connection and several GB of disk space (allow about 15 GB) and can
-take a while; keep the app open until it reports that it is ready.
+the app sets up its own Python environment, and **Load Model** downloads the
+model. That needs an internet connection and can take a while; keep the app
+open until it reports that it is ready. Download size and disk space for setup
+and the model together (estimates):
+
+| System | Download | Disk space needed |
+| ------ | -------- | ----------------- |
+| Apple silicon Mac | about 4.4 GB | about 6 GB |
+| Windows, NVIDIA (CUDA 12.4) | about 9.5 GB | about 13 GB |
+| Windows, Blackwell (CUDA 12.8) | about 10.2 GB | about 14.5 GB |
+| Linux, NVIDIA (CUDA 12.4) | about 10 GB | about 14.5 GB |
+| Linux, Blackwell (CUDA 12.8) | about 12.7 GB | about 17.5 GB |
+
+**Run Preflight** in the app shows the numbers for your computer before
+anything is downloaded.
 
 ## Check the download (recommended)
 
