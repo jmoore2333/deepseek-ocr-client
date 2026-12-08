@@ -313,6 +313,56 @@ test.describe('Renderer UI', () => {
     await expect(window.locator('#open-output-btn')).toBeHidden();
   });
 
+  test('two quick clicks on Copy to Clipboard do not keep "Copied!"', async () => {
+    ({ electronApp, window } = await launchApp(profile));
+    await loadInput(electronApp, window, fixtures.imagePath);
+    await runOcrAndWait(window);
+    // The hidden test window never has focus, so stand in for the clipboard.
+    await window.evaluate(() => {
+      window.__labels = [];
+      Clipboard.prototype.writeText = async () => {
+        window.__labels.push(document.getElementById('copy-btn').textContent);
+      };
+    });
+    await window.locator('#copy-btn').click();
+    await window.waitForTimeout(300);
+    await window.locator('#copy-btn').click();
+    await expect(window.locator('#copy-btn')).toHaveText('Copied!');
+    // The second click came while the first one's "Copied!" showed.
+    expect(await window.evaluate(() => window.__labels)).toEqual(['Copy to Clipboard', 'Copied!']);
+    // After both clicks' 1.5 s: the label must have come back for good, not just between the two timers.
+    await window.waitForTimeout(2500);
+    expect(await window.locator('#copy-btn').textContent()).toBe('Copy to Clipboard');
+  });
+
+  test('Save Searchable PDF stays disabled while its export runs', async () => {
+    ({ electronApp, window } = await launchApp({ ...profile, env: { MOCK_PDF_PAGES: '1' } }));
+    await loadInput(electronApp, window, fixtures.pdfPath);
+    await runOcrAndWait(window);
+    const button = window.locator('#download-searchable-pdf-btn');
+    await expect(button).toBeVisible();
+    const label = await button.textContent();
+    // Hold the export open (with real Tesseract it can take minutes) past a few 5-second status polls.
+    await electronApp.evaluate(({ dialog }, dir) => {
+      global.__saveDialogs = 0;
+      dialog.showSaveDialog = async () => {
+        global.__saveDialogs += 1;
+        await new Promise((resolve) => setTimeout(resolve, 7000));
+        return { canceled: false, filePath: `${dir}/searchable-${global.__saveDialogs}.pdf` };
+      };
+    }, scratch);
+    await button.click();
+    for (let second = 0; second < 6; second += 1) {
+      await window.waitForTimeout(1000);
+      expect(await button.evaluate((element) => [element.disabled, element.textContent]))
+        .toEqual([true, 'Saving PDF...']);
+    }
+    await expect(button).toHaveText('Saved', { timeout: 10000 });
+    await expect(button).toHaveText(label, { timeout: 4000 });
+    await expect(button).toBeEnabled();
+    expect(await electronApp.evaluate(() => global.__saveDialogs)).toBe(1);
+  });
+
   test('live regions exist, the mode toggle reports its state, and Escape closes the lightbox', async () => {
     ({ electronApp, window } = await launchApp(profile));
 

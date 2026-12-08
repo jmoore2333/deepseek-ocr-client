@@ -191,6 +191,7 @@ let lastBoxCount = 0;
 
 // Queue state
 let queueItems = [];
+let searchablePdfSaving = false; // Its export runs: renderControls keeps the button disabled.
 let currentQueueFolder = null;
 let lastProcessedFileId = null;
 let lastQueuePreviewImagePath = null;
@@ -548,6 +549,9 @@ function renderControls() {
     applyControl(retryFailedBtn, controls.retryFailed);
     applyControl(clearQueueBtn, controls.clearQueue);
     applyControl(downloadSearchablePdfBtn, controls.backendActions);
+    if (searchablePdfSaving) {
+        downloadSearchablePdfBtn.disabled = true; // Until its export ends: a second click would start another.
+    }
 
     const engineDown = appState.backend.state === 'exited' || appState.backend.state === 'error';
     const restarting = appState.backend.state === 'restarting';
@@ -965,14 +969,36 @@ async function initializeStartupStatus() {
     }
 }
 
+// A button's own label, kept while it shows a temporary one ("Copied!", "Saving PDF..."): a second click
+// during that time must not take the temporary label for the button's own.
+const restingButtonLabels = new WeakMap();
+const buttonLabelTimers = new WeakMap();
+
+function showButtonLabel(button, text, restoreAfterMs = null) {
+    if (!restingButtonLabels.has(button)) {
+        restingButtonLabels.set(button, button.textContent);
+    }
+    clearTimeout(buttonLabelTimers.get(button));
+    buttonLabelTimers.delete(button);
+    button.textContent = text;
+    if (restoreAfterMs !== null) {
+        buttonLabelTimers.set(button, setTimeout(() => restoreButtonLabel(button), restoreAfterMs));
+    }
+}
+
+function restoreButtonLabel(button) {
+    clearTimeout(buttonLabelTimers.get(button));
+    buttonLabelTimers.delete(button);
+    if (restingButtonLabels.has(button)) {
+        button.textContent = restingButtonLabels.get(button);
+        restingButtonLabels.delete(button);
+    }
+}
+
 async function copyText(text, button, doneLabel = 'Copied!') {
     try {
         await navigator.clipboard.writeText(text);
-        const original = button.textContent;
-        button.textContent = doneLabel;
-        setTimeout(() => {
-            button.textContent = original;
-        }, 1500);
+        showButtonLabel(button, doneLabel, 1500);
     } catch (error) {
         showError(error, { title: 'Could not copy to the clipboard' });
     }
@@ -2132,17 +2158,20 @@ function renderBoxes(boxes, imageWidth, imageHeight, runPromptType) {
                 e.stopPropagation();
             });
 
+            // Read once: a second click while "Copied!" shows must not keep it.
+            const restingFill = labelBg.getAttribute('fill');
+            const restingText = label.textContent;
+            let copiedTimer = null;
             group.addEventListener('click', async (e) => {
                 e.stopPropagation();
                 try {
                     await navigator.clipboard.writeText(copyContent);
-                    const originalBg = labelBg.getAttribute('fill');
-                    const originalText = label.textContent;
                     labelBg.setAttribute('fill', '#10B981');
                     label.textContent = '✓ Copied!';
-                    setTimeout(() => {
-                        labelBg.setAttribute('fill', originalBg);
-                        label.textContent = originalText;
+                    clearTimeout(copiedTimer);
+                    copiedTimer = setTimeout(() => {
+                        labelBg.setAttribute('fill', restingFill);
+                        label.textContent = restingText;
                     }, 1000);
                 } catch (err) {
                     console.error('Failed to copy text:', err);
@@ -2483,24 +2512,27 @@ async function downloadZip() {
 }
 
 async function downloadSearchablePdf() {
+    if (searchablePdfSaving) {
+        return;
+    }
     const run = output && output.source === 'single' ? output : null;
     if (!run || !isPdfPath(run.inputPath) || !run.resultText || !run.isPdf) {
         showMessage('There is no PDF result to save.', 'warning');
         return;
     }
 
-    const originalText = downloadSearchablePdfBtn.textContent;
+    searchablePdfSaving = true;
+    showButtonLabel(downloadSearchablePdfBtn, 'Saving PDF...');
+    downloadSearchablePdfBtn.disabled = true;
+    let saved = false;
     try {
-        downloadSearchablePdfBtn.textContent = 'Saving PDF...';
-        downloadSearchablePdfBtn.disabled = true;
-
         const result = await api.saveSearchablePdf({
             sourcePdfPath: run.inputPath,
             pageLabels: run.pageLabels
         });
 
         if (result.success) {
-            downloadSearchablePdfBtn.textContent = 'Saved';
+            saved = true;
             showMessage(`Searchable PDF saved: ${result.filePath}`, 'success');
         } else if (!result.canceled) {
             showError(result, { title: 'The searchable PDF could not be saved' });
@@ -2508,10 +2540,13 @@ async function downloadSearchablePdf() {
     } catch (error) {
         showError(error, { title: 'The searchable PDF could not be saved' });
     } finally {
-        setTimeout(() => {
-            downloadSearchablePdfBtn.textContent = originalText;
-            renderControls();
-        }, 1200);
+        searchablePdfSaving = false;
+        if (saved) {
+            showButtonLabel(downloadSearchablePdfBtn, 'Saved', 1200);
+        } else {
+            restoreButtonLabel(downloadSearchablePdfBtn);
+        }
+        renderControls();
     }
 }
 
