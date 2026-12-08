@@ -50,6 +50,7 @@
       "preload.js",
       "renderer.js",
       "styles.css",
+      "ui/**/*",
       "vendor/**/*",
       "package.json",
       "assets/**/*"
