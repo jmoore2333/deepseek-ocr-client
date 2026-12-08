@@ -21,6 +21,7 @@ const {
   readPlistString,
   uvBinaryName
 } = require('./build-checks');
+const { checkPackagedBuildInfo } = require('./build-info-file');
 
 const MINIMUM_MACOS_VERSION = '14.0';
 // Files the packaged app reads at run time, whatever build.extraResources says.
@@ -589,6 +590,16 @@ function inspectPackagedApp({
       }
     }
   }
+
+  // build-info.json, which the diagnostics export and the About panel report.
+  const buildInfo = checkPackagedBuildInfo({
+    text: readTextIfExists(resourcePath('build-info.json')),
+    expectedVersion,
+    expectedCommit,
+    expectedDirty
+  });
+  failures.push(...buildInfo.failures);
+  notes.push(...buildInfo.notes);
 
   // What the app reads at run time (backend, runtime manifest and its locks).
   const runtime = listRequiredRuntimeFiles(projectRoot, platform, arch);

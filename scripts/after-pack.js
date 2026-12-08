@@ -1,6 +1,11 @@
 'use strict';
 // electron-builder afterPack hook (package.json build.afterPack).
 //
+// Every platform: writes <resources>/build-info.json ({ schema, version, gitCommit,
+// gitDirty }), which the app reports in its diagnostics export and About panel.
+// The source is what scripts/dist.js passed as -c.extraMetadata, or the checkout
+// itself for a plain electron-builder run. It is written before the macOS seal below.
+//
 // macOS: electron-builder skips signing when no certificate is configured
 // (CSC_IDENTITY_AUTO_DISCOVERY=false), which leaves Electron's original signature
 // on a bundle whose resources changed. Gatekeeper then reports a downloaded app as
@@ -13,9 +18,13 @@
 // ID) simply replaces this signature.
 const path = require('path');
 const { assessFuseFlipAfterSeal } = require('./lib/build-checks');
-const { adHocSignMacApp, verifyCodesign } = require('./lib/package-inspection');
+const { writePackagedBuildInfo } = require('./lib/build-info-file');
+const { adHocSignMacApp, resolveBuildCommit, verifyCodesign } = require('./lib/package-inspection');
 
 module.exports = async function afterPack(context) {
+  const { filePath, info } = writePackagedBuildInfo(context, { resolveSource: resolveBuildCommit });
+  console.log(`[after-pack] wrote ${filePath}: version ${info.version}, gitCommit ${info.gitCommit}, gitDirty ${info.gitDirty}`);
+
   if (context.electronPlatformName !== 'darwin') {
     return;
   }

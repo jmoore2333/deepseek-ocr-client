@@ -76,6 +76,7 @@ const {
   toSafeExternalUrl
 } = require('./lib/window-security');
 const { buildApplicationMenuTemplate } = require('./lib/app-menu');
+const { formatBuildLabel, resolveBuildInfo } = require('./lib/build-info');
 
 // For automated tests: DEEPSEEK_OCR_BACKGROUND_WINDOW=1 keeps the app out of
 // the way of whoever uses the machine. The window is never shown or focused,
@@ -369,6 +370,37 @@ function readJsonFile(filePath) {
 function writeJsonFile(filePath, value) {
   ensureDirectory(path.dirname(filePath));
   fs.writeFileSync(filePath, JSON.stringify(value, null, 2), 'utf-8');
+}
+
+// { version, gitCommit, gitDirty } of this app, for the diagnostics export and the
+// About panel. A packaged build reads the build-info.json written at build time,
+// once. A development run asks git each time, so the answer follows new commits.
+let packagedBuildInfoPromise = null;
+function getBuildInfo() {
+  if (app.isPackaged && packagedBuildInfoPromise) {
+    return packagedBuildInfoPromise;
+  }
+  const promise = resolveBuildInfo({
+    isPackaged: app.isPackaged,
+    version: app.getVersion(),
+    resourcesPath: process.resourcesPath,
+    packageJson: app.isPackaged ? readJsonFile(path.join(app.getAppPath(), 'package.json')) : null,
+    appDir: app.getAppPath()
+  });
+  if (app.isPackaged) {
+    packagedBuildInfoPromise = promise;
+  }
+  return promise;
+}
+
+// macOS shows "Version 2.1.0 (1a2b3c4)" in About; the commit gets "-dirty" when
+// the build had uncommitted changes. Without a known commit the default stays.
+async function setAboutPanelBuildInfo() {
+  const info = await getBuildInfo();
+  const label = formatBuildLabel(info);
+  if (label) {
+    app.setAboutPanelOptions({ applicationVersion: info.version, version: label });
+  }
 }
 
 function statDiskFreeBytes(targetPath) {
@@ -1498,7 +1530,7 @@ async function confirmDiagnosticsExport() {
     message: 'Save a diagnostics bundle?',
     detail: [
       'The ZIP file contains:',
-      '• diagnostics.json: app and system versions, startup and backend state, data folder locations, ' +
+      '• diagnostics.json: app version and source commit, system versions, startup and backend state, data folder locations, ' +
         'setup and disk-space checks, retention settings, and the backend\'s model, cache and queue status.',
       '• main-logs.json and backend-logs.txt: recent app and backend log lines (only with "Include recent logs").',
       '',
@@ -1529,6 +1561,7 @@ async function exportDiagnosticsBundle() {
   const preflight = buildPreflightReport(paths);
   const retention = loadRetentionPolicy();
   const setupMarker = readJsonFile(paths.setupMarkerPath);
+  const buildInfo = await getBuildInfo();
 
   let backendDiagnostics = null;
   let backendError = null;
@@ -1548,7 +1581,9 @@ async function exportDiagnosticsBundle() {
     capturedAt: formatLocalTimestamp(),
     timezone: getLocalTimezone(),
     app: {
-      version: app.getVersion(),
+      version: buildInfo.version,
+      gitCommit: buildInfo.gitCommit,
+      gitDirty: buildInfo.gitDirty,
       isPackaged: app.isPackaged,
       electron: process.versions.electron,
       node: process.versions.node,
@@ -2205,6 +2240,7 @@ app.whenReady().then(async () => {
       openExternalSafe(url).catch((error) => appendMainLog('warn', 'navigation', `Could not open ${url}: ${error.message}`));
     }
   })));
+  setAboutPanelBuildInfo().catch((error) => appendMainLog('warn', 'about', `Could not read the build info: ${error.message}`));
   // Drop document pages cached by the previous session; window creation does not wait for it.
   void clearChromiumHttpCache('startup');
   createWindow();

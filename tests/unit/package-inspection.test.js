@@ -256,9 +256,17 @@ test('adHocSignMacApp signs the whole bundle and throws when codesign fails', ()
   assert.throws(() => adHocSignMacApp('/A.app', fakeExec({})), /codesign --force --deep --sign - failed/);
 });
 
-function buildFakeResources(root, { platform, version = '2.1.0', commit = SHA, dirty = false, uv }) {
+// buildInfo: the text of resources/build-info.json, null for none; by default the
+// record after-pack.js writes for the same version, commit and dirty flag.
+function buildFakeResources(root, { platform, version = '2.1.0', commit = SHA, dirty = false, uv, buildInfo }) {
   const resources = path.join(root, 'resources');
   write(resources, 'app.asar', buildAsar({ 'package.json': JSON.stringify({ version, gitCommit: commit, gitDirty: dirty }) }));
+  const buildInfoText = buildInfo === undefined
+    ? `${JSON.stringify({ schema: 1, version, gitCommit: commit, gitDirty: dirty }, null, 2)}\n`
+    : buildInfo;
+  if (buildInfoText !== null) {
+    write(resources, 'build-info.json', buildInfoText);
+  }
   for (const file of ['backend/__init__.py', 'backend/ocr_server.py', 'backend/mcp_server.py']) {
     write(resources, file, '');
   }
@@ -283,6 +291,7 @@ test('inspectPackagedApp accepts a clean package', (t) => {
   });
   assert.deepEqual(failures, []);
   assert.ok(notes.some((note) => note.includes(`embedded gitCommit ${SHA}`)));
+  assert.ok(notes.includes(`resources/build-info.json: version 2.1.0, gitCommit ${SHA}, gitDirty false`));
 });
 
 test('inspectPackagedApp reports every packaging defect', (t) => {
@@ -308,6 +317,8 @@ test('inspectPackagedApp reports every packaging defect', (t) => {
   const text = failures.join('\n');
   assert.match(text, /packaged version is 2\.0\.2, expected 2\.1\.0/);
   assert.match(text, /packaged gitCommit is abc, expected HEAD/);
+  assert.match(text, /resources\/build-info\.json records version "2\.0\.2", expected 2\.1\.0/);
+  assert.match(text, /resources\/build-info\.json records gitCommit "abc", expected HEAD/);
   assert.match(text, /resources\/backend\/mcp_server\.py is missing/);
   assert.match(text, /resources\/locks\/linux-x64\.txt is missing \(the app needs it at run time\)/);
   assert.match(text, /mach-o file, but linux needs elf/);
@@ -655,6 +666,29 @@ test('inspectPackagedApp compares the embedded gitDirty with the working tree', 
   const unrecorded = buildFakeResources(tempDir(t), { platform: 'linux', uv: elf(CPU.ELF_X64) });
   write(unrecorded.resourcesDir, 'app.asar', buildAsar({ 'package.json': JSON.stringify({ version: '2.1.0', gitCommit: SHA }) }));
   assert.match(inspectFake({ project, located: unrecorded, buildConfig: {}, expectedDirty: false }).failures.join('\n'), /packaged gitDirty is undefined, expected false/);
+});
+
+test('inspectPackagedApp requires a build-info.json that matches the build', (t) => {
+  const project = tempDir(t);
+  const inspect = (options, expectedDirty = false) => inspectFake({
+    project,
+    located: buildFakeResources(tempDir(t), { platform: 'linux', uv: elf(CPU.ELF_X64), ...options }),
+    buildConfig: {},
+    expectedDirty
+  }).failures.join('\n');
+
+  assert.equal(inspect({}), '');
+  assert.match(inspect({ buildInfo: null }), /resources\/build-info\.json is missing/);
+  assert.match(inspect({ buildInfo: '{"schema": 1,' }), /resources\/build-info\.json is not valid JSON/);
+  assert.match(inspect({ buildInfo: '[]' }), /resources\/build-info\.json is not a JSON object/);
+  const record = (fields) => JSON.stringify({ schema: 1, version: '2.1.0', gitCommit: SHA, gitDirty: false, ...fields });
+  assert.match(inspect({ buildInfo: record({ schema: 2 }) }), /build-info\.json has schema 2, expected 1/);
+  assert.match(inspect({ buildInfo: record({ version: '2.0.2' }) }), /build-info\.json records version "2\.0\.2", expected 2\.1\.0/);
+  assert.match(inspect({ buildInfo: record({ gitCommit: null }) }), /build-info\.json records gitCommit null, expected HEAD/);
+  // A dirty build (DEEPSEEK_OCR_ALLOW_DIRTY_BUILD=1, or a --dir build) must say so.
+  assert.match(inspect({ buildInfo: record({ gitDirty: false }) }, true), /build-info\.json records gitDirty false, expected true/);
+  assert.match(inspect({ buildInfo: record({ gitDirty: 'true' }) }, true), /build-info\.json records gitDirty "true", expected true/);
+  assert.equal(inspect({ dirty: true }, true), '');
 });
 
 test('checkSourceState refuses installers from a dirty tree unless explicitly allowed', () => {
