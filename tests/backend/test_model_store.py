@@ -244,9 +244,10 @@ class FakeHub:
 
     xet: describe the LFS files as Xet-backed, like huggingface.co does. This hub has no Xet service, so
     only a plain HTTP download of them can succeed. GET answers a Range request (resume) with 206.
+    trickle: (piece bytes, seconds between pieces) for a slow but steady connection.
     """
 
-    def __init__(self, files=FILES, xet=False):
+    def __init__(self, files=FILES, xet=False, trickle=None):
         self.files = dict(files)
         self.requests = []
         self.ranges = []
@@ -283,7 +284,16 @@ class FakeHub:
                     self.send_header('Content-Range', f'bytes {start}-{len(data) - 1}/{len(data)}')
                 self.send_header('Content-Length', str(len(data) - start))
                 self.end_headers()
-                if send_body:
+                if send_body and trickle:
+                    piece, pause = trickle
+                    try:
+                        for offset in range(start, len(data), piece):
+                            self.wfile.write(data[offset:offset + piece])
+                            self.wfile.flush()
+                            time.sleep(pause)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass  # The download process was stopped.
+                elif send_body:
                     self.wfile.write(data[start:])
 
             def do_HEAD(self):
@@ -310,8 +320,8 @@ class FakeHub:
 class RepairTests(CacheTestCase):
     """R5: cached files that fail the check are downloaded again, not trusted because they exist."""
 
-    def start_hub(self, files=FILES, xet=False):
-        hub = FakeHub(files, xet=xet)
+    def start_hub(self, files=FILES, xet=False, trickle=None):
+        hub = FakeHub(files, xet=xet, trickle=trickle)
         self.addCleanup(hub.close)
         environ = dict(os.environ, HF_ENDPOINT=hub.endpoint, HF_HUB_ETAG_TIMEOUT='10', HF_HUB_DOWNLOAD_TIMEOUT='10')
         environ.pop('HF_HUB_OFFLINE', None)
@@ -356,6 +366,17 @@ class RepairTests(CacheTestCase):
         self.assertEqual(model_store._child_environment(str(self.cache), {})['HF_HUB_DISABLE_XET'], '1')
         self.assertEqual(model_store._child_environment(str(self.cache), {'HF_HUB_DISABLE_XET': '0'})
                          ['HF_HUB_DISABLE_XET'], '0')
+
+    def test_a_slow_but_steady_download_is_not_declared_stalled(self):
+        # About 1.6 MB/s in 64 KB pieces, never idle, for about 4 s: longer than the stall limit. With
+        # huggingface_hub's 10 MiB write chunks the .incomplete file stayed empty until the end.
+        weights = bytes(range(256)) * (6 * 1024 * 4)
+        with mock.patch.dict(FILES, {'model.safetensors': weights}):
+            snapshot = build_cache(self.cache, files={name: data for name, data in FILES.items()
+                                                      if name != 'model.safetensors'})
+            hub, environ = self.start_hub(FILES, trickle=(64 * 1024, 0.04))
+            model_store.ensure_model(self.cache, spec_for(), environ=environ, stall_seconds=3)
+            self.assert_reviewed(snapshot)
 
     def test_copied_files_and_damaged_blobs_of_missing_entries_are_replaced(self):
         snapshot = build_cache(self.cache, use_links=False)

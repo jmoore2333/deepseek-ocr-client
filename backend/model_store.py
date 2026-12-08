@@ -37,6 +37,8 @@ MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'model_
 COMMIT_HASH = re.compile(r'^[0-9a-f]{40}$')
 REPO_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$')
 DEFAULT_STALL_SECONDS = 300
+# Bytes the download process writes at a time: progress (and the stall check) moves at least this often.
+DOWNLOAD_CHUNK_BYTES = 256 * 1024
 HASH_CHUNK = 1024 * 1024
 
 
@@ -517,7 +519,11 @@ def _download_worker():
     threading.Thread(target=_watch_parent_stdin, daemon=True).start()
     _emit({'event': 'tls', 'trust': _use_system_certificates()})
     try:
-        from huggingface_hub import hf_hub_download
+        from huggingface_hub import constants as hub_constants, hf_hub_download
+        # Progress and the stall check read the size of the .incomplete file, which grows one chunk at a
+        # time. With huggingface_hub's 10 MiB chunks a slow but steady link (under ~35 KB/s for the 300 s
+        # limit) looked stalled, and since the unwritten chunk is lost, every retry started over.
+        hub_constants.DOWNLOAD_CHUNK_SIZE = DOWNLOAD_CHUNK_BYTES
         cache_dir = request['cache_dir']
         repo_dir = repo_folder(cache_dir, request['repo_id'])
         folder = os.path.join(repo_dir, 'snapshots', request['revision'])
