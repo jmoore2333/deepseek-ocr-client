@@ -507,19 +507,22 @@ class ExportDestinationTests(TempDirTestCase):
 
 
 def backend_combine_pdf_results():
-    """combine_pdf_results from backend/ocr_server.py, without importing the backend (torch, flask...)."""
-    source = (PROJECT_ROOT / "backend" / "ocr_server.py").read_text(encoding="utf-8")
-    node = next(
+    """combine_page_texts from backend/ocr_postprocess.py (what the queue saves for a PDF), without importing the backend."""
+    source = (PROJECT_ROOT / "backend" / "ocr_postprocess.py").read_text(encoding="utf-8")
+    body = [
         item for item in ast.parse(source).body
-        if isinstance(item, ast.FunctionDef) and item.name == "combine_pdf_results"
-    )
+        if (isinstance(item, ast.FunctionDef) and item.name == "combine_page_texts")
+        or (isinstance(item, ast.Assign) and any(getattr(t, "id", None) == "DOCUMENT_PROMPT_TYPE" for t in item.targets))
+    ]
+    if len(body) != 2:
+        raise AssertionError("backend/ocr_postprocess.py no longer defines combine_page_texts and DOCUMENT_PROMPT_TYPE")
     namespace: dict = {}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "ocr_server.py", "exec"), namespace)  # noqa: S102
-    return namespace["combine_pdf_results"]
+    exec(compile(ast.Module(body=body, type_ignores=[]), "ocr_postprocess.py", "exec"), namespace)  # noqa: S102
+    return namespace["combine_page_texts"]
 
 
 class PageTextTests(TempDirTestCase):
-    """include_page_texts splits the text the queue saved with the backend's own combine_pdf_results."""
+    """include_page_texts splits the text the queue saved with the backend's own combine_page_texts."""
 
     PAGES = ["First page.\n\n## Not a page marker\n\nMore.", "", "Third\n--- Page 4 ---inline", "  Last  "]
 

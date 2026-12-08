@@ -43,6 +43,7 @@ import http.server
 import json
 import os
 import queue
+import re
 import secrets
 import shutil
 import socket
@@ -593,14 +594,21 @@ def check_single_file(client, inputs):
 def check_retention(client, outputs_dir, external_target, policy_file):
     step("results cleanup: preview, confirmation, exact deletion")
     names = {run["name"] for run in ok(client, "outputs_list_runs")["runs"]}
-    check(names == {"queue_old_a", "queue_old_b", "queue_recent"}, f"only real queue_* folders are listed (got {sorted(names)})")
+    # The mock writes a real queue_<date>_<time>_<ms> run for every queue run of the earlier steps.
+    smoke_runs = {name for name in names if re.fullmatch(r"queue_\d{8}_\d{6}(_\d{3})?", name)}
+    check(bool(smoke_runs), f"the queue runs of the earlier steps are listed (got {sorted(names)})")
+    check(
+        names - smoke_runs == {"queue_old_a", "queue_old_b", "queue_recent"},
+        f"only real queue_* folders are listed (got {sorted(names)})",
+    )
 
     unlimited = ok(client, "retention_cleanup_preview")
     check(unlimited["candidates"] == [] and "unlimited" in unlimited["message"], "the default policy proposes nothing")
     by_age = ok(client, "retention_cleanup_preview", {"older_than_days": 30})
     check({c["name"] for c in by_age["candidates"]} == {"queue_old_a", "queue_old_b"}, "older_than_days selects old runs")
     check(all(c["size_bytes"] > 0 for c in by_age["candidates"]), "the preview shows sizes")
-    by_count = ok(client, "retention_cleanup_preview", {"keep_latest": 1})
+    # The smoke's own runs are the newest, then queue_recent.
+    by_count = ok(client, "retention_cleanup_preview", {"keep_latest": len(smoke_runs) + 1})
     check({c["name"] for c in by_count["candidates"]} == {"queue_old_a", "queue_old_b"}, "keep_latest keeps the newest")
 
     check(bool(by_age.get("confirmation_id")), "a preview with candidates carries a confirmation_id")

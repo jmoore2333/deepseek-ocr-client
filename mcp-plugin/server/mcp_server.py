@@ -913,7 +913,7 @@ def describe_queue_run(run: QueueRun | None) -> dict | None:
 
 
 def split_pdf_text(text: str, page_labels, prompt_type: str) -> list[str] | None:
-    """The page texts that backend/ocr_server.py combine_pdf_results joined into one text.
+    """The page texts that backend/ocr_postprocess.py combine_page_texts joined into one text.
 
     The queue saves a PDF's pages as one text: "## Page N" + blank line + text
     (document mode) or "--- Page N ---" + newline + text, joined by blank lines.
