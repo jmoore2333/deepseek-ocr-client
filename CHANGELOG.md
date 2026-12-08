@@ -231,6 +231,9 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
 - The model is pinned to reviewed versions and checked file by file. A cached
   model loads without network access, downloads show their progress, can be
   cancelled and stop when they stall, and damaged files are downloaded again.
+  A cancelled or interrupted download continues where it stopped: the model
+  is downloaded over plain HTTPS, without the Xet client, unless
+  `HF_HUB_DISABLE_XET=0` is set.
 - Model loading shows its stages: checking, downloading and loading. Cancel
   Load stops it at any point, and a load no longer gives up after 20 minutes
   while it is still making progress.

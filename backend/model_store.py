@@ -284,6 +284,11 @@ def _child_environment(cache_dir, environ):
     })
     env.setdefault('HF_HUB_ETAG_TIMEOUT', '20')
     env.setdefault('HF_HUB_DOWNLOAD_TIMEOUT', '60')
+    # Xet-backed files (the weights) over plain HTTPS unless the user chose otherwise
+    # (HF_HUB_DISABLE_XET=0 turns hf-xet back on). hf-xet starts a file over after a
+    # cancel or a lost connection, where HTTPS continues from the partial download,
+    # and its own TLS client ignores the OS certificate store that this worker uses.
+    env.setdefault('HF_HUB_DISABLE_XET', '1')
     env.pop('HF_HUB_OFFLINE', None)
     env.pop('TRANSFORMERS_OFFLINE', None)
     return env

@@ -240,11 +240,16 @@ class DownloadTests(CacheTestCase):
 
 
 class FakeHub:
-    """A local stand-in for huggingface.co's resolve endpoint (HEAD and GET) serving the fixture files."""
+    """A local stand-in for huggingface.co's resolve endpoint (HEAD and GET) serving the fixture files.
 
-    def __init__(self, files=FILES):
+    xet: describe the LFS files as Xet-backed, like huggingface.co does. This hub has no Xet service, so
+    only a plain HTTP download of them can succeed. GET answers a Range request (resume) with 206.
+    """
+
+    def __init__(self, files=FILES, xet=False):
         self.files = dict(files)
         self.requests = []
+        self.ranges = []
         hub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -260,16 +265,26 @@ class FakeHub:
                     self.send_error(404)
                     return
                 data = hub.files[name]  # The metadata always describes the reviewed file.
-                self.send_response(200)
+                start = 0
+                requested = self.headers.get('Range') if send_body else None
+                if requested:
+                    hub.ranges.append((name, requested))
+                    start = int(requested.removeprefix('bytes=').split('-')[0])
+                self.send_response(206 if start else 200)
                 self.send_header('X-Repo-Commit', REVISION)
                 self.send_header('ETag', f'"{git_oid(FILES[name])}"')
                 if name in LFS_FILES:
                     self.send_header('X-Linked-Etag', f'"{hashlib.sha256(FILES[name]).hexdigest()}"')
                     self.send_header('X-Linked-Size', str(len(FILES[name])))
-                self.send_header('Content-Length', str(len(data)))
+                    if xet:
+                        self.send_header('X-Xet-Hash', hashlib.sha256(b'xet' + FILES[name]).hexdigest())
+                        self.send_header('X-Xet-Refresh-Route', f'/api/models/{REPO}/xet-read-token/{REVISION}')
+                if start:
+                    self.send_header('Content-Range', f'bytes {start}-{len(data) - 1}/{len(data)}')
+                self.send_header('Content-Length', str(len(data) - start))
                 self.end_headers()
                 if send_body:
-                    self.wfile.write(data)
+                    self.wfile.write(data[start:])
 
             def do_HEAD(self):
                 self.answer(False)
@@ -295,8 +310,8 @@ class FakeHub:
 class RepairTests(CacheTestCase):
     """R5: cached files that fail the check are downloaded again, not trusted because they exist."""
 
-    def start_hub(self, files=FILES):
-        hub = FakeHub(files)
+    def start_hub(self, files=FILES, xet=False):
+        hub = FakeHub(files, xet=xet)
         self.addCleanup(hub.close)
         environ = dict(os.environ, HF_ENDPOINT=hub.endpoint, HF_HUB_ETAG_TIMEOUT='10', HF_HUB_DOWNLOAD_TIMEOUT='10')
         environ.pop('HF_HUB_OFFLINE', None)
@@ -325,6 +340,22 @@ class RepairTests(CacheTestCase):
         hub.requests.clear()
         model_store.ensure_model(self.cache, spec_for(), environ=environ, stall_seconds=30)
         self.assertEqual(hub.requests, [])  # Repaired for good: the next load stays offline.
+
+    def test_xet_backed_weights_download_over_https_and_continue_a_partial_download(self):
+        """hf-xet restarts a file after a cancel; the worker turns it off unless the user set HF_HUB_DISABLE_XET."""
+        snapshot = build_cache(self.cache, files={name: data for name, data in FILES.items()
+                                                  if name != 'model.safetensors'})
+        weights = FILES['model.safetensors']
+        partial = snapshot.parent.parent / 'blobs' / (hashlib.sha256(weights).hexdigest() + '.incomplete')
+        partial.write_bytes(weights[:1000])  # What a cancelled download left behind.
+        hub, environ = self.start_hub(xet=True)
+        environ.pop('HF_HUB_DISABLE_XET', None)
+        model_store.ensure_model(self.cache, spec_for(), environ=environ, stall_seconds=30)
+        self.assert_reviewed(snapshot)
+        self.assertEqual(hub.ranges, [('model.safetensors', 'bytes=1000-')])
+        self.assertEqual(model_store._child_environment(str(self.cache), {})['HF_HUB_DISABLE_XET'], '1')
+        self.assertEqual(model_store._child_environment(str(self.cache), {'HF_HUB_DISABLE_XET': '0'})
+                         ['HF_HUB_DISABLE_XET'], '0')
 
     def test_copied_files_and_damaged_blobs_of_missing_entries_are_replaced(self):
         snapshot = build_cache(self.cache, use_links=False)

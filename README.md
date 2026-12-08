@@ -412,16 +412,11 @@ The app uses your system's proxy settings, including PAC scripts, for setup
 and for the model download. Set `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and
 `NO_PROXY` to override them.
 
-On a network that inspects HTTPS with its own root certificate:
-
-- **Setup** trusts the certificates installed in your operating system, so
-  installing the company's root certificate there is enough. `SSL_CERT_FILE`
-  can point at a PEM bundle instead.
-- **The model download** does not use the system's certificates yet. Save the
-  company's root certificate as a PEM file and set both of these:
-  - `REQUESTS_CA_BUNDLE=/path/to/company-root.pem`
-  - `HF_HUB_DISABLE_XET=1` (the Xet download client has its own TLS settings
-    and does not use that file).
+On a network that inspects HTTPS with its own root certificate, setup and
+the model download trust the certificates installed in your operating system,
+so installing the company's root certificate there is enough. To use a PEM
+file instead, set `SSL_CERT_FILE` (setup) and `REQUESTS_CA_BUNDLE` (model
+download) to it.
 
 `HF_ENDPOINT` points the model download at a Hugging Face mirror, and
 `UV_PYTHON_INSTALL_MIRROR` points the Python download at a mirror. A custom
@@ -433,10 +428,10 @@ example:
 
 ```bash
 # macOS
-HF_HUB_DISABLE_XET=1 REQUESTS_CA_BUNDLE="$HOME/company-root.pem" \
+SSL_CERT_FILE="$HOME/company-root.pem" REQUESTS_CA_BUNDLE="$HOME/company-root.pem" \
   "/Applications/DeepSeek-OCR-2 Client.app/Contents/MacOS/DeepSeek-OCR-2 Client"
 # Linux (.deb)
-HF_HUB_DISABLE_XET=1 REQUESTS_CA_BUNDLE="$HOME/company-root.pem" deepseek-ocr-client
+SSL_CERT_FILE="$HOME/company-root.pem" REQUESTS_CA_BUNDLE="$HOME/company-root.pem" deepseek-ocr-client
 ```
 
 [runtime/README.md](runtime/README.md#proxies-and-tls-inspecting-networks)
