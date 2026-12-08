@@ -769,7 +769,7 @@ function noteRuntimeImportFailure(error) {
     if (result.marked) {
       backendLaunchSpec = null;
       error.hint = 'Choose Restart OCR engine to repair the Python runtime.';
-      logSetup('warn', 'The OCR backend could not load its Python packages; Retry repairs the Python runtime.');
+      logSetup('warn', 'The OCR backend could not load its Python packages; Restart OCR engine repairs the Python runtime.');
     } else if (result.reason === 'already_repaired') {
       error.hint = 'The Python runtime was already rebuilt once for this version and the problem remains. ' +
         'Export diagnostics and report an issue. To rebuild it anyway, quit DeepSeek OCR, delete the folder ' +

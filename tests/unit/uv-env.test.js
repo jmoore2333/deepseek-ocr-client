@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
 const test = require('node:test');
 
 const {
@@ -118,6 +120,19 @@ test('classifySetupFailure turns uv and Python errors into codes and hints', () 
     const result = classifySetupFailure(text);
     assert.equal(result.code, code, text);
     assert.equal(Boolean(result.hint), code !== null, text);
+    // The window has no Retry button: the hint names the one that starts setup again.
+    if (result.hint && code !== 'vcredist_missing') {
+      assert.match(result.hint, /Restart OCR engine/, text);
+      assert.doesNotMatch(result.hint, /\bretry\b/i, text);
+    }
+  }
+});
+
+test('setup hints never point at a Retry button', () => {
+  for (const file of ['lib/uv-env.js', 'lib/runtime-setup.js']) {
+    const source = fs.readFileSync(path.join(__dirname, '..', '..', file), 'utf8');
+    const hints = source.match(/hint:?\s*[^;]*?['`][^'`]*\bretry\b[^'`]*['`]/gi) || [];
+    assert.deepEqual(hints, [], file);
   }
 });
 
