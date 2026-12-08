@@ -22,7 +22,14 @@ const {
   verifyMacAppSignature,
   writeChecksumsFile
 } = require('../../scripts/lib/package-inspection');
-const { listFreshFiles, parseDistArgs, removeRegeneratedOutputs } = require('../../scripts/dist');
+const {
+  ALLOW_DIRTY_ENV,
+  checkSourceState,
+  listFreshFiles,
+  parseDistArgs,
+  removeRegeneratedOutputs,
+  sourceMetadataArgs
+} = require('../../scripts/dist');
 const { CPU, buildAsar, elf, machO, pe } = require('./fixtures/build-fixtures');
 
 const SHA = 'bbec71261ca37345823b520c005c6958e552af80';
@@ -198,20 +205,30 @@ test('locateUnpackedApp finds the freshly built app and ignores stale output', (
 });
 
 test('resolveBuildCommit prefers git HEAD, then GITHUB_SHA', () => {
-  const git = (responses) => (command, args) => responses[args[0]] || { status: 128, stdout: '' };
+  const calls = [];
+  const git = (responses) => (command, args) => {
+    calls.push(args);
+    return responses[args[0]] || { status: 128, stdout: '' };
+  };
   assert.deepEqual(
     resolveBuildCommit('/repo', {}, git({ 'rev-parse': { status: 0, stdout: `${SHA}\n` }, status: { status: 0, stdout: '' } })),
-    { commit: SHA, dirty: false }
+    { commit: SHA, dirty: false, changes: [] }
+  );
+  // Untracked files count: an untracked backend module would ship without being in the commit.
+  assert.ok(calls.some((args) => args[0] === 'status' && args.includes('--untracked-files=normal')));
+  assert.deepEqual(
+    resolveBuildCommit('/repo', {}, git({ 'rev-parse': { status: 0, stdout: SHA }, status: { status: 0, stdout: ' M main.js\n?? backend/new_module.py\n' } })),
+    { commit: SHA, dirty: true, changes: [' M main.js', '?? backend/new_module.py'] }
   );
   assert.deepEqual(
-    resolveBuildCommit('/repo', {}, git({ 'rev-parse': { status: 0, stdout: SHA }, status: { status: 0, stdout: ' M main.js\n' } })),
-    { commit: SHA, dirty: true }
+    resolveBuildCommit('/repo', {}, git({ 'rev-parse': { status: 0, stdout: SHA } })),
+    { commit: SHA, dirty: null, changes: [] }
   );
-  assert.deepEqual(resolveBuildCommit('/repo', { GITHUB_SHA: SHA }, git({})), { commit: SHA, dirty: null });
-  assert.deepEqual(resolveBuildCommit('/repo', { GITHUB_SHA: 'main' }, git({})), { commit: null, dirty: null });
+  assert.deepEqual(resolveBuildCommit('/repo', { GITHUB_SHA: SHA }, git({})), { commit: SHA, dirty: null, changes: [] });
+  assert.deepEqual(resolveBuildCommit('/repo', { GITHUB_SHA: 'main' }, git({})), { commit: null, dirty: null, changes: [] });
   assert.deepEqual(
     resolveBuildCommit('/repo', {}, () => ({ error: new Error('spawn git ENOENT'), status: null })),
-    { commit: null, dirty: null }
+    { commit: null, dirty: null, changes: [] }
   );
 });
 
@@ -239,9 +256,9 @@ test('adHocSignMacApp signs the whole bundle and throws when codesign fails', ()
   assert.throws(() => adHocSignMacApp('/A.app', fakeExec({})), /codesign --force --deep --sign - failed/);
 });
 
-function buildFakeResources(root, { platform, version = '2.1.0', commit = SHA, uv }) {
+function buildFakeResources(root, { platform, version = '2.1.0', commit = SHA, dirty = false, uv }) {
   const resources = path.join(root, 'resources');
-  write(resources, 'app.asar', buildAsar({ 'package.json': JSON.stringify({ version, gitCommit: commit }) }));
+  write(resources, 'app.asar', buildAsar({ 'package.json': JSON.stringify({ version, gitCommit: commit, gitDirty: dirty }) }));
   for (const file of ['backend/__init__.py', 'backend/ocr_server.py', 'backend/mcp_server.py']) {
     write(resources, file, '');
   }
@@ -260,6 +277,7 @@ test('inspectPackagedApp accepts a clean package', (t) => {
     pinnedVersion: '0.9.5',
     expectedVersion: '2.1.0',
     expectedCommit: SHA,
+    expectedDirty: false,
     buildConfig: {},
     exec: fakeExec({ 'uv --version': { stdout: 'uv 0.9.5' } })
   });
@@ -283,6 +301,7 @@ test('inspectPackagedApp reports every packaging defect', (t) => {
     pinnedVersion: '0.9.5',
     expectedVersion: '2.1.0',
     expectedCommit: SHA,
+    expectedDirty: false,
     buildConfig: {},
     exec: fakeExec({})
   });
@@ -572,7 +591,7 @@ test('package.json keeps Python bytecode out of every packaged folder, at any de
   }
 });
 
-function inspectFake({ project, located, platform = 'linux', arch = 'x64', buildConfig, pinnedVersion = '0.9.5' }) {
+function inspectFake({ project, located, platform = 'linux', arch = 'x64', buildConfig, pinnedVersion = '0.9.5', expectedDirty = false }) {
   return inspectPackagedApp({
     projectRoot: project,
     located,
@@ -581,6 +600,7 @@ function inspectFake({ project, located, platform = 'linux', arch = 'x64', build
     pinnedVersion,
     expectedVersion: '2.1.0',
     expectedCommit: SHA,
+    expectedDirty,
     buildConfig,
     exec: fakeExec({ 'uv --version': { stdout: `uv ${pinnedVersion}` } })
   });
@@ -624,4 +644,36 @@ test('inspectPackagedApp fails when the runtime manifest needs another uv than t
   write(located.resourcesDir, 'requirements/locks/torch-cu128-linux-x64.txt', 'x');
   const { failures } = inspectFake({ project, located, buildConfig: {} });
   assert.deepEqual(failures, ['requirements/runtime.json needs uv 0.13.13, but scripts/download-uv pins 0.9.5: first-run setup would refuse the bundled uv']);
+});
+
+test('inspectPackagedApp compares the embedded gitDirty with the working tree', (t) => {
+  const project = tempDir(t);
+  const located = buildFakeResources(tempDir(t), { platform: 'linux', dirty: true, uv: elf(CPU.ELF_X64) });
+  assert.match(inspectFake({ project, located, buildConfig: {}, expectedDirty: false }).failures.join('\n'), /packaged gitDirty is true, expected false/);
+  assert.deepEqual(inspectFake({ project, located, buildConfig: {}, expectedDirty: true }).failures, []);
+  assert.deepEqual(inspectFake({ project, located, buildConfig: {}, expectedDirty: null }).failures, []);
+  const unrecorded = buildFakeResources(tempDir(t), { platform: 'linux', uv: elf(CPU.ELF_X64) });
+  write(unrecorded.resourcesDir, 'app.asar', buildAsar({ 'package.json': JSON.stringify({ version: '2.1.0', gitCommit: SHA }) }));
+  assert.match(inspectFake({ project, located: unrecorded, buildConfig: {}, expectedDirty: false }).failures.join('\n'), /packaged gitDirty is undefined, expected false/);
+});
+
+test('checkSourceState refuses installers from a dirty tree unless explicitly allowed', () => {
+  const dirty = { commit: SHA, dirty: true, changes: [' M main.js', '?? backend/new_module.py'] };
+  const refusal = checkSourceState({ isDir: false, ...dirty }, {});
+  assert.match(refusal, new RegExp(`would claim commit ${SHA}`));
+  assert.match(refusal, /\?\? backend\/new_module\.py/);
+  assert.match(refusal, new RegExp(`${ALLOW_DIRTY_ENV}=1`));
+  assert.equal(checkSourceState({ isDir: false, ...dirty }, { [ALLOW_DIRTY_ENV]: '1' }), null);
+  assert.equal(checkSourceState({ isDir: true, ...dirty }, {}), null);
+  assert.equal(checkSourceState({ isDir: false, commit: SHA, dirty: false, changes: [] }, {}), null);
+  assert.equal(checkSourceState({ isDir: false, commit: SHA, dirty: null, changes: [] }, {}), null);
+  const many = { commit: SHA, dirty: true, changes: Array.from({ length: 13 }, (_, index) => `?? f${index}`) };
+  assert.match(checkSourceState({ isDir: false, ...many }, {}), /\.\.\. and 3 more/);
+});
+
+test('sourceMetadataArgs records the commit and whether the tree was dirty', () => {
+  assert.deepEqual(sourceMetadataArgs(SHA, false), [`-c.extraMetadata.gitCommit=${SHA}`, '-c.extraMetadata.gitDirty=false']);
+  assert.deepEqual(sourceMetadataArgs(SHA, true), [`-c.extraMetadata.gitCommit=${SHA}`, '-c.extraMetadata.gitDirty=true']);
+  assert.deepEqual(sourceMetadataArgs(SHA, null), [`-c.extraMetadata.gitCommit=${SHA}`]);
+  assert.deepEqual(sourceMetadataArgs(null, true), []);
 });

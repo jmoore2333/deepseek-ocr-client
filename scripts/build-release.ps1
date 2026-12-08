@@ -7,6 +7,10 @@
 # dependencies from package-lock.json (npm ci) and runs scripts\dist.js --win.
 # Output: dist\DeepSeek-OCR-2-Client-<version>-win-x64.exe and dist\SHA256SUMS.txt.
 # Older releases already in dist\ are kept. Nothing is published.
+# dist.js refuses to build from a working tree with uncommitted or untracked files
+# (the installer would claim a commit it does not match). For testing only, set
+# $env:DEEPSEEK_OCR_ALLOW_DIRTY_BUILD = "1"; the packaged package.json then
+# records "gitDirty": true.
 
 $ErrorActionPreference = "Stop"
 

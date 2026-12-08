@@ -13,6 +13,10 @@
 #   LINUX_TARGETS="deb"   build only some Linux targets (default: the targets in
 #                         package.json, AppImage and deb).
 #   ELECTRON_BUILDER_CACHE  electron-builder download cache (default .cache/electron-builder).
+#   DEEPSEEK_OCR_ALLOW_DIRTY_BUILD=1  build although the working tree has uncommitted or
+#                         untracked files (refused otherwise, because the installers
+#                         would claim a commit they do not match; the packaged
+#                         package.json then records "gitDirty": true). Testing only.
 #
 # Output: dist/DeepSeek-OCR-2-Client-<version>-<os>-<arch>.<ext> and dist/SHA256SUMS.txt.
 # Older releases already in dist/ are kept. Nothing is published.

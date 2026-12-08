@@ -493,23 +493,29 @@ function verifyMacAppSignature(appPath, exec = spawnSync) {
   return { problems, codesignOutput: codesign.output, spctlVerdict, spctlOutput: spctl.output };
 }
 
-function gitOutput(projectRoot, args, exec = spawnSync) {
+function gitOutput(projectRoot, args, exec = spawnSync, { trim = true } = {}) {
   const result = exec('git', args, { cwd: projectRoot, encoding: 'utf8', timeout: 30000, windowsHide: true });
   if (result.error || result.status !== 0) return null;
-  return String(result.stdout || '').trim();
+  const output = String(result.stdout || '');
+  return trim ? output.trim() : output;
 }
 
 // The commit being built: the checked-out HEAD, or GITHUB_SHA when git is unavailable.
+// `dirty` is true when the working tree differs from HEAD: modified, staged or
+// untracked (not ignored) files, any of which can end up in the package. `changes`
+// lists them as `git status --porcelain` prints them. dirty is null when unknown.
 function resolveBuildCommit(projectRoot, env = process.env, exec = spawnSync) {
   const head = gitOutput(projectRoot, ['rev-parse', 'HEAD'], exec);
   if (isGitSha(head)) {
-    const status = gitOutput(projectRoot, ['status', '--porcelain', '--untracked-files=no'], exec);
-    return { commit: head, dirty: status === null ? null : status.length > 0 };
+    // Untrimmed: the first porcelain column (index status) may be a space.
+    const status = gitOutput(projectRoot, ['status', '--porcelain', '--untracked-files=normal'], exec, { trim: false });
+    const changes = status ? status.split(/\r?\n/).filter((line) => line.trim()) : [];
+    return { commit: head, dirty: status === null ? null : changes.length > 0, changes };
   }
   if (isGitSha(env.GITHUB_SHA)) {
-    return { commit: env.GITHUB_SHA, dirty: null };
+    return { commit: env.GITHUB_SHA, dirty: null, changes: [] };
   }
-  return { commit: null, dirty: null };
+  return { commit: null, dirty: null, changes: [] };
 }
 
 function readPackageBuildConfig(projectRoot) {
@@ -523,6 +529,7 @@ function summarizePaths(paths, limit = 15) {
 }
 
 // Everything the packaged resources must (not) contain. Returns { failures, notes }.
+// expectedDirty (true/false) is compared with the embedded gitDirty; null skips it.
 function inspectPackagedApp({
   projectRoot,
   located,
@@ -531,6 +538,7 @@ function inspectPackagedApp({
   pinnedVersion,
   expectedVersion,
   expectedCommit,
+  expectedDirty = null,
   buildConfig = readPackageBuildConfig(projectRoot),
   env = process.env,
   exec = spawnSync
@@ -572,6 +580,13 @@ function inspectPackagedApp({
       }
     } else {
       notes.push('git is unavailable; embedded gitCommit not compared');
+    }
+    if (typeof expectedDirty === 'boolean') {
+      if (packagedManifest.gitDirty !== expectedDirty) {
+        failures.push(`packaged gitDirty is ${JSON.stringify(packagedManifest.gitDirty)}, expected ${expectedDirty} (the working tree ${expectedDirty ? 'has' : 'has no'} uncommitted changes)`);
+      } else {
+        notes.push(`embedded gitDirty ${expectedDirty}`);
+      }
     }
   }
 

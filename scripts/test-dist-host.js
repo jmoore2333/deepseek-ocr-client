@@ -7,11 +7,13 @@
 // - no updater metadata (latest*.yml, *.blockmap);
 // - dist/SHA256SUMS.txt lists exactly those installers, with correct hashes;
 // - the unpacked app passes the build smoke checks (uv, runtime files and locks,
-//   build.extraResources, no bytecode, version, gitCommit, macOS minimum version
-//   and seal);
+//   build.extraResources, no bytecode, version, gitCommit/gitDirty, macOS minimum
+//   version and seal);
 // - macOS: the DMG verifies, and the app inside the mounted DMG has a valid seal
 //   with a Gatekeeper verdict other than "damaged".
 // Older files in dist/ are ignored: only output written by this run counts.
+// dist.js refuses to build installers from a working tree with uncommitted or
+// untracked files; set DEEPSEEK_OCR_ALLOW_DIRTY_BUILD=1 to test such a tree.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -117,6 +119,7 @@ async function main() {
     throw new Error(`unsupported host platform ${platform}`);
   }
   const prefix = artifactPrefixFromPattern(pkg.build.artifactName, pkg.version);
+  const source = resolveBuildCommit(projectRoot);
   log(`Building installers for ${platform} via scripts/dist.js ${host.flag}...`);
   const startedAt = Date.now();
   const build = spawnSync(process.execPath, [path.join(__dirname, 'dist.js'), host.flag], {
@@ -153,7 +156,8 @@ async function main() {
       arch,
       pinnedVersion: readPinnedUvVersion(projectRoot, platform).version,
       expectedVersion: pkg.version,
-      expectedCommit: resolveBuildCommit(projectRoot).commit
+      expectedCommit: source.commit,
+      expectedDirty: source.dirty
     });
     inspection.notes.forEach(log);
     failures.push(...inspection.failures);

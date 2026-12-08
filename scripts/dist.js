@@ -6,8 +6,12 @@
 //   node scripts/dist.js --mac|--win|--linux [--dir] [targets] [electron-builder options]
 //
 // On top of a plain electron-builder run it:
-// - embeds the commit being built as "gitCommit" in the packaged package.json, so
+// - embeds the commit being built as "gitCommit" in the packaged package.json, and
+//   "gitDirty" (true when the working tree had uncommitted or untracked files), so
 //   every artifact records its source (the release workflow builds from the tag);
+// - refuses to build installers from a dirty working tree, because they would claim
+//   a commit they do not match; set DEEPSEEK_OCR_ALLOW_DIRTY_BUILD=1 to build
+//   anyway (for testing; gitDirty is then true). --dir builds are always allowed;
 // - never publishes (--publish never), and keeps CSC_IDENTITY_AUTO_DISCOVERY=false
 //   unless the caller sets it, so no stray keychain identity signs a release;
 // - deletes only what this build regenerates (this version's installers for this
@@ -29,6 +33,7 @@ const {
 
 const projectRoot = path.resolve(__dirname, '..');
 const CHECKSUM_FILE = 'SHA256SUMS.txt';
+const ALLOW_DIRTY_ENV = 'DEEPSEEK_OCR_ALLOW_DIRTY_BUILD';
 // electron-builder's ${os} macro for each platform.
 const OS_TOKENS = { darwin: 'mac', win32: 'win', linux: 'linux' };
 const PLATFORM_FLAGS = {
@@ -87,12 +92,37 @@ function listFreshFiles(distDir, sinceMs) {
     .sort();
 }
 
-function runElectronBuilder(builderArgs, commit) {
-  const cliPath = path.join(projectRoot, 'node_modules', 'electron-builder', 'cli.js');
-  const args = [cliPath, ...builderArgs, '--publish', 'never'];
-  if (commit) {
-    args.push(`-c.extraMetadata.gitCommit=${commit}`);
+// Installers (not --dir builds) from a working tree that differs from HEAD would
+// record a commit whose contents they do not match. Returns an error message, or
+// null when the build may go ahead.
+function checkSourceState({ isDir, commit, dirty, changes }, env = process.env) {
+  if (isDir || !commit || dirty !== true || env[ALLOW_DIRTY_ENV] === '1') {
+    return null;
   }
+  const listed = changes.slice(0, 10).map((line) => `    ${line}`).join('\n');
+  const more = changes.length > 10 ? `\n    ... and ${changes.length - 10} more` : '';
+  return (
+    `the working tree has uncommitted or untracked files, so the installers would claim commit ${commit} without matching it:\n` +
+    `${listed}${more}\n` +
+    `Commit or remove these changes and build again. To build anyway for testing, set ${ALLOW_DIRTY_ENV}=1 ` +
+    '(the packaged package.json then records "gitDirty": true); do not publish such a build.'
+  );
+}
+
+// Extra electron-builder arguments that record the source in the packaged package.json.
+// electron-builder turns the strings "true"/"false" into booleans.
+function sourceMetadataArgs(commit, dirty) {
+  if (!commit) return [];
+  const args = [`-c.extraMetadata.gitCommit=${commit}`];
+  if (typeof dirty === 'boolean') {
+    args.push(`-c.extraMetadata.gitDirty=${dirty}`);
+  }
+  return args;
+}
+
+function runElectronBuilder(builderArgs, sourceArgs) {
+  const cliPath = path.join(projectRoot, 'node_modules', 'electron-builder', 'cli.js');
+  const args = [cliPath, ...builderArgs, '--publish', 'never', ...sourceArgs];
   const env = { ...process.env };
   if (env.CSC_IDENTITY_AUTO_DISCOVERY === undefined) {
     env.CSC_IDENTITY_AUTO_DISCOVERY = 'false';
@@ -112,18 +142,24 @@ async function main(argv) {
   const distDir = getDistDir(buildConfig);
   const artifactPrefix = `${artifactPrefixFromPattern(buildConfig.artifactName, pkg.version)}${OS_TOKENS[platform]}-`;
 
-  const { commit, dirty } = resolveBuildCommit(projectRoot);
+  const source = resolveBuildCommit(projectRoot);
+  const { commit, dirty } = source;
   if (commit) {
-    console.log(`[dist] building ${pkg.version} from ${commit}${dirty ? ' (working tree has uncommitted changes)' : ''}`);
+    console.log(`[dist] building ${pkg.version} from ${commit}${dirty ? ' (working tree has uncommitted or untracked files: gitDirty=true)' : ''}`);
   } else {
     console.warn('[dist] warning: no git commit found; the build will not record its source commit');
+  }
+  const refusal = checkSourceState({ isDir, ...source });
+  if (refusal) {
+    console.error(`[dist] refusing to build installers: ${refusal}`);
+    return 1;
   }
 
   if (!isDir) {
     removeRegeneratedOutputs(distDir, artifactPrefix);
   }
   const startedAt = Date.now();
-  const status = runElectronBuilder(builderArgs, commit);
+  const status = runElectronBuilder(builderArgs, sourceMetadataArgs(commit, dirty));
   if (status !== 0) {
     console.error(`[dist] electron-builder failed with exit code ${status}`);
     return status;
@@ -179,4 +215,13 @@ if (require.main === module) {
   );
 }
 
-module.exports = { CHECKSUM_FILE, OS_TOKENS, listFreshFiles, parseDistArgs, removeRegeneratedOutputs };
+module.exports = {
+  ALLOW_DIRTY_ENV,
+  CHECKSUM_FILE,
+  OS_TOKENS,
+  checkSourceState,
+  listFreshFiles,
+  parseDistArgs,
+  removeRegeneratedOutputs,
+  sourceMetadataArgs
+};

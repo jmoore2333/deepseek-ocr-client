@@ -67,3 +67,12 @@ the generated title and assets.
 (Windows) produce the same files in `dist/` for testing. `npm run dist:mac`,
 `dist:win` and `dist:linux` do the build step alone. They keep older releases in
 `dist/`, embed the current commit and never publish.
+
+Every build records its source in the packaged `package.json`: `gitCommit` (the
+commit) and `gitDirty` (`true` if the working tree had uncommitted or untracked,
+not ignored, files). Installers are only built from a clean working tree, so that
+`gitCommit` describes exactly what they contain; commit or remove your changes
+first. For a throwaway test build of a dirty tree, set
+`DEEPSEEK_OCR_ALLOW_DIRTY_BUILD=1` (`gitDirty` is then `true`); never publish
+such a build. Unpacked `--dir` builds (`npm run test:build:smoke`) are always
+allowed and record `gitDirty` too.
