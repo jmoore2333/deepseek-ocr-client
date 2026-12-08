@@ -2,10 +2,12 @@
 # GitHub release. Nothing is ever published by this workflow: a maintainer reviews
 # the draft, writes the notes and publishes it by hand (docs/releasing.md).
 #
-# - Tag push (vX.Y.Z): build on macOS, Windows and Linux, smoke-test the builds,
-#   then create a draft release with the installers and one SHA256SUMS.txt. An
-#   existing release for the tag is never modified.
-# - Manual run: the same builds and checks, uploaded as workflow artifacts only.
+# - Tag push (vX.Y.Z): build the platforms in RELEASE_PLATFORMS, smoke-test the
+#   builds, then create a draft release with the installers and one SHA256SUMS.txt
+#   that lists exactly those installers. An existing release for the tag is never
+#   modified. If any platform fails, no draft is created.
+# - Manual run: the same builds and checks for the platforms chosen in the run
+#   form, uploaded as workflow artifacts only.
 #
 # Only the final job can write to the repository, and it runs no repository code.
 name: Release
@@ -15,6 +17,11 @@ on:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Platforms to build, comma-separated: mac, win, linux"
+        required: true
+        default: "mac,win,linux"
 
 permissions:
   contents: read
@@ -30,28 +37,52 @@ defaults:
 env:
   NODE_VERSION: "22"
   CSC_IDENTITY_AUTO_DISCOVERY: "false"
+  # What a tag push builds and attaches to the draft release (docs/releasing.md).
+  RELEASE_PLATFORMS: "mac,win,linux"
 
 jobs:
+  plan:
+    name: Choose the platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Build matrix for the chosen platforms
+        id: plan
+        env:
+          PLATFORMS: ${{ inputs.platforms || env.RELEASE_PLATFORMS }}
+        run: |
+          all='[
+            {"platform": "mac", "os": "macos-15",
+             "exe": "dist/mac-arm64/DeepSeek-OCR-2 Client.app/Contents/MacOS/DeepSeek-OCR-2 Client",
+             "resources": "dist/mac-arm64/DeepSeek-OCR-2 Client.app/Contents/Resources"},
+            {"platform": "win", "os": "windows-2025",
+             "exe": "dist/win-unpacked/DeepSeek-OCR-2 Client.exe",
+             "resources": "dist/win-unpacked/resources"},
+            {"platform": "linux", "os": "ubuntu-24.04",
+             "exe": "/opt/DeepSeek-OCR-2 Client/deepseek-ocr-client",
+             "resources": "/opt/DeepSeek-OCR-2 Client/resources"}
+          ]'
+          wanted="$(jq -cn --arg list "$PLATFORMS" '$list | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")) | unique')"
+          unknown="$(jq -cn --argjson all "$all" --argjson wanted "$wanted" '$wanted - [$all[].platform]')"
+          if [[ "$unknown" != "[]" || "$wanted" == "[]" ]]; then
+            echo "::error::Platforms must be a comma-separated list of mac, win and linux (got: $PLATFORMS)"
+            exit 1
+          fi
+          matrix="$(jq -cn --argjson all "$all" --argjson wanted "$wanted" '{include: [$all[] | select(.platform as $p | $wanted | index($p))]}')"
+          echo "Building: $wanted"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.platform }})
+    needs: plan
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - platform: mac
-            os: macos-15
-            exe: "dist/mac-arm64/DeepSeek-OCR-2 Client.app/Contents/MacOS/DeepSeek-OCR-2 Client"
-            resources: "dist/mac-arm64/DeepSeek-OCR-2 Client.app/Contents/Resources"
-          - platform: win
-            os: windows-2025
-            exe: "dist/win-unpacked/DeepSeek-OCR-2 Client.exe"
-            resources: dist/win-unpacked/resources
-          - platform: linux
-            os: ubuntu-24.04
-            exe: "/opt/DeepSeek-OCR-2 Client/deepseek-ocr-client"
-            resources: "/opt/DeepSeek-OCR-2 Client/resources"
+      # A failure on one platform does not cancel the others; the draft needs them all.
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
