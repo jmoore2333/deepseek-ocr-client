@@ -21,8 +21,9 @@
   const ERROR_RULES = [
     {
       // Connection refused/reset, or a server that rejects our token or
-      // origin: whatever answers is not the running OCR backend.
-      pattern: /ECONNREFUSED|ECONNRESET|socket hang up|backend is not running|Backend unavailable|status code 40[13]\b/i,
+      // origin or lacks the route (main passes the backend's own message
+      // when it has one): whatever answers is not the running OCR backend.
+      pattern: /ECONNREFUSED|ECONNRESET|socket hang up|backend is not running|Backend unavailable|status code 40[134]\b/i,
       summary: "The OCR engine isn't running. Restart it, then try again.",
       action: RESTART_BACKEND
     },
@@ -102,19 +103,19 @@
   const STARTUP_RULES = [
     {
       test: (text) => /torch|pytorch/i.test(text) && /timed? ?out|timeout/i.test(text),
-      summary: "Couldn't download PyTorch (timed out). Check your internet connection or proxy, then Retry."
+      summary: "Couldn't download PyTorch (timed out). Check your internet connection or proxy, then restart the OCR engine."
     },
     {
       test: (text) => /no space left on device|ENOSPC/i.test(text),
-      summary: 'Setup ran out of disk space. Free up space, then Retry.'
+      summary: 'Setup ran out of disk space. Free up space, then restart the OCR engine.'
     },
     {
       test: (text) => /failed to (?:download|fetch)|error sending request|dns error|tcp connect error|could not resolve host|connection (?:refused|reset)|network is unreachable|timed? ?out/i.test(text),
-      summary: "Couldn't download the required Python packages. Check your internet connection or proxy, then Retry."
+      summary: "Couldn't download the required Python packages. Check your internet connection or proxy, then restart the OCR engine."
     },
     {
       test: (text) => /could not load its Python packages|ModuleNotFoundError|ImportError|DLL load failed/i.test(text),
-      summary: "The OCR engine's Python packages are missing or broken. Retry, or export diagnostics if it keeps failing."
+      summary: "The OCR engine's Python packages are missing or broken. Restart the OCR engine, or export diagnostics if it keeps failing."
     }
   ];
 

@@ -12,6 +12,7 @@ describe('describeError', () => {
       'The OCR backend is not running.',
       'Request failed with status code 403',
       'Request failed with status code 401',
+      'Request failed with status code 404',
       'socket hang up'
     ]) {
       const described = describeError(raw);
@@ -75,7 +76,7 @@ describe('describeStartupFailure', () => {
       'x'.repeat(3000)
     ].join('\n');
     const described = describeStartupFailure(`Startup failed: ${log}`);
-    assert.equal(described.summary, "Couldn't download PyTorch (timed out). Check your internet connection or proxy, then Retry.");
+    assert.equal(described.summary, "Couldn't download PyTorch (timed out). Check your internet connection or proxy, then restart the OCR engine.");
     assert.equal(described.details, log);
 
     const network = describeStartupFailure(`uv pip install failed\nerror: Failed to fetch: https://pypi.org/simple/flask/\n  Caused by: dns error\n${'y'.repeat(400)}`);

@@ -7,6 +7,7 @@ const { describe, it } = require('node:test');
 
 const {
   detectCjkLanguage,
+  detectTextDirection,
   formatBytes,
   getBaseName,
   getExtension,
@@ -109,5 +110,20 @@ describe('formatBytes and path helpers', () => {
     assert.equal(getExtension('C:\\a\\b.PDF'), '.pdf');
     assert.equal(getExtension('/a/.env'), '');
     assert.equal(getExtension('/a/noext'), '');
+  });
+});
+
+describe('detectTextDirection', () => {
+  it('follows the first letter, skipping digits and punctuation', () => {
+    assert.equal(detectTextDirection('مرحبا Hello'), 'rtl');
+    assert.equal(detectTextDirection('  42. שלום world'), 'rtl');
+    assert.equal(detectTextDirection('Total: مرحبا'), 'ltr');
+    assert.equal(detectTextDirection('東京 مرحبا'), 'ltr');
+  });
+
+  it('is empty without letters', () => {
+    assert.equal(detectTextDirection('123 - 456'), '');
+    assert.equal(detectTextDirection(''), '');
+    assert.equal(detectTextDirection(null), '');
   });
 });

@@ -154,6 +154,21 @@
     return '';
   }
 
+  const FIRST_LETTER = /\p{L}/u;
+  const RTL_LETTER = /[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}\p{Script=Samaritan}\p{Script=Mandaic}\p{Script=Adlam}]/u;
+
+  /**
+   * 'rtl' or 'ltr' from the first letter of the text (as dir="auto" decides),
+   * or '' when it has no letters.
+   */
+  function detectTextDirection(text) {
+    const match = String(text ?? '').match(FIRST_LETTER);
+    if (!match) {
+      return '';
+    }
+    return RTL_LETTER.test(match[0]) ? 'rtl' : 'ltr';
+  }
+
   function formatBytes(bytes) {
     const numeric = Number(bytes);
     if (!Number.isFinite(numeric) || numeric < 0) {
@@ -187,6 +202,7 @@
 
   return {
     detectCjkLanguage,
+    detectTextDirection,
     formatBytes,
     getBaseName,
     getExtension,
