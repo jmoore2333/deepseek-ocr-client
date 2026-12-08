@@ -1,6 +1,6 @@
 {
   "name": "deepseek-ocr",
-  "version": "1.0.0",
+  "version": "2.1.0",
   "description": "Control the DeepSeek OCR desktop app from Claude Code over MCP: OCR images and PDFs, run the batch queue, check status, and manage saved results with explicit confirmation.",
   "author": {
     "name": "Jeremy Moore",
