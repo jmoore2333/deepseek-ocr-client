@@ -1,0 +1,2076 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "mcp>=1.25,<2",
+#     "httpx>=0.27,<1",
+# ]
+# ///
+"""MCP server for the DeepSeek OCR desktop app.
+
+Gives MCP clients (Claude Code, Codex, ...) control of the running app over
+stdio: OCR of single files, the batch queue, model loading, status, results
+retention and diagnostics. It talks to the app's local backend
+(backend/ocr_server.py), so the app must be running.
+
+Usage:
+    python backend/mcp_server.py                 # with mcp and httpx installed
+    uv run --script backend/mcp_server.py        # uv installs them (see the header above)
+
+Backend discovery: the app's backend writes a discovery file (backend.json in
+the app's user-data folder) with its URL, per-launch API token and data folder.
+DEEPSEEK_OCR_DISCOVERY_FILE points at another discovery file. Setting both
+DEEPSEEK_OCR_URL and DEEPSEEK_OCR_API_TOKEN bypasses the file; the results
+tools then need DEEPSEEK_OCR_DATA_DIR too.
+
+Safety: no tool deletes OCR results unless the call names the exact run
+folders (as listed by retention_cleanup_preview or outputs_list_runs) and sets
+confirm=true. Only queue_* folders directly inside <data dir>/outputs can be
+deleted, symlinks are never followed, and no tool can turn on the app's
+startup cleanup.
+"""
+
+import asyncio
+import contextlib
+import json
+import math
+import mimetypes
+import os
+import platform
+import re
+import shutil
+import stat
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from importlib import metadata as importlib_metadata
+from pathlib import Path
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
+
+import anyio
+import httpx
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+APP_DIR_NAME = "deepseek-ocr-client"
+API_TOKEN_HEADER = "X-DeepSeek-Token"
+DISCOVERY_SCHEMA = 1
+DISCOVERY_FILE_NAME = "backend.json"
+RETENTION_POLICY_FILE = "retention-policy.json"
+OUTPUTS_DIR_NAME = "outputs"
+DIAGNOSTICS_DIR_NAME = "diagnostics"
+QUEUE_RUN_PREFIX = "queue_"
+# Run folders are named queue_<timestamp>; deletion accepts nothing else.
+RUN_FOLDER_NAME_PATTERN = re.compile(r"queue_[A-Za-z0-9][A-Za-z0-9._-]*")
+ENV_OVERRIDE_SOURCE = "DEEPSEEK_OCR_URL/DEEPSEEK_OCR_API_TOKEN"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+SUPPORTED_PLATFORMS = "Apple Silicon Mac on macOS 14 or later, or Windows/Linux x64 with a supported NVIDIA GPU"
+
+# The backend's SUPPORTED_INPUT_EXTENSIONS and the app's file filters. TIFF is
+# not among them: the backend's queue rejects it.
+SUPPORTED_EXTENSIONS = frozenset({".bmp", ".gif", ".jpeg", ".jpg", ".pdf", ".png", ".webp"})
+PROMPT_TYPES = ("document", "ocr", "free", "figure", "describe")
+PromptType = Literal["document", "ocr", "free", "figure", "describe"]
+
+# Uploads go in chunks so a large batch never holds hundreds of files open.
+UPLOAD_CHUNK_SIZE = 50
+DEFAULT_MAX_FILES = 1000
+MAX_FILES_LIMIT = 10000
+
+# DeepSeek-OCR-2 encodes 1024 px global views and 768 px crops.
+DEFAULT_BASE_SIZE = 1024
+DEFAULT_IMAGE_SIZE = 768
+
+# Retention policy, identical to lib/retention.js: 0 means unlimited.
+MAX_RETENTION_DAYS = 3650
+MAX_QUEUE_RUNS = 1000
+DAY_SECONDS = 24 * 60 * 60
+DEFAULT_RETENTION_POLICY = {
+    "outputRetentionDays": 0,
+    "maxQueueRuns": 0,
+    "downloadCacheRetentionDays": 0,
+    "cleanupOnStartup": False,
+}
+
+DEFAULT_TIMEOUT = httpx.Timeout(connect=5.0, read=60.0, write=60.0, pool=5.0)
+UPLOAD_TIMEOUT = httpx.Timeout(connect=5.0, read=120.0, write=600.0, pool=5.0)
+# /queue/process answers only when the whole run is over.
+QUEUE_PROCESS_TIMEOUT = httpx.Timeout(connect=5.0, read=None, write=60.0, pool=5.0)
+POLL_SECONDS = 2.0
+QUEUE_START_GRACE_SECONDS = 1.0
+MODEL_LOAD_SETTLE_SECONDS = 0.5
+DEFAULT_MAX_CHARS = 20000
+
+# ---------------------------------------------------------------------------
+# MCP Server
+# ---------------------------------------------------------------------------
+
+mcp = FastMCP(
+    "deepseek-ocr",
+    instructions=(
+        "Controls the DeepSeek OCR desktop app, which must be running. "
+        "OCR one file with ocr_process_file. For batches use queue_add_files, "
+        "queue_start_processing, then queue_wait_for_completion, calling it again while it "
+        "returns status 'timeout'. Results are saved in the app's outputs folder "
+        "(outputs_list_runs). Never delete results on your own: call retention_cleanup_preview, "
+        "show the user the exact list, and only after they confirm call retention_cleanup_run "
+        "with those run_folders and confirm=true."
+    ),
+)
+
+
+def _annotations(
+    title: str,
+    *,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = False,
+    open_world: bool = False,
+) -> ToolAnnotations:
+    if read_only:
+        return ToolAnnotations(title=title, readOnlyHint=True, openWorldHint=False)
+    return ToolAnnotations(
+        title=title,
+        readOnlyHint=False,
+        destructiveHint=destructive,
+        idempotentHint=idempotent,
+        openWorldHint=open_world,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Backend discovery and HTTP
+# ---------------------------------------------------------------------------
+
+
+class BackendUnavailableError(ToolError):
+    """The desktop app's backend cannot be located or reached."""
+
+
+class BackendRequestError(ToolError):
+    """The backend answered a request with an error."""
+
+    def __init__(self, message: str, status_code: int | None = None, payload: dict | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.payload = payload
+
+
+class BackendTimeoutError(BackendRequestError):
+    """The backend did not answer in time."""
+
+
+@dataclass(frozen=True)
+class BackendTarget:
+    url: str
+    token: str = field(repr=False)
+    source: str
+    discovery_file: Path
+    instance: str | None = None
+    data_dir: Path | None = None
+
+    @property
+    def outputs_dir(self) -> Path | None:
+        return self.data_dir / OUTPUTS_DIR_NAME if self.data_dir else None
+
+
+def default_discovery_file() -> Path:
+    """backend.json in the desktop app's default user-data folder."""
+    system = platform.system()
+    if system == "Darwin":
+        base = Path.home() / "Library" / "Application Support"
+    elif system == "Windows":
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / APP_DIR_NAME / DISCOVERY_FILE_NAME
+
+
+def discovery_file_path(environ=None) -> Path:
+    environ = os.environ if environ is None else environ
+    configured = (environ.get("DEEPSEEK_OCR_DISCOVERY_FILE") or "").strip()
+    return Path(os.path.expanduser(configured)) if configured else default_discovery_file()
+
+
+def user_data_dir(environ=None) -> Path:
+    """The app's user-data folder: where backend.json and retention-policy.json live."""
+    return discovery_file_path(environ).parent
+
+
+def _absolute_dir(value) -> Path | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    path = Path(os.path.expanduser(value.strip()))
+    return path if path.is_absolute() else None
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme == "http" and (parts.hostname or "") in LOOPBACK_HOSTS
+
+
+def resolve_backend_target(environ=None) -> BackendTarget:
+    """Locate the running backend: the env override or the discovery file."""
+    environ = os.environ if environ is None else environ
+    discovery_file = discovery_file_path(environ)
+
+    env_url = (environ.get("DEEPSEEK_OCR_URL") or "").strip()
+    env_token = (environ.get("DEEPSEEK_OCR_API_TOKEN") or "").strip()
+    if env_url and env_token:
+        return BackendTarget(
+            url=env_url.rstrip("/"),
+            token=env_token,
+            source=ENV_OVERRIDE_SOURCE,
+            discovery_file=discovery_file,
+            data_dir=_absolute_dir(environ.get("DEEPSEEK_OCR_DATA_DIR")),
+        )
+
+    try:
+        record = json.loads(discovery_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise BackendUnavailableError(
+            f"The DeepSeek OCR app is not running (no backend discovery file at {discovery_file}). "
+            "Start the app and try again, or set both DEEPSEEK_OCR_URL and DEEPSEEK_OCR_API_TOKEN."
+        ) from None
+    except (OSError, ValueError) as exc:
+        raise BackendUnavailableError(f"Cannot read the backend discovery file {discovery_file}: {exc}") from None
+
+    if not isinstance(record, dict):
+        record = {}
+    url, token = record.get("url"), record.get("token")
+    if record.get("schema") != DISCOVERY_SCHEMA or not (
+        isinstance(url, str) and url and isinstance(token, str) and token
+    ):
+        raise BackendUnavailableError(
+            f"The backend discovery file {discovery_file} is not in a supported format "
+            f"(expected schema {DISCOVERY_SCHEMA})."
+        )
+    if not _is_loopback_http_url(url):
+        raise BackendUnavailableError(
+            f"The backend discovery file {discovery_file} names {url!r}, which is not a local "
+            "http://127.0.0.1 address; refusing to send files there."
+        )
+    instance = record.get("instance")
+    return BackendTarget(
+        url=url.rstrip("/"),
+        token=token,
+        source=str(discovery_file),
+        discovery_file=discovery_file,
+        instance=instance if isinstance(instance, str) else None,
+        data_dir=_absolute_dir(record.get("data_dir")),
+    )
+
+
+def decode_backend_response(response: httpx.Response, target: BackendTarget, method: str, path: str) -> dict:
+    """Return the JSON body of a successful backend answer, else raise a clear ToolError."""
+    status_code = response.status_code
+    if status_code == 401:
+        raise BackendUnavailableError(
+            f"The DeepSeek OCR backend at {target.url} rejected the API token from {target.source}. "
+            "The discovery file is stale or the token is wrong; restart the app and try again."
+        )
+    content_type = response.headers.get("content-type", "")
+    payload = None
+    if "json" in content_type.lower():
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+    if not isinstance(payload, dict):
+        raise BackendUnavailableError(
+            f"The service at {target.url} (from {target.source}) did not answer like the DeepSeek OCR "
+            f"backend (HTTP {status_code}, {content_type or 'no content type'}). The discovery file is "
+            "probably stale and another program now uses that port; start or restart the app and try again."
+        )
+    if status_code >= 400 or payload.get("status") == "error" or payload.get("success") is False:
+        message = payload.get("message") or payload.get("error") or "no details"
+        code = payload.get("error_code")
+        detail = f"HTTP {status_code}, {code}" if code else f"HTTP {status_code}"
+        raise BackendRequestError(
+            f"The backend refused {method} {path} ({detail}): {message}",
+            status_code=status_code,
+            payload=payload,
+        )
+    return payload
+
+
+def _http_client(target: BackendTarget, timeout: httpx.Timeout) -> httpx.AsyncClient:
+    # trust_env=False: proxy settings must never route loopback traffic or see the token.
+    return httpx.AsyncClient(
+        base_url=target.url,
+        headers={API_TOKEN_HEADER: target.token},
+        timeout=timeout,
+        trust_env=False,
+        follow_redirects=False,
+    )
+
+
+async def _request(
+    method: str,
+    path: str,
+    *,
+    target: BackendTarget | None = None,
+    timeout: httpx.Timeout = DEFAULT_TIMEOUT,
+    **kwargs,
+) -> dict:
+    target = target or resolve_backend_target()
+    async with _http_client(target, timeout) as client:
+        try:
+            response = await client.request(method, path, **kwargs)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise BackendUnavailableError(
+                f"The DeepSeek OCR backend at {target.url} (from {target.source}) is not reachable: {exc}. "
+                "The app has probably exited and left a stale discovery file; start the app and try again."
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise BackendTimeoutError(
+                f"The backend did not answer {method} {path} in time ({exc.__class__.__name__})."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise BackendRequestError(f"{method} {path} to the backend at {target.url} failed: {exc}") from exc
+    return decode_backend_response(response, target, method, path)
+
+
+async def _optional_progress(target: BackendTarget) -> dict:
+    """GET /progress, or {} when it fails (progress is informational only)."""
+    try:
+        return await _request("GET", "/progress", target=target)
+    except ToolError:
+        return {}
+
+
+def _guess_mime(path: Path) -> str:
+    mime, _ = mimetypes.guess_type(path.name)
+    return mime or "application/octet-stream"
+
+
+async def _post_files(
+    route: str,
+    field_name: str,
+    paths: list[Path],
+    form: dict,
+    target: BackendTarget,
+    timeout: httpx.Timeout = UPLOAD_TIMEOUT,
+) -> tuple[dict | None, list[Path], list[dict]]:
+    """POST paths as multipart files. Returns (payload, sent paths, unreadable paths)."""
+    unreadable = []
+    with contextlib.ExitStack() as stack:
+        files, sent = [], []
+        for path in paths:
+            try:
+                handle = stack.enter_context(open(path, "rb"))
+            except OSError as exc:
+                unreadable.append({"path": str(path), "reason": f"cannot be read: {exc.strerror or exc}"})
+                continue
+            files.append((field_name, (path.name, handle, _guess_mime(path))))
+            sent.append(path)
+        if not files:
+            return None, [], unreadable
+        payload = await _request("POST", route, target=target, timeout=timeout, data=form, files=files)
+    return payload, sent, unreadable
+
+
+# ---------------------------------------------------------------------------
+# Progress notifications
+# ---------------------------------------------------------------------------
+
+
+def _has_progress_token(ctx: Context | None) -> bool:
+    if ctx is None:
+        return False
+    try:
+        meta = ctx.request_context.meta
+    except (AttributeError, LookupError, ValueError):
+        return False
+    return bool(meta is not None and getattr(meta, "progressToken", None) is not None)
+
+
+def format_progress_message(progress: dict) -> str:
+    """One line for a progress notification; never includes document text."""
+    status = str(progress.get("status") or "unknown")
+    message = str(progress.get("message") or "").strip()
+    percent = progress.get("progress_percent")
+    text = f"{status}: {message}" if message else status
+    if isinstance(percent, (int, float)) and not isinstance(percent, bool) and status in ("loading", "processing"):
+        text = f"{text} ({int(percent)}%)"
+    return text[:300]
+
+
+class ProgressReporter:
+    """Sends MCP progress notifications when the client asked for them.
+
+    The MCP spec requires the progress value to increase with every
+    notification, so it counts updates; the backend's percentage (which
+    restarts per stage) goes into the message.
+    """
+
+    def __init__(self, ctx: Context | None):
+        self._ctx = ctx
+        self._count = 0
+        self.enabled = _has_progress_token(ctx)
+
+    async def send(self, message: str) -> None:
+        if not self.enabled:
+            return
+        self._count += 1
+        try:
+            await self._ctx.report_progress(self._count, None, message)
+        except Exception:  # noqa: BLE001 - progress is best effort
+            self.enabled = False
+
+    async def send_backend_progress(self, progress: dict) -> None:
+        if progress:
+            await self.send(format_progress_message(progress))
+
+
+async def _report_until_cancelled(target: BackendTarget, reporter: ProgressReporter) -> None:
+    try:
+        while reporter.enabled:
+            await reporter.send_backend_progress(await _optional_progress(target))
+            await anyio.sleep(POLL_SECONDS)
+    except Exception:  # noqa: BLE001 - progress is best effort and must not fail the request
+        return
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _iso_from_timestamp(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="seconds")
+
+
+def human_bytes(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
+
+
+def summarize_progress(progress: dict) -> dict:
+    """The /progress fields worth returning (no raw token stream, no page image path)."""
+    return {key: progress.get(key) for key in ("status", "stage", "message", "progress_percent") if key in progress}
+
+
+QUEUE_SUMMARY_KEYS = (
+    "total", "pending", "processing", "completed", "failed", "paused", "cancel_requested", "is_processing"
+)
+
+
+def summarize_queue(status: dict, failed_limit: int = 50) -> dict:
+    summary = {key: status.get(key) for key in QUEUE_SUMMARY_KEYS if key in status}
+    failed = [
+        {"id": item.get("id"), "filename": item.get("filename"), "error": item.get("error")}
+        for item in status.get("items") or []
+        if isinstance(item, dict) and item.get("status") == "failed"
+    ]
+    if failed:
+        summary["failed_items"] = failed[:failed_limit]
+        if len(failed) > failed_limit:
+            summary["failed_items_omitted"] = len(failed) - failed_limit
+    current = status.get("current_file")
+    if isinstance(current, dict):
+        summary["current_file"] = current.get("filename")
+    if status.get("queue_folder"):
+        summary["queue_folder"] = status.get("queue_folder")
+    return summary
+
+
+def find_result_file(output_dir: Path) -> Path | None:
+    """The OCR text file the backend wrote into a queue item's output folder."""
+    for name in ("result.mmd", "result.txt"):
+        candidate = output_dir / name
+        if candidate.is_file():
+            return candidate
+    try:
+        names = sorted(entry.name for entry in os.scandir(output_dir) if entry.is_file())
+    except OSError:
+        return None
+    for name in names:
+        if name.lower().endswith((".mmd", ".md", ".txt")):
+            return output_dir / name
+    return None
+
+
+def _read_json_file(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# Input files
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class InputCollection:
+    files: list[Path] = field(default_factory=list)
+    skipped: list[dict] = field(default_factory=list)
+    folders: list[dict] = field(default_factory=list)
+
+
+def unsupported_reason(path: Path) -> str:
+    suffix = path.suffix.lower()
+    supported = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+    if suffix in (".tif", ".tiff"):
+        return f"TIFF is not supported by the OCR backend; convert it to PNG or PDF first (supported: {supported})"
+    return f"unsupported file type '{suffix or '(none)'}' (supported: {supported})"
+
+
+def _scan_folder(folder: Path, recursive: bool) -> list[Path]:
+    """Supported files in folder, sorted, like the app's Add Folder (no hidden files, no links)."""
+    found = []
+    pending = [folder]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name.casefold())
+        except OSError:
+            continue
+        subfolders = []
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if recursive:
+                        subfolders.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in SUPPORTED_EXTENSIONS:
+                    found.append(Path(entry.path))
+            except OSError:
+                continue
+        pending.extend(reversed(subfolders))
+    return found
+
+
+def resolve_user_path(raw: str) -> Path:
+    """Expand '~' and make a user-supplied path absolute."""
+    return Path(os.path.expanduser(raw.strip())).resolve()
+
+
+def collect_input_files(raw_paths: list[str], recursive: bool = False) -> InputCollection:
+    """Turn file and folder paths into the list of supported files to upload."""
+    collection = InputCollection()
+    seen = set()
+
+    def add(path: Path) -> None:
+        key = os.path.normcase(str(path))
+        if key not in seen:
+            seen.add(key)
+            collection.files.append(path)
+
+    for raw in raw_paths:
+        text = raw.strip() if isinstance(raw, str) else ""
+        if not text:
+            collection.skipped.append({"path": raw, "reason": "empty path"})
+            continue
+        try:
+            path = resolve_user_path(text)
+            info = path.stat()
+        except FileNotFoundError:
+            collection.skipped.append({"path": text, "reason": "not found"})
+            continue
+        except (OSError, RuntimeError) as exc:
+            collection.skipped.append({"path": text, "reason": f"cannot be read: {exc}"})
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            found = _scan_folder(path, recursive)
+            collection.folders.append({"path": str(path), "files_found": len(found)})
+            for item in found:
+                add(item)
+        elif not stat.S_ISREG(info.st_mode):
+            collection.skipped.append({"path": str(path), "reason": "not a regular file"})
+        elif path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            collection.skipped.append({"path": str(path), "reason": unsupported_reason(path)})
+        else:
+            add(path)
+    return collection
+
+
+def resolve_input_file(raw: str) -> Path:
+    """The single file for ocr_process_file, or a ToolError saying what is wrong."""
+    collection = collect_input_files([raw])
+    if collection.folders:
+        raise ToolError(f"{raw} is a folder; use queue_add_files to OCR a folder.")
+    if collection.skipped:
+        item = collection.skipped[0]
+        raise ToolError(f"Cannot OCR {item['path']}: {item['reason']}.")
+    return collection.files[0]
+
+
+def _ocr_form(prompt_type: str, base_size: int, image_size: int, crop_mode: bool, pdf_page_range: str) -> dict:
+    form = {
+        "prompt_type": prompt_type,
+        "base_size": str(base_size),
+        "image_size": str(image_size),
+        "crop_mode": "true" if crop_mode else "false",
+    }
+    if pdf_page_range.strip():
+        form["pdf_page_range"] = pdf_page_range.strip()
+    return form
+
+
+def _upload_name_key(name) -> str:
+    # Multipart encoders may percent-encode quotes and backslashes in file names.
+    return str(name).replace("%22", '"').replace("\\\\", "\\")
+
+
+def match_added_files(sent: list[Path], returned: list) -> tuple[list[dict], list[Path]]:
+    """Pair the backend's added items with the uploaded paths, in order.
+
+    The backend adds files in upload order and skips the ones it rejects. When
+    everything was added the lists pair up one to one; otherwise a sent file
+    whose name does not match the next returned item was rejected.
+    """
+    returned = [item for item in returned if isinstance(item, dict)]
+    if len(returned) == len(sent):
+        pairs = list(zip(sent, returned))
+        return [{"id": item.get("id"), "filename": path.name, "path": str(path)} for path, item in pairs], []
+    added, rejected = [], []
+    index = 0
+    for path in sent:
+        if index < len(returned) and _upload_name_key(returned[index].get("filename")) == _upload_name_key(path.name):
+            added.append({"id": returned[index].get("id"), "filename": path.name, "path": str(path)})
+            index += 1
+        else:
+            rejected.append(path)
+    return added, rejected
+
+
+async def _upload_to_queue(
+    files: list[Path],
+    form: dict,
+    target: BackendTarget,
+    reporter: ProgressReporter,
+) -> dict:
+    """Add files to the backend queue in chunks; reports added, skipped and a stopping error."""
+    added, skipped = [], []
+    queue_length = None
+    error = None
+    for start in range(0, len(files), UPLOAD_CHUNK_SIZE):
+        chunk = files[start:start + UPLOAD_CHUNK_SIZE]
+        try:
+            payload, sent, unreadable = await _post_files("/queue/add", "files", chunk, form, target)
+        except BackendRequestError as exc:
+            if exc.status_code is not None and 400 <= exc.status_code < 500 and exc.status_code not in (401, 404, 409):
+                skipped.extend({"path": str(path), "reason": f"rejected by the backend: {exc}"} for path in chunk)
+                continue
+            if not added:
+                raise
+            error = str(exc)
+        except BackendUnavailableError as exc:
+            if not added:
+                raise
+            error = str(exc)
+        if error:
+            skipped.extend(
+                {"path": str(path), "reason": "not uploaded because the upload stopped early"}
+                for path in files[start:]
+            )
+            break
+        skipped.extend(unreadable)
+        if payload is None:
+            continue
+        chunk_added, rejected = match_added_files(sent, payload.get("files") or [])
+        added.extend(chunk_added)
+        skipped.extend(
+            {"path": str(path), "reason": "rejected by the backend (unsupported or unreadable file)"}
+            for path in rejected
+        )
+        queue_length = payload.get("queue_length", queue_length)
+        await reporter.send(f"Added {len(added)} of {len(files)} files to the queue")
+    return {"added": added, "skipped": skipped, "queue_length": queue_length, "error": error}
+
+
+# ---------------------------------------------------------------------------
+# Queue runs started by this server
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class QueueRun:
+    """One POST /queue/process started by this server, and how it ended."""
+
+    run_id: str
+    started_at: str
+    state: str = "running"  # running | completed | failed
+    http_status: int | None = None
+    response: dict | None = None
+    error: str | None = None
+    finished_at: str | None = None
+    task: asyncio.Task | None = field(default=None, repr=False)
+
+
+_last_queue_run: QueueRun | None = None
+_queue_run_tasks: set = set()
+
+
+async def _drive_queue_run(run: QueueRun, target: BackendTarget) -> None:
+    try:
+        payload = await _request("POST", "/queue/process", target=target, timeout=QUEUE_PROCESS_TIMEOUT)
+    except BackendRequestError as exc:
+        run.state, run.http_status, run.response, run.error = "failed", exc.status_code, exc.payload, str(exc)
+    except Exception as exc:  # noqa: BLE001 - kept for queue_wait_for_completion
+        run.state, run.error = "failed", str(exc) or exc.__class__.__name__
+    else:
+        run.state, run.http_status, run.response = "completed", 200, payload
+    finally:
+        run.finished_at = _now_iso()
+
+
+def _start_queue_run(target: BackendTarget) -> QueueRun:
+    global _last_queue_run
+    run = QueueRun(run_id=uuid.uuid4().hex[:12], started_at=_now_iso())
+    run.task = asyncio.get_running_loop().create_task(_drive_queue_run(run, target))
+    _queue_run_tasks.add(run.task)
+    run.task.add_done_callback(_queue_run_tasks.discard)
+    _last_queue_run = run
+    return run
+
+
+async def _wait_for_run(run: QueueRun, target: BackendTarget, deadline: float, reporter: ProgressReporter) -> None:
+    """Wait until run ends or the deadline passes, sending progress meanwhile."""
+    while run.state == "running":
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        if reporter.enabled:
+            await reporter.send_backend_progress(await _optional_progress(target))
+        await asyncio.wait({run.task}, timeout=min(POLL_SECONDS, remaining))
+
+
+def describe_queue_result(entry: dict) -> dict:
+    described = {key: entry.get(key) for key in ("id", "filename", "status") if key in entry}
+    if entry.get("error"):
+        described["error"] = entry.get("error")
+    output_dir = entry.get("output_dir")
+    if isinstance(output_dir, str) and output_dir:
+        described["output_dir"] = output_dir
+        result_file = find_result_file(Path(output_dir))
+        described["result_file"] = str(result_file) if result_file else None
+    return described
+
+
+def describe_queue_run(run: QueueRun | None) -> dict | None:
+    if run is None:
+        return None
+    described = {
+        "run_id": run.run_id,
+        "state": run.state,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+    }
+    if run.error:
+        described["error"] = run.error
+        described["http_status"] = run.http_status
+    response = run.response or {}
+    if run.state == "completed":
+        for key in ("queue_folder", "total", "completed", "failed", "canceled"):
+            described[key] = response.get(key)
+        described["results"] = [
+            describe_queue_result(entry) for entry in response.get("results") or [] if isinstance(entry, dict)
+        ]
+    return described
+
+
+def read_queue_result(output_dir: str | None, max_chars: int) -> dict:
+    """Text and settings of one queue item, read from its output folder."""
+    if not output_dir:
+        return {"text": None, "message": "The backend did not report an output folder for this file."}
+    folder = Path(output_dir)
+    details: dict[str, Any] = {"output_dir": str(folder)}
+    meta = _read_json_file(folder / "metadata.json") or {}
+    for key in ("page_count", "page_labels", "pdf_page_range"):
+        if key in meta:
+            details[key] = meta[key]
+    applied = {
+        name: meta[f"applied_{name}"]
+        for name in ("base_size", "image_size", "crop_mode")
+        if f"applied_{name}" in meta
+    }
+    if applied:
+        details["applied_settings"] = applied
+    result_file = find_result_file(folder)
+    details["result_file"] = str(result_file) if result_file else None
+    if result_file is None:
+        details["text"] = None
+        details["message"] = "The backend reported success but wrote no result file into the output folder."
+        return details
+    try:
+        text = result_file.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        details["text"] = None
+        details["message"] = f"Cannot read {result_file}: {exc}"
+        return details
+    details["text_chars"] = len(text)
+    details["inline_text_truncated"] = len(text) > max_chars
+    details["text"] = text[:max_chars]
+    return details
+
+
+# ---------------------------------------------------------------------------
+# Model readiness
+# ---------------------------------------------------------------------------
+
+
+async def _wait_for_model(target: BackendTarget, deadline: float, reporter: ProgressReporter) -> dict | None:
+    """Make sure the model is loaded. Returns /health once loaded, None at the deadline."""
+    health = await _request("GET", "/health", target=target)
+    if health.get("model_loaded"):
+        return health
+    await _request("POST", "/load_model", target=target)
+    await anyio.sleep(MODEL_LOAD_SETTLE_SECONDS)
+    while True:
+        health = await _request("GET", "/health", target=target)
+        if health.get("model_loaded"):
+            return health
+        progress = await _optional_progress(target)
+        await reporter.send_backend_progress(progress)
+        if progress.get("status") == "error" and not health.get("loading_in_progress"):
+            raise ToolError(f"Loading the OCR model failed: {progress.get('message') or 'no details'}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        await anyio.sleep(min(POLL_SECONDS, remaining))
+
+
+# ---------------------------------------------------------------------------
+# Results folders and retention
+# ---------------------------------------------------------------------------
+
+
+def _is_link_or_junction(info: os.stat_result) -> bool:
+    reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & reparse_point)
+
+
+def _clamp_int(value, fallback: int, low: int, high: int) -> int:
+    """parseInt-like clamping, matching lib/retention.js."""
+    if isinstance(value, bool):
+        return fallback
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return fallback
+        number = int(value)
+    elif isinstance(value, str):
+        match = re.match(r"\s*([+-]?\d+)", value)
+        if not match:
+            return fallback
+        number = int(match.group(1))
+    else:
+        return fallback
+    return max(low, min(high, number))
+
+
+def normalize_retention_policy(raw) -> dict:
+    """The app's normalizeRetentionPolicy (lib/retention.js) in Python."""
+    source = raw if isinstance(raw, dict) else {}
+    return {
+        "outputRetentionDays": _clamp_int(
+            source.get("outputRetentionDays"), DEFAULT_RETENTION_POLICY["outputRetentionDays"], 0, MAX_RETENTION_DAYS
+        ),
+        "maxQueueRuns": _clamp_int(
+            source.get("maxQueueRuns"), DEFAULT_RETENTION_POLICY["maxQueueRuns"], 0, MAX_QUEUE_RUNS
+        ),
+        "downloadCacheRetentionDays": _clamp_int(
+            source.get("downloadCacheRetentionDays"),
+            DEFAULT_RETENTION_POLICY["downloadCacheRetentionDays"],
+            0,
+            MAX_RETENTION_DAYS,
+        ),
+        "cleanupOnStartup": source.get("cleanupOnStartup")
+        if isinstance(source.get("cleanupOnStartup"), bool)
+        else DEFAULT_RETENTION_POLICY["cleanupOnStartup"],
+    }
+
+
+def retention_policy_path(environ=None) -> Path:
+    return user_data_dir(environ) / RETENTION_POLICY_FILE
+
+
+def read_retention_policy(path: Path) -> tuple[dict, dict]:
+    """(raw file contents, normalized policy); the app's defaults when there is no file."""
+    raw = _read_json_file(path)
+    if raw is None:
+        return {}, dict(DEFAULT_RETENTION_POLICY)
+    return raw, normalize_retention_policy(raw)
+
+
+def _limit(value: int) -> float:
+    return math.inf if value == 0 else value
+
+
+def policy_tightens(old: dict, new: dict) -> bool:
+    """True when new would remove more runs than old (0 means unlimited)."""
+    return _limit(new["outputRetentionDays"]) < _limit(old["outputRetentionDays"]) or _limit(
+        new["maxQueueRuns"]
+    ) < _limit(old["maxQueueRuns"])
+
+
+def write_retention_policy(path: Path, raw: dict, policy: dict) -> None:
+    """Atomically save policy, keeping keys this server does not know about."""
+    if not path.parent.is_dir():
+        raise ToolError(f"The app's settings folder {path.parent} does not exist; start the app once first.")
+    merged = dict(raw)
+    merged.update(policy)
+    fd, temp_path = tempfile.mkstemp(prefix=".retention-policy-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(merged, handle, indent=2)
+        os.replace(temp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(temp_path)
+        raise
+
+
+@dataclass
+class RunFolder:
+    name: str
+    path: Path
+    mtime: float
+
+
+def list_queue_runs(outputs_dir: Path) -> list[RunFolder]:
+    """queue_* run folders directly inside outputs_dir, newest first; links are skipped."""
+    runs = []
+    try:
+        with os.scandir(outputs_dir) as iterator:
+            entries = list(iterator)
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.startswith(QUEUE_RUN_PREFIX):
+            continue
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if _is_link_or_junction(info) or not stat.S_ISDIR(info.st_mode):
+            continue
+        runs.append(RunFolder(entry.name, Path(entry.path), info.st_mtime))
+    runs.sort(key=lambda run: run.mtime, reverse=True)
+    return runs
+
+
+def select_expired_runs(runs: list[RunFolder], policy: dict, now: float) -> list[RunFolder]:
+    """The runs lib/retention.js applyRetentionPolicy would remove; runs must be newest first."""
+    expired = []
+    days, max_runs = policy["outputRetentionDays"], policy["maxQueueRuns"]
+    for index, run in enumerate(runs):
+        too_old = days > 0 and run.mtime < now - days * DAY_SECONDS
+        beyond_limit = max_runs > 0 and index >= max_runs
+        if too_old or beyond_limit:
+            expired.append(run)
+    return expired
+
+
+def directory_size(path: Path) -> tuple[int, int]:
+    """(bytes, files) of the regular files below path; links are not followed."""
+    total = files = 0
+    pending = [path]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as iterator:
+                entries = list(iterator)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if _is_link_or_junction(info):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(Path(entry.path))
+            elif stat.S_ISREG(info.st_mode):
+                total += info.st_size
+                files += 1
+    return total, files
+
+
+def describe_run_folder(run: RunFolder, with_summary: bool = False) -> dict:
+    size, files = directory_size(run.path)
+    described = {
+        "name": run.name,
+        "path": str(run.path),
+        "modified": _iso_from_timestamp(run.mtime),
+        "size_bytes": size,
+        "size_human": human_bytes(size),
+        "files": files,
+    }
+    if with_summary:
+        summary = _read_json_file(run.path / "queue_summary.json")
+        if summary:
+            described["summary"] = {
+                key: summary.get(key) for key in ("processed_at", "total_files", "completed", "failed", "canceled")
+            }
+    return described
+
+
+def run_folder_problem(outputs_dir: Path, name: str) -> str | None:
+    """Why outputs_dir/name must not be deleted, or None when it is a real run folder."""
+    try:
+        info = os.lstat(outputs_dir / name)
+    except FileNotFoundError:
+        return "not found"
+    except OSError as exc:
+        return f"cannot be inspected: {exc}"
+    if _is_link_or_junction(info):
+        return "is a link; links are never followed or deleted"
+    if not stat.S_ISDIR(info.st_mode):
+        return "is not a folder"
+    return None
+
+
+def _same_path(first: Path, second: Path) -> bool:
+    return os.path.normcase(os.path.abspath(str(first))) == os.path.normcase(os.path.abspath(str(second)))
+
+
+def validate_run_folder_names(raw_names: list[str], outputs_dir: Path) -> tuple[list[str], list[dict]]:
+    """Accept queue_* names (or paths directly inside outputs_dir); reject everything else."""
+    names, rejected = [], []
+    for raw in raw_names:
+        text = raw.strip() if isinstance(raw, str) else ""
+        name = text
+        if "/" in text or "\\" in text:
+            candidate = Path(os.path.expanduser(text))
+            if not _same_path(candidate.parent, outputs_dir):
+                rejected.append({"name": raw, "reason": f"is not directly inside {outputs_dir}"})
+                continue
+            name = candidate.name
+        if not RUN_FOLDER_NAME_PATTERN.fullmatch(name):
+            rejected.append({"name": raw, "reason": f"only {QUEUE_RUN_PREFIX}* run folders can be deleted"})
+            continue
+        if name not in names:
+            names.append(name)
+    return names, rejected
+
+
+def plan_run_deletion(outputs_dir: Path, raw_names: list[str]) -> tuple[list[dict], list[dict]]:
+    """(folders that would be deleted, with sizes; rejected names with reasons)."""
+    names, rejected = validate_run_folder_names(raw_names, outputs_dir)
+    planned = []
+    for name in names:
+        problem = run_folder_problem(outputs_dir, name)
+        if problem:
+            rejected.append({"name": name, "reason": problem})
+            continue
+        run = RunFolder(name, outputs_dir / name, 0.0)
+        try:
+            run.mtime = os.lstat(run.path).st_mtime
+        except OSError:
+            rejected.append({"name": name, "reason": "not found"})
+            continue
+        planned.append(describe_run_folder(run))
+    return planned, rejected
+
+
+def delete_run_folders(outputs_dir: Path, names: list[str]) -> dict:
+    """Delete exactly the named run folders that are still real folders in outputs_dir."""
+    deleted, skipped, errors = [], [], []
+    for name in names:
+        problem = run_folder_problem(outputs_dir, name)
+        if problem:
+            skipped.append({"name": name, "reason": problem})
+            continue
+        path = outputs_dir / name
+        size, files = directory_size(path)
+        try:
+            # rmtree refuses a link at the top and never follows links inside.
+            shutil.rmtree(path)
+        except OSError as exc:
+            errors.append({"name": name, "error": str(exc)})
+            continue
+        deleted.append({"name": name, "size_bytes": size, "files": files})
+    freed = sum(item["size_bytes"] for item in deleted)
+    return {
+        "deleted": deleted,
+        "skipped": skipped,
+        "errors": errors,
+        "bytes_freed": freed,
+        "bytes_freed_human": human_bytes(freed),
+    }
+
+
+def _require_outputs_dir(target: BackendTarget) -> Path:
+    if target.outputs_dir is None:
+        if target.source == ENV_OVERRIDE_SOURCE:
+            raise ToolError(
+                "The app's data folder is unknown: with DEEPSEEK_OCR_URL/DEEPSEEK_OCR_API_TOKEN set, "
+                "also set DEEPSEEK_OCR_DATA_DIR to the app's data folder."
+            )
+        raise ToolError(
+            f"The discovery file {target.discovery_file} does not name the app's data folder; update the app."
+        )
+    return target.outputs_dir
+
+
+def _effective_policy(older_than_days: int | None, keep_latest: int | None) -> tuple[dict, str]:
+    _, policy = read_retention_policy(retention_policy_path())
+    source = "the app's retention policy"
+    if older_than_days is not None or keep_latest is not None:
+        policy = dict(policy)
+        source = "the values passed to this tool"
+        if older_than_days is not None:
+            policy["outputRetentionDays"] = older_than_days
+        if keep_latest is not None:
+            policy["maxQueueRuns"] = keep_latest
+    return policy, source
+
+
+def build_cleanup_preview(outputs_dir: Path, policy: dict, source: str, now: float) -> dict:
+    runs = list_queue_runs(outputs_dir)
+    candidates = [describe_run_folder(run) for run in select_expired_runs(runs, policy, now)]
+    candidate_bytes = sum(item["size_bytes"] for item in candidates)
+    preview = {
+        "outputs_dir": str(outputs_dir),
+        "criteria": {
+            "older_than_days": policy["outputRetentionDays"],
+            "keep_latest": policy["maxQueueRuns"],
+            "source": source,
+            "note": "0 means unlimited",
+        },
+        "total_runs": len(runs),
+        "candidates": candidates,
+        "candidate_count": len(candidates),
+        "candidate_bytes": candidate_bytes,
+        "candidate_size_human": human_bytes(candidate_bytes),
+        "deleted": [],
+    }
+    if policy["outputRetentionDays"] == 0 and policy["maxQueueRuns"] == 0:
+        preview["message"] = (
+            "Nothing is proposed: retention is unlimited. Pass older_than_days or keep_latest to "
+            "preview a cleanup. Nothing was deleted."
+        )
+    elif candidates:
+        preview["message"] = (
+            "Nothing was deleted. Show this exact list (names, dates, sizes) to the user; only after they "
+            "confirm, call retention_cleanup_run with run_folders set to the names they approved and confirm=true."
+        )
+    else:
+        preview["message"] = "No run folder matches these criteria. Nothing was deleted."
+    return preview
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics export
+# ---------------------------------------------------------------------------
+
+
+def downloads_dir() -> Path:
+    return Path.home() / "Downloads"
+
+
+def default_export_name() -> str:
+    return f"deepseek-ocr-diagnostics-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+
+
+def resolve_export_destination(
+    raw: str,
+    overwrite: bool,
+    allowed_roots: list[Path],
+    creatable_roots: tuple[Path, ...] = (),
+) -> Path:
+    """Where diagnostics_export may write raw, or a ToolError.
+
+    Only .json files inside an allowed folder (the user's Downloads folder or
+    the app's diagnostics folder) qualify; '~' is expanded, relative paths are
+    refused, no folder is created except a missing creatable root (the app's
+    diagnostics folder), and an existing file is replaced only with
+    overwrite=true and never through a link.
+    """
+    allowed_text = ", ".join(str(root) for root in allowed_roots)
+    text = raw.strip()
+    expanded = os.path.expanduser(text)
+    if expanded.startswith("~"):
+        raise ToolError(f"Cannot expand {text!r}; use an absolute path inside one of: {allowed_text}.")
+    candidate = Path(expanded)
+    if not candidate.is_absolute():
+        raise ToolError(f"output_path must be absolute or start with '~/'; allowed folders: {allowed_text}.")
+
+    for root in creatable_roots:
+        if _same_path(candidate, root) or _same_path(candidate.parent, root):
+            if root.parent.is_dir() and not os.path.lexists(root):
+                root.mkdir()
+
+    if candidate.is_dir():
+        candidate = candidate / default_export_name()
+    name = candidate.name
+    if name.startswith(".") or not name.lower().endswith(".json"):
+        raise ToolError(f"The file name {name!r} must end in .json and must not start with '.'.")
+    try:
+        parent = candidate.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise ToolError(f"The folder {candidate.parent} does not exist; allowed folders: {allowed_text}.") from None
+    roots = []
+    for root in allowed_roots:
+        with contextlib.suppress(OSError, RuntimeError):
+            roots.append(root.resolve(strict=True))
+    if not any(parent == root or root in parent.parents for root in roots):
+        raise ToolError(f"Diagnostics can only be saved inside: {allowed_text}. {candidate} is outside them.")
+
+    destination = parent / name
+    try:
+        info = os.lstat(destination)
+    except FileNotFoundError:
+        return destination
+    if not overwrite:
+        raise ToolError(f"{destination} already exists; pass overwrite=true to replace it, or choose another name.")
+    if not stat.S_ISREG(info.st_mode):
+        raise ToolError(f"{destination} is not a regular file (links are never followed); choose another name.")
+    return destination
+
+
+def write_export(destination: Path, data: bytes, overwrite: bool) -> None:
+    if overwrite and os.path.lexists(destination):
+        fd, temp_path = tempfile.mkstemp(prefix=".diagnostics-", suffix=".tmp", dir=destination.parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(temp_path, destination)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(temp_path)
+            raise
+        return
+    try:
+        with open(destination, "xb") as handle:
+            handle.write(data)
+    except FileExistsError:
+        raise ToolError(f"{destination} already exists; pass overwrite=true to replace it.") from None
+
+
+def _package_version(name: str) -> str | None:
+    try:
+        return importlib_metadata.version(name)
+    except importlib_metadata.PackageNotFoundError:
+        return None
+
+
+def strip_document_text(backend_diagnostics: dict) -> dict:
+    """Drop OCR'd document text (the live token stream) from a diagnostics payload."""
+    cleaned = dict(backend_diagnostics)
+    progress = cleaned.get("progress")
+    if isinstance(progress, dict) and progress.get("raw_token_stream"):
+        progress = dict(progress)
+        removed = len(str(progress["raw_token_stream"]))
+        progress["raw_token_stream"] = f"<removed: {removed} characters of document text>"
+        cleaned["progress"] = progress
+    return cleaned
+
+
+def _app_diagnostics_dir(target: BackendTarget) -> Path | None:
+    return target.data_dir / DIAGNOSTICS_DIR_NAME if target.data_dir is not None else None
+
+
+# ---------------------------------------------------------------------------
+# TOOLS
+# ---------------------------------------------------------------------------
+
+FilePathArg = Annotated[str, Field(description="Path of the image or PDF (absolute, or starting with ~/).")]
+PromptTypeArg = Annotated[
+    PromptType,
+    Field(description="document (markdown with layout), ocr (plain text), free (no layout), figure, describe."),
+]
+BaseSizeArg = Annotated[
+    int,
+    Field(ge=512, le=1280, description="Global view size in px. DeepSeek-OCR-2 uses 1024; others are adapted."),
+]
+ImageSizeArg = Annotated[
+    int,
+    Field(ge=512, le=1280, description="Crop tile size in px. DeepSeek-OCR-2 uses 768; others are adapted."),
+]
+CropModeArg = Annotated[bool, Field(description="Tile the page into crops (more detail, slower).")]
+PageRangeArg = Annotated[str, Field(max_length=200, description="PDF pages, e.g. '1-3,5'. Empty: all pages.")]
+
+
+@mcp.tool(annotations=_annotations("OCR one file"))
+async def ocr_process_file(
+    file_path: FilePathArg,
+    prompt_type: PromptTypeArg = "document",
+    base_size: BaseSizeArg = DEFAULT_BASE_SIZE,
+    image_size: ImageSizeArg = DEFAULT_IMAGE_SIZE,
+    crop_mode: CropModeArg = True,
+    pdf_page_range: PageRangeArg = "",
+    timeout_seconds: Annotated[
+        int, Field(ge=10, le=7200, description="How long to wait, model loading included.")
+    ] = 600,
+    max_chars: Annotated[
+        int, Field(ge=100, le=1_000_000, description="Most characters of a saved (PDF) result returned inline.")
+    ] = DEFAULT_MAX_CHARS,
+    include_raw_tokens: Annotated[
+        bool, Field(description="Images only: also return the model's raw grounding tokens.")
+    ] = False,
+    ctx: Context | None = None,
+) -> dict:
+    """OCR a single image or PDF with the running app and return its text.
+
+    Loads the model first when needed (the first load downloads several GB).
+    Images are OCR'd directly. PDFs go through the app's queue so the result is
+    saved in the outputs folder; if a PDF takes longer than timeout_seconds the
+    call returns status 'running' and queue_wait_for_completion finishes the wait.
+    Fails when the app is busy with another job. For several files use the queue tools.
+    """
+    path = await anyio.to_thread.run_sync(resolve_input_file, file_path)
+    deadline = time.monotonic() + timeout_seconds
+    reporter = ProgressReporter(ctx)
+    target = resolve_backend_target()
+
+    queue_state = await _request("GET", "/queue/status", target=target)
+    progress = await _optional_progress(target)
+    if queue_state.get("is_processing") or progress.get("status") == "processing":
+        raise ToolError(
+            "The app is busy with another OCR job. Wait for it (queue_wait_for_completion) or add this file "
+            "with queue_add_files."
+        )
+    is_pdf = path.suffix.lower() == ".pdf"
+    pending = int(queue_state.get("pending") or 0)
+    if is_pdf and pending:
+        raise ToolError(
+            f"{pending} file(s) are already waiting in the app's queue. PDFs are processed through the queue, "
+            "which would process those too; use queue_add_files and queue_start_processing instead."
+        )
+
+    health = await _wait_for_model(target, deadline, reporter)
+    if health is None:
+        return {
+            "status": "model_loading",
+            "file": str(path),
+            "message": "The OCR model is still loading (the first load downloads several GB). Call "
+            "model_load with wait_seconds, then retry.",
+            "progress": summarize_progress(await _optional_progress(target)),
+        }
+
+    form = _ocr_form(prompt_type, base_size, image_size, crop_mode, pdf_page_range)
+    common = {
+        "file": str(path),
+        "prompt_type": prompt_type,
+        "runtime_backend": health.get("runtime_backend"),
+        "requested_settings": {"base_size": base_size, "image_size": image_size, "crop_mode": crop_mode},
+    }
+    if is_pdf:
+        return await _ocr_pdf_through_queue(path, form, common, target, deadline, reporter, max_chars)
+    return await _ocr_image(path, form, common, target, deadline, reporter, include_raw_tokens)
+
+
+async def _ocr_image(path, form, common, target, deadline, reporter, include_raw_tokens) -> dict:
+    remaining = max(1.0, deadline - time.monotonic())
+    timeout = httpx.Timeout(connect=5.0, read=remaining, write=300.0, pool=5.0)
+    # A plain task, not a task group: a task group would wrap the request's
+    # errors in an ExceptionGroup and hide their message from the client.
+    progress_task = asyncio.get_running_loop().create_task(_report_until_cancelled(target, reporter))
+    try:
+        payload, _, unreadable = await _post_files("/ocr", "image", [path], form, target, timeout)
+    except BackendTimeoutError:
+        raise ToolError(
+            f"OCR of {path.name} did not finish within the time limit. The result of a single image "
+            "cannot be fetched later; retry with a larger timeout_seconds."
+        ) from None
+    finally:
+        progress_task.cancel()
+    if payload is None:
+        raise ToolError(f"Cannot OCR {path}: {unreadable[0]['reason']}.")
+    text = payload.get("result") or ""
+    result = {"status": "completed", "input_type": "image", **common}
+    result["prompt_type"] = payload.get("prompt_type") or common["prompt_type"]
+    for key in ("applied_settings", "warnings", "truncated"):
+        if key in payload:
+            result[key] = payload[key]
+    result["text_chars"] = len(text)
+    result["text"] = text
+    if include_raw_tokens:
+        result["raw_tokens"] = payload.get("raw_tokens")
+    return result
+
+
+async def _ocr_pdf_through_queue(path, form, common, target, deadline, reporter, max_chars) -> dict:
+    upload = await _upload_to_queue([path], form, target, reporter)
+    if not upload["added"]:
+        reason = upload["skipped"][0]["reason"] if upload["skipped"] else "no details"
+        raise ToolError(f"The app did not accept {path.name}: {reason}")
+    item_id = upload["added"][0]["id"]
+    run = _start_queue_run(target)
+    await _wait_for_run(run, target, deadline, reporter)
+    result = {"input_type": "pdf", **common, "queue_item_id": item_id, "run_id": run.run_id}
+    if run.state == "running":
+        result.update(
+            status="running",
+            message="Still processing; the result will be saved in the app's outputs folder. Call "
+            "queue_wait_for_completion (again while it returns status 'timeout'); it lists the result file.",
+        )
+        return result
+    if run.state == "failed":
+        raise ToolError(
+            f"Queue processing failed: {run.error} The file may still be waiting in the queue as item {item_id} "
+            "(see queue_status)."
+        )
+    response = run.response or {}
+    entry = next(
+        (item for item in response.get("results") or [] if isinstance(item, dict) and item.get("id") == item_id),
+        None,
+    )
+    result["queue_folder"] = response.get("queue_folder")
+    if entry is None:
+        if response.get("canceled"):
+            result.update(status="canceled", message="The queue run was canceled before this file finished.")
+            return result
+        raise ToolError("The queue run ended without a result for this file.")
+    if entry.get("status") == "failed":
+        raise ToolError(f"OCR of {path.name} failed: {entry.get('error') or 'no details'}")
+    details = await anyio.to_thread.run_sync(read_queue_result, entry.get("output_dir"), max_chars)
+    result.update(status="completed", **details)
+    return result
+
+
+@mcp.tool(annotations=_annotations("Add files to the queue"))
+async def queue_add_files(
+    file_paths: Annotated[
+        list[str],
+        Field(min_length=1, description="Image/PDF files and/or folders (absolute, or starting with ~/)."),
+    ],
+    prompt_type: PromptTypeArg = "document",
+    base_size: BaseSizeArg = DEFAULT_BASE_SIZE,
+    image_size: ImageSizeArg = DEFAULT_IMAGE_SIZE,
+    crop_mode: CropModeArg = True,
+    pdf_page_range: PageRangeArg = "",
+    recursive: Annotated[bool, Field(description="Also add files from subfolders of the given folders.")] = False,
+    max_files: Annotated[
+        int, Field(ge=1, le=MAX_FILES_LIMIT, description="Refuse to add more files than this in one call.")
+    ] = DEFAULT_MAX_FILES,
+    ctx: Context | None = None,
+) -> dict:
+    """Add images and PDFs (or whole folders) to the app's OCR queue.
+
+    Supported: .png .jpg .jpeg .gif .bmp .webp .pdf (not TIFF). Folders add their
+    supported files (hidden files and links are ignored). Every file that is not
+    added is listed in 'skipped' with the reason. Start the run with queue_start_processing.
+    """
+    collection = await anyio.to_thread.run_sync(collect_input_files, file_paths, recursive)
+    if not collection.files:
+        details = "; ".join(f"{item['path']}: {item['reason']}" for item in collection.skipped[:20])
+        raise ToolError(f"No supported image or PDF files to add. {details}".strip())
+    if len(collection.files) > max_files:
+        raise ToolError(
+            f"Found {len(collection.files)} files, more than max_files={max_files}. "
+            "Choose fewer files or raise max_files."
+        )
+    target = resolve_backend_target()
+    queue_state = await _request("GET", "/queue/status", target=target)
+    form = _ocr_form(prompt_type, base_size, image_size, crop_mode, pdf_page_range)
+    upload = await _upload_to_queue(collection.files, form, target, ProgressReporter(ctx))
+    skipped = collection.skipped + upload["skipped"]
+    if not upload["added"]:
+        details = "; ".join(f"{item['path']}: {item['reason']}" for item in skipped[:20])
+        raise ToolError(f"No file was added to the queue. {details}".strip())
+    result = {
+        "status": "partial" if upload["error"] else "success",
+        "added": len(upload["added"]),
+        "files": upload["added"],
+        "skipped": skipped,
+        "queue_length": upload["queue_length"],
+    }
+    if collection.folders:
+        result["folders"] = collection.folders
+    if upload["error"]:
+        result["error"] = upload["error"]
+    if queue_state.get("is_processing"):
+        result["note"] = "The queue is processing another run; these files wait for the next queue_start_processing."
+    return result
+
+
+@mcp.tool(annotations=_annotations("Start the queue"))
+async def queue_start_processing() -> dict:
+    """Start OCR of every pending queue item and return at once.
+
+    Follow up with queue_wait_for_completion, which reports the outcome, the
+    output folder and the result files. Fails when the queue is already
+    processing or nothing is pending.
+    """
+    target = resolve_backend_target()
+    queue_state = await _request("GET", "/queue/status", target=target)
+    if queue_state.get("is_processing"):
+        raise ToolError("The queue is already processing; use queue_wait_for_completion to follow it.")
+    pending = int(queue_state.get("pending") or 0)
+    if not pending:
+        raise ToolError("No pending items in the queue; add files with queue_add_files first.")
+    run = _start_queue_run(target)
+    # A refusal (for example another start that won the race) comes back at once.
+    await asyncio.wait({run.task}, timeout=QUEUE_START_GRACE_SECONDS)
+    if run.state == "failed":
+        raise ToolError(f"The queue could not be started: {run.error}")
+    if run.state == "completed":
+        return {"status": "completed", "run": await anyio.to_thread.run_sync(describe_queue_run, run)}
+    return {
+        "status": "started",
+        "run_id": run.run_id,
+        "pending": pending,
+        "message": "Queue processing started (the model loads first if needed). Call queue_wait_for_completion.",
+    }
+
+
+@mcp.tool(annotations=_annotations("Wait for the queue", read_only=True))
+async def queue_wait_for_completion(
+    timeout_seconds: Annotated[
+        int,
+        Field(ge=1, le=7200, description="Longest wait. Keep it below your client's tool timeout (Codex: 60 s)."),
+    ] = 600,
+    poll_interval: Annotated[int, Field(ge=1, le=60, description="Seconds between status checks.")] = 2,
+    ctx: Context | None = None,
+) -> dict:
+    """Wait until the queue stops processing, then report the outcome.
+
+    Returns status 'timeout' (with progress) when the limit passes first; the
+    queue keeps running, so call this again. The result of the last run this
+    server started lists its output folder and each file's result file.
+    """
+    reporter = ProgressReporter(ctx)
+    target = resolve_backend_target()
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        queue_state = await _request("GET", "/queue/status", target=target)
+        progress = await _optional_progress(target)
+        await reporter.send_backend_progress(progress)
+        run = _last_queue_run
+        run_active = run is not None and run.state == "running"
+        if not queue_state.get("is_processing") and not run_active:
+            return await _completion_result(queue_state, progress, run)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {
+                "status": "timeout",
+                "still_processing": True,
+                "message": f"The queue is still processing after {timeout_seconds} s; "
+                "call queue_wait_for_completion again.",
+                "progress": summarize_progress(progress),
+                "queue_summary": summarize_queue(queue_state),
+            }
+        await anyio.sleep(min(poll_interval, remaining))
+
+
+async def _completion_result(queue_state: dict, progress: dict, run: QueueRun | None) -> dict:
+    described = await anyio.to_thread.run_sync(describe_queue_run, run)
+    status = "completed"
+    if run is not None and run.state == "failed":
+        status = "failed"
+    elif run is not None and (run.response or {}).get("canceled"):
+        status = "canceled"
+    result = {
+        "status": status,
+        "queue_summary": summarize_queue(queue_state),
+        "final_progress": summarize_progress(progress),
+        "last_mcp_run": described,
+    }
+    queue_folder = (described or {}).get("queue_folder") or queue_state.get("queue_folder")
+    if queue_folder:
+        result["queue_folder"] = queue_folder
+    if run is None:
+        result["message"] = "This server has not started a queue run; the summary describes the app's queue."
+    elif run.state == "failed":
+        result["message"] = f"The last queue run started here failed: {run.error}"
+    return result
+
+
+@mcp.tool(annotations=_annotations("Queue status", read_only=True))
+async def queue_status() -> dict:
+    """The app's queue with every item, plus the last run this server started."""
+    status = await _request("GET", "/queue/status")
+    status["last_mcp_run"] = await anyio.to_thread.run_sync(describe_queue_run, _last_queue_run)
+    return status
+
+
+@mcp.tool(annotations=_annotations("Pause the queue", idempotent=True))
+async def queue_pause() -> dict:
+    """Pause the running queue after the current page."""
+    return await _request("POST", "/queue/pause")
+
+
+@mcp.tool(annotations=_annotations("Resume the queue", idempotent=True))
+async def queue_resume() -> dict:
+    """Resume a paused queue."""
+    return await _request("POST", "/queue/resume")
+
+
+@mcp.tool(annotations=_annotations("Cancel the queue run", idempotent=True))
+async def queue_cancel() -> dict:
+    """Stop the running queue; unfinished items go back to pending (no results are deleted)."""
+    return await _request("POST", "/queue/cancel")
+
+
+@mcp.tool(annotations=_annotations("Retry failed items", idempotent=True))
+async def queue_retry_failed() -> dict:
+    """Mark every failed queue item as pending again; start them with queue_start_processing."""
+    return await _request("POST", "/queue/retry_failed")
+
+
+@mcp.tool(annotations=_annotations("Clear the queue", destructive=True, idempotent=True))
+async def queue_clear() -> dict:
+    """Remove every item from the queue list (saved results in the outputs folder are kept)."""
+    return await _request("POST", "/queue/clear")
+
+
+@mcp.tool(annotations=_annotations("Remove a queue item", destructive=True, idempotent=True))
+async def queue_remove_item(
+    item_id: Annotated[int, Field(ge=0, description="Queue item id, from queue_add_files or queue_status.")],
+) -> dict:
+    """Remove one item from the queue list (saved results are kept)."""
+    return await _request("DELETE", f"/queue/remove/{item_id}")
+
+
+@mcp.tool(annotations=_annotations("Load the OCR model", idempotent=True, open_world=True))
+async def model_load(
+    wait_seconds: Annotated[
+        int, Field(ge=0, le=7200, description="0: start loading and return; otherwise wait up to this long.")
+    ] = 0,
+    ctx: Context | None = None,
+) -> dict:
+    """Load the OCR model in the app (the first load downloads several GB from Hugging Face).
+
+    Returns status 'loaded' or 'loading'; call again with wait_seconds to keep waiting.
+    """
+    target = resolve_backend_target()
+    health = await _request("GET", "/health", target=target)
+    if health.get("model_loaded"):
+        return {"status": "loaded", "runtime_backend": health.get("runtime_backend"), "message": "The model is loaded."}
+    if wait_seconds <= 0:
+        await _request("POST", "/load_model", target=target)
+        return {
+            "status": "loading",
+            "message": "Model loading started. Call model_load with wait_seconds, or backend_status, to follow it.",
+        }
+    health = await _wait_for_model(target, time.monotonic() + wait_seconds, ProgressReporter(ctx))
+    if health is None:
+        return {
+            "status": "loading",
+            "message": f"Still loading after {wait_seconds} s; call model_load again to keep waiting.",
+            "progress": summarize_progress(await _optional_progress(target)),
+        }
+    return {"status": "loaded", "runtime_backend": health.get("runtime_backend"), "message": "The model is loaded."}
+
+
+@mcp.tool(annotations=_annotations("App and backend status", read_only=True))
+async def backend_status() -> dict:
+    """Whether the app is running, model and device state, progress and queue counts.
+
+    Never fails because the app is down: it then reports backend_reachable false and why.
+    """
+    try:
+        target = resolve_backend_target()
+        health = await _request("GET", "/health", target=target)
+    except ToolError as exc:
+        return {"backend_reachable": False, "error": str(exc), "discovery_file": str(discovery_file_path())}
+    status = {
+        "backend_reachable": True,
+        "url": target.url,
+        "connection_source": target.source,
+        "app_version": health.get("app_version"),
+        "instance": health.get("instance"),
+    }
+    if target.instance is not None:
+        status["instance_matches_discovery_file"] = health.get("instance") == target.instance
+    for key in (
+        "model_loaded",
+        "loading_in_progress",
+        "runtime_backend",
+        "device_state",
+        "preferred_device",
+        "gpu_available",
+    ):
+        status[key] = health.get(key)
+    status["progress"] = summarize_progress(await _optional_progress(target))
+    try:
+        status["queue"] = summarize_queue(await _request("GET", "/queue/status", target=target))
+    except ToolError as exc:
+        status["queue"] = {"error": str(exc)}
+    status["data_dir"] = str(target.data_dir) if target.data_dir else None
+    status["outputs_dir"] = str(target.outputs_dir) if target.outputs_dir else None
+    status["last_mcp_run"] = await anyio.to_thread.run_sync(describe_queue_run, _last_queue_run)
+    return status
+
+
+@mcp.tool(annotations=_annotations("List saved queue results", read_only=True))
+async def outputs_list_runs(
+    limit: Annotated[int, Field(ge=1, le=1000, description="Most run folders to list, newest first.")] = 50,
+) -> dict:
+    """List the queue run folders (queue_*) in the app's outputs folder, newest first, with sizes."""
+    outputs_dir = _require_outputs_dir(resolve_backend_target())
+
+    def build() -> dict:
+        runs = list_queue_runs(outputs_dir)
+        return {
+            "outputs_dir": str(outputs_dir),
+            "total_runs": len(runs),
+            "runs": [describe_run_folder(run, with_summary=True) for run in runs[:limit]],
+        }
+
+    return await anyio.to_thread.run_sync(build)
+
+
+RetentionDaysArg = Annotated[
+    int | None, Field(ge=0, le=MAX_RETENTION_DAYS, description="Runs older than this many days; 0 = no age limit.")
+]
+KeepLatestArg = Annotated[
+    int | None, Field(ge=0, le=MAX_QUEUE_RUNS, description="Keep this many newest runs; 0 = no count limit.")
+]
+
+
+@mcp.tool(annotations=_annotations("Preview a results cleanup", read_only=True))
+async def retention_cleanup_preview(
+    older_than_days: RetentionDaysArg = None,
+    keep_latest: KeepLatestArg = None,
+) -> dict:
+    """List the queue run folders a cleanup would delete. Deletes nothing.
+
+    Uses the app's retention policy unless older_than_days or keep_latest are
+    given (they are not saved). Show the user the exact list before calling
+    retention_cleanup_run.
+    """
+    outputs_dir = _require_outputs_dir(resolve_backend_target())
+    policy, source = _effective_policy(older_than_days, keep_latest)
+    return await anyio.to_thread.run_sync(build_cleanup_preview, outputs_dir, policy, source, time.time())
+
+
+@mcp.tool(annotations=_annotations("Delete confirmed result folders", destructive=True, idempotent=True))
+async def retention_cleanup_run(
+    run_folders: Annotated[
+        list[str] | None,
+        Field(description="Exact queue_* folder names the user approved (from retention_cleanup_preview)."),
+    ] = None,
+    confirm: Annotated[bool, Field(description="true only after the user confirmed this exact list.")] = False,
+) -> dict:
+    """Delete OCR result folders, but only the named ones and only with confirm=true.
+
+    Without run_folders it deletes nothing and returns the preview. With
+    run_folders but without confirm=true it deletes nothing and returns what
+    would be deleted. Only queue_* folders directly inside the app's outputs
+    folder are deleted; links are never followed. Refused while the queue runs.
+    """
+    target = resolve_backend_target()
+    outputs_dir = _require_outputs_dir(target)
+    if not run_folders:
+        policy, source = _effective_policy(None, None)
+        preview = await anyio.to_thread.run_sync(build_cleanup_preview, outputs_dir, policy, source, time.time())
+        preview["status"] = "preview"
+        return preview
+
+    planned, rejected = await anyio.to_thread.run_sync(plan_run_deletion, outputs_dir, run_folders)
+    if not confirm:
+        return {
+            "status": "confirmation_required",
+            "deleted": [],
+            "would_delete": planned,
+            "rejected": rejected,
+            "message": "Nothing was deleted. Show this list to the user and repeat the call with confirm=true "
+            "only after they agree.",
+        }
+    if not planned:
+        return {
+            "status": "nothing_deleted",
+            "deleted": [],
+            "rejected": rejected,
+            "message": "None of the named folders can be deleted.",
+        }
+
+    try:
+        queue_state = await _request("GET", "/queue/status", target=target)
+    except BackendUnavailableError:
+        queue_state = {}  # The app is not running, so nothing is writing results.
+    if queue_state.get("is_processing"):
+        raise ToolError("The queue is processing and writing results; wait until it finishes, then try again.")
+
+    report = await anyio.to_thread.run_sync(delete_run_folders, outputs_dir, [item["name"] for item in planned])
+    report["rejected"] = rejected
+    report["status"] = "deleted" if not report["errors"] and not report["skipped"] else "partial"
+    return report
+
+
+@mcp.tool(annotations=_annotations("Update the retention policy", idempotent=True))
+async def retention_policy_update(
+    output_retention_days: RetentionDaysArg = None,
+    max_queue_runs: KeepLatestArg = None,
+    cleanup_on_startup: Annotated[
+        bool | None, Field(description="Only false is accepted: startup cleanup can be turned on only in the app.")
+    ] = None,
+) -> dict:
+    """Change the app's retention limits used to propose cleanups (0 = unlimited).
+
+    Nothing is deleted by this tool. Startup cleanup can be turned off here but
+    turned on only in the app, where the user sees what it would delete. While
+    startup cleanup is on, stricter limits are refused.
+    """
+    if cleanup_on_startup is True:
+        raise ToolError(
+            "Startup cleanup can only be turned on in the app (Settings), which shows what it would delete and "
+            "asks for confirmation."
+        )
+    path = retention_policy_path()
+    raw, current = read_retention_policy(path)
+    updated = dict(current)
+    if output_retention_days is not None:
+        updated["outputRetentionDays"] = output_retention_days
+    if max_queue_runs is not None:
+        updated["maxQueueRuns"] = max_queue_runs
+    if cleanup_on_startup is False:
+        updated["cleanupOnStartup"] = False
+    updated = normalize_retention_policy(updated)
+    if updated["cleanupOnStartup"] and policy_tightens(current, updated):
+        raise ToolError(
+            "Startup cleanup is on in the app, so a stricter limit would delete more results at the next start "
+            "without showing them. Change the limits in the app, or pass cleanup_on_startup=false as well."
+        )
+    await anyio.to_thread.run_sync(write_retention_policy, path, raw, updated)
+    return {
+        "status": "success",
+        "policy": updated,
+        "policy_file": str(path),
+        "message": "Saved. Nothing was deleted; the limits only define what retention_cleanup_preview proposes "
+        "(and what startup cleanup removes if the user turned it on in the app). An open Settings panel shows "
+        "the new values after it is reopened.",
+    }
+
+
+@mcp.tool(annotations=_annotations("Export diagnostics", destructive=True))
+async def diagnostics_export(
+    output_path: Annotated[
+        str,
+        Field(
+            description="Empty: return the diagnostics inline. Otherwise a .json file or folder inside "
+            "~/Downloads or the app's diagnostics folder."
+        ),
+    ] = "",
+    overwrite: Annotated[bool, Field(description="Replace an existing .json file at output_path.")] = False,
+) -> dict:
+    """Collect diagnostics (backend runtime, model, cache, queue, logs; no document text).
+
+    Returned inline by default. When saved, only .json files inside the user's
+    Downloads folder or <data dir>/diagnostics are allowed, and an existing file
+    is replaced only with overwrite=true.
+    """
+    target = resolve_backend_target()
+    backend_diagnostics = strip_document_text(await _request("GET", "/diagnostics", target=target))
+    _, policy = read_retention_policy(retention_policy_path())
+    bundle = {
+        "backend": backend_diagnostics,
+        "mcp_server": {
+            "backend_url": target.url,
+            "connection_source": target.source,
+            "data_dir": str(target.data_dir) if target.data_dir else None,
+            "outputs_dir": str(target.outputs_dir) if target.outputs_dir else None,
+            "platform": platform.platform(),
+            "python_version": platform.python_version(),
+            "mcp_version": _package_version("mcp"),
+            "httpx_version": _package_version("httpx"),
+        },
+        "retention_policy": policy,
+        "timestamp": _now_iso(),
+    }
+    if not output_path.strip():
+        return bundle
+    app_diagnostics_dir = _app_diagnostics_dir(target)
+    creatable = (app_diagnostics_dir,) if app_diagnostics_dir else ()
+    destination = await anyio.to_thread.run_sync(
+        resolve_export_destination, output_path, overwrite, [downloads_dir(), *creatable], creatable
+    )
+    data = json.dumps(bundle, indent=2, ensure_ascii=False).encode("utf-8")
+    await anyio.to_thread.run_sync(write_export, destination, data, overwrite)
+    return {"status": "saved", "saved_to": str(destination), "bytes": len(data)}
+
+
+# ---------------------------------------------------------------------------
+# RESOURCES — read-only data
+# ---------------------------------------------------------------------------
+
+
+@mcp.resource("deepseek-ocr://health")
+async def get_health() -> str:
+    """Backend health: model state, runtime and device."""
+    return json.dumps(await _request("GET", "/health"), indent=2)
+
+
+@mcp.resource("deepseek-ocr://progress")
+async def get_progress() -> str:
+    """Current operation progress (model loading, OCR, queue)."""
+    return json.dumps(summarize_progress(await _request("GET", "/progress")), indent=2)
+
+
+@mcp.resource("deepseek-ocr://model-info")
+async def get_model_info() -> str:
+    """Model name, cache folder, runtime and device."""
+    return json.dumps(await _request("GET", "/model_info"), indent=2)
+
+
+@mcp.resource("deepseek-ocr://queue/status")
+async def get_queue_status() -> str:
+    """The queue with every item and its state."""
+    return json.dumps(await _request("GET", "/queue/status"), indent=2)
+
+
+@mcp.resource("deepseek-ocr://diagnostics")
+async def get_diagnostics() -> str:
+    """Runtime diagnostics snapshot from the backend (no document text)."""
+    return json.dumps(strip_document_text(await _request("GET", "/diagnostics")), indent=2)
+
+
+@mcp.resource("deepseek-ocr://retention-policy")
+async def get_retention_policy() -> str:
+    """The app's retention policy (0 = unlimited) and where it is stored."""
+    path = retention_policy_path()
+    _, policy = read_retention_policy(path)
+    return json.dumps({"policy": policy, "policy_file": str(path), "exists": path.is_file()}, indent=2)
+
+
+@mcp.resource("deepseek-ocr://preflight")
+async def get_preflight() -> str:
+    """Setup report: platform, discovery file, data folder, free disk space, backend and model state."""
+    discovery_file = discovery_file_path()
+    report: dict[str, Any] = {
+        "platform": platform.system(),
+        "architecture": platform.machine(),
+        "supported_platforms": SUPPORTED_PLATFORMS,
+        "discovery_file": str(discovery_file),
+        "discovery_file_exists": discovery_file.is_file(),
+    }
+    try:
+        target = resolve_backend_target()
+    except ToolError as exc:
+        report["backend_reachable"] = False
+        report["error"] = str(exc)
+        return json.dumps(report, indent=2)
+    report["data_dir"] = str(target.data_dir) if target.data_dir else None
+    if target.data_dir is not None:
+        try:
+            usage = shutil.disk_usage(target.data_dir)
+            report["disk_free_bytes"] = usage.free
+            report["disk_free_human"] = human_bytes(usage.free)
+        except OSError:
+            report["disk_free_bytes"] = None
+    try:
+        health = await _request("GET", "/health", target=target)
+    except ToolError as exc:
+        report["backend_reachable"] = False
+        report["error"] = str(exc)
+        return json.dumps(report, indent=2)
+    report["backend_reachable"] = True
+    for key in ("model_loaded", "runtime_backend", "preferred_device", "device_state"):
+        report[key] = health.get(key)
+    return json.dumps(report, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# PROMPTS — workflow templates
+# ---------------------------------------------------------------------------
+
+# DeepSeek-OCR-2 encodes 1024 px global views and 768 px crops, so there are
+# two useful settings; "quality" is kept as a name for "balanced".
+QUALITY_PRESETS = {
+    "fast": {"base_size": 1024, "image_size": 768, "crop_mode": False},
+    "balanced": {"base_size": 1024, "image_size": 768, "crop_mode": True},
+    "quality": {"base_size": 1024, "image_size": 768, "crop_mode": True},
+}
+
+
+def _preset_text(quality: str) -> str:
+    preset = QUALITY_PRESETS.get(quality, QUALITY_PRESETS["balanced"])
+    return (
+        f"base_size={preset['base_size']}, image_size={preset['image_size']}, "
+        f"crop_mode={str(preset['crop_mode']).lower()}"
+    )
+
+
+@mcp.prompt()
+def ocr_single_file(file_path: str, quality: str = "balanced") -> str:
+    """OCR one image or PDF with DeepSeek OCR.
+
+    Args:
+        file_path: Path of the file to process.
+        quality: "fast" (one 1024 px view, no crops) or "balanced" (crops; "quality" is the same).
+    """
+    return f"""OCR this file with DeepSeek OCR:
+File: {file_path}
+Settings ({quality}): {_preset_text(quality)}
+
+Steps:
+1. Call backend_status. If backend_reachable is false, ask the user to start the DeepSeek OCR app.
+2. If the file is a PDF, ask the user which pages they need (for example "1-3,5") before running OCR.
+3. Call ocr_process_file with file_path="{file_path}", the settings above and pdf_page_range if given.
+   If it returns status "model_loading", call model_load with wait_seconds=300 and retry.
+   If it returns status "running", call queue_wait_for_completion until it is no longer "timeout".
+4. Return the text. For a PDF also give result_file (the full text) when inline_text_truncated is true.
+5. Mention runtime_backend and the settings used (applied_settings when present).
+"""
+
+
+@mcp.prompt()
+def ocr_batch_folder(folder_path: str, quality: str = "balanced") -> str:
+    """OCR every image and PDF in a folder with the app's queue.
+
+    Args:
+        folder_path: Folder to process.
+        quality: "fast" or "balanced" ("quality" is the same as "balanced").
+    """
+    return f"""OCR every image and PDF in this folder:
+Folder: {folder_path}
+Settings ({quality}): {_preset_text(quality)}
+
+Steps:
+1. Call backend_status. If backend_reachable is false, ask the user to start the DeepSeek OCR app.
+2. If the model is not loaded, call model_load with wait_seconds=300 (repeat while it returns "loading").
+3. Call queue_add_files with file_paths=["{folder_path}"] and the settings above. Report anything in "skipped".
+4. Call queue_start_processing.
+5. Call queue_wait_for_completion; while it returns status "timeout", call it again.
+6. Report: files completed and failed (with errors), the queue_folder and the result files.
+"""
+
+
+@mcp.prompt()
+def system_check() -> str:
+    """Check that the DeepSeek OCR app is set up and ready."""
+    return """Check the DeepSeek OCR application:
+
+Steps:
+1. Call backend_status (app running, model, device, queue, data folder).
+2. Read deepseek-ocr://preflight (platform support, free disk space).
+3. Read deepseek-ocr://model-info (model name and cache folder).
+4. Read deepseek-ocr://retention-policy (cleanup settings; 0 means unlimited).
+5. Call outputs_list_runs with limit=5 (latest saved results).
+
+Report: app running or not, model loaded and runtime/device, platform support, free disk space,
+queue state, retention settings, and any problem with a suggested fix. Change nothing.
+"""
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")
