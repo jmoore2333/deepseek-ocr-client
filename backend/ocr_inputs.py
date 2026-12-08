@@ -46,23 +46,48 @@ def has_pdf_header(path):
         return PDF_MAGIC in handle.read(PDF_HEADER_SEARCH_BYTES)
 
 
-def sniff_image_format(path):
-    """The Pillow format name if the file is a whitelisted image, else None (headers only)."""
+def _decompression_bomb_errors():
+    """Pillow's own pixel-limit errors (the warning counts too when warnings are turned into errors)."""
+    from PIL import Image
+    return (Image.DecompressionBombError, Image.DecompressionBombWarning)
+
+
+def too_many_pixels_error(max_pixels, width=None, height=None):
+    limit = f'the limit is {max_pixels // 1_000_000} megapixels' if max_pixels else 'it is over the pixel limit'
+    size = f'{width}x{height} pixels; ' if width and height else ''
+    return InputError(f'The image is too large ({size}{limit}).', 'too_large', 413)
+
+
+def sniff_image_format(path, max_pixels=None):
+    """The Pillow format name if the file is a whitelisted image, else None (headers only).
+
+    An image with more than max_pixels pixels is InputError('too_large', 413).
+    So is one past Pillow's decompression-bomb limit (Image.MAX_IMAGE_PIXELS),
+    which Pillow refuses while opening, before the size can be read: a few
+    kilobytes of PNG can declare billions of pixels.
+    """
     from PIL import Image, UnidentifiedImageError
     try:
         with Image.open(path, formats=ALLOWED_IMAGE_FORMATS) as image:
-            return image.format
+            image_format = image.format
+            width, height = image.size
+    except _decompression_bomb_errors() as exc:
+        raise too_many_pixels_error(max_pixels) from exc
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
         return None
+    if max_pixels is not None and width * height > max_pixels:
+        raise too_many_pixels_error(max_pixels, width, height)
+    return image_format
 
 
-def detect_input_kind(path, filename):
+def detect_input_kind(path, filename, max_pixels=None):
     """'pdf' or 'image' for an upload saved at path, decided by content.
 
     An unknown extension is refused outright; a missing extension is allowed
     and the content decides. A file whose content does not match its
     extension (an image named .pdf, a PDF named .png, a TIFF named .jpg) is
-    refused, since it is either mislabeled or crafted.
+    refused, since it is either mislabeled or crafted. An image over
+    max_pixels (read from its header, nothing is decoded) is 'too_large'.
     """
     extension = file_extension(filename)
     if extension and extension not in SUPPORTED_EXTENSIONS:
@@ -76,7 +101,7 @@ def detect_input_kind(path, filename):
         if not is_pdf:
             raise InputError('The file is not a valid PDF (it has no %PDF- header).', 'pdf_invalid')
         return 'pdf'
-    if sniff_image_format(path) is None:
+    if sniff_image_format(path, max_pixels) is None:
         if is_pdf:
             raise InputError('The file is a PDF but its name does not end in .pdf.', 'unsupported_file')
         raise InputError('Unsupported or corrupt image. Supported: PNG, JPEG, GIF, BMP and WebP.',
@@ -147,17 +172,15 @@ def normalize_image(source_path, target_path, *, max_pixels, max_side):
             if width <= 0 or height <= 0:
                 raise InputError('The image has no pixels.', 'unsupported_file')
             if width * height > max_pixels:
-                raise InputError(
-                    f'The image is too large ({width}x{height} pixels; the limit is '
-                    f'{max_pixels // 1_000_000} megapixels).', 'too_large', 413)
+                raise too_many_pixels_error(max_pixels, width, height)
             image.seek(0)  # First frame of animated GIF/WebP.
             image.load()
             oriented = ImageOps.exif_transpose(image)
             rgb = to_model_rgb(oriented)
     except InputError:
         raise
-    except Image.DecompressionBombError as exc:
-        raise InputError(f'The image is too large: {exc}', 'too_large', 413) from exc
+    except _decompression_bomb_errors() as exc:
+        raise too_many_pixels_error(max_pixels) from exc
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
         raise InputError(f'Unsupported or corrupt image: {exc}', 'unsupported_file') from exc
 

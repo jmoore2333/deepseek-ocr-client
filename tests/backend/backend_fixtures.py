@@ -1,13 +1,22 @@
 """Small input files for backend tests: images in edge-case modes and PDFs with or without text."""
+import functools
 import io
 
 from PIL import Image, ImageDraw
+
+BOMB_SIZE = (15000, 15000)  # 225 megapixels: past twice the backend's 100 MP default, Pillow's own bomb limit.
 
 
 def png_bytes(size=(64, 32), color='white', mode='RGB'):
     buffer = io.BytesIO()
     Image.new(mode, size, color).save(buffer, format='PNG')
     return buffer.getvalue()
+
+
+@functools.lru_cache(maxsize=1)
+def bomb_png_bytes():
+    """A decompression bomb: a 1-bit PNG of about 60 KB that declares 225 million pixels."""
+    return png_bytes(BOMB_SIZE, color=1, mode='1')
 
 
 def text_image(text='HELLO', size=(600, 200), font_size=64):

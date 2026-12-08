@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from backend_fixtures import encrypted_pdf_bytes, png_bytes, raster_pdf_bytes
+from backend_fixtures import bomb_png_bytes, encrypted_pdf_bytes, png_bytes, raster_pdf_bytes
 from engine_stub import Response, StubbedEngineTestCase
-from isolated_backend import ocr_server
+from isolated_backend import AUTH_HEADERS, ocr_server
 
 CJK_NAME = '請求書' * 30 + '.png'
 
@@ -75,6 +75,76 @@ class AddTests(QueueTestCase):
             too_big = self.add((png_bytes((50, 50)), 'd.png')).get_json()
         self.assertEqual((too_big['skipped'][0]['error_code'], too_big['queue_full']), ('too_large', False))
         self.assertIs(self.add((png_bytes(), 'e.png')).get_json()['queue_full'], False)
+
+    def upload_dirs(self):
+        uploads = os.path.join(ocr_server.SCRATCH.session_dir, 'uploads')
+        return sorted(os.listdir(uploads)) if os.path.isdir(uploads) else []
+
+    def test_a_decompression_bomb_is_skipped_and_the_rest_of_the_batch_is_added(self):
+        # No patched limit: Pillow's own bomb check fires while the file is sniffed.
+        response = self.add((png_bytes(), 'good.png'), (bomb_png_bytes(), 'bomb.png'), (png_bytes(), 'after.png'))
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        body = response.get_json()
+        self.assertEqual(([entry['filename'] for entry in body['files']], body['added']), (['good.png', 'after.png'], 2))
+        self.assertEqual([(entry['filename'], entry['error_code']) for entry in body['skipped']],
+                         [('bomb.png', 'too_large')])
+        self.assertIs(body['queue_full'], False)
+        self.assertEqual(sorted(self.items()), ['after.png', 'good.png'])
+        self.assertEqual(len(self.upload_dirs()), 2)  # The bomb's copy is gone.
+
+        only_bomb = self.add((bomb_png_bytes(), 'bomb.png'))
+        self.assertEqual((only_bomb.status_code, only_bomb.get_json()['error_code']), (413, 'too_large'))
+
+    def test_an_unexpected_error_skips_only_that_file(self):
+        real_detect = ocr_server.ocr_inputs.detect_input_kind
+
+        def detect(path, filename, *args, **kwargs):
+            if filename == 'odd.png':
+                raise RuntimeError('decoder exploded')
+            return real_detect(path, filename, *args, **kwargs)
+
+        with mock.patch.object(ocr_server.ocr_inputs, 'detect_input_kind', detect), \
+                self.assertLogs(ocr_server.logger, 'ERROR'):
+            body = self.add((png_bytes(), 'a.png'), (png_bytes(), 'odd.png'), (png_bytes(), 'b.png')).get_json()
+            only_odd = self.add((png_bytes(), 'odd.png'))
+        self.assertEqual(body['added'], 2)
+        self.assertEqual(body['skipped'], [{'filename': 'odd.png', 'reason': 'decoder exploded',
+                                            'error_code': 'internal_error'}])
+        self.assertEqual(sorted(self.items()), ['a.png', 'b.png'])
+        self.assertEqual(len(self.upload_dirs()), 2)
+        self.assertEqual((only_odd.status_code, only_odd.get_json()['error_code']), (500, 'internal_error'))
+
+    def test_concurrent_adds_cannot_pass_the_queue_limits_together(self):
+        # Both requests pass the early check on an empty queue, then wait for each other before adding.
+        both_checked = threading.Barrier(2, timeout=5)
+        real_detect = ocr_server.ocr_inputs.detect_input_kind
+
+        def detect(*args, **kwargs):
+            try:
+                both_checked.wait()
+            except threading.BrokenBarrierError:
+                pass  # An implementation that serializes whole adds is fine too.
+            return real_detect(*args, **kwargs)
+
+        responses = []
+
+        def add(name):
+            client = ocr_server.app.test_client()
+            responses.append(client.post('/queue/add', data={'files': [self.upload(png_bytes(), name)]},
+                                         headers=AUTH_HEADERS))
+
+        with mock.patch.object(ocr_server, 'MAX_QUEUE_ITEMS', 1), \
+                mock.patch.object(ocr_server.ocr_inputs, 'detect_input_kind', detect):
+            threads = [threading.Thread(target=add, args=(name,)) for name in ('first.png', 'second.png')]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+        self.assertEqual(sorted(response.status_code for response in responses), [200, 413])
+        refused = next(response.get_json() for response in responses if response.status_code == 413)
+        self.assertEqual((refused['error_code'], refused['queue_full']), ('too_large', True))
+        self.assertEqual(self.status()['total'], 1)
+        self.assertEqual(len(self.upload_dirs()), 1)
 
 
 class ProcessTests(QueueTestCase):

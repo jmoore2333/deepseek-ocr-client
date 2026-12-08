@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from backend_fixtures import encrypted_pdf_bytes, png_bytes, raster_pdf_bytes
+from backend_fixtures import bomb_png_bytes, encrypted_pdf_bytes, png_bytes, raster_pdf_bytes
 from engine_stub import Response, StubbedEngineTestCase
 from isolated_backend import ocr_server
 
@@ -126,6 +126,13 @@ class OcrValidationTests(StubbedEngineTestCase):
             self.assert_rejected({'image': self.upload(png_bytes((100, 100)), 'big.png')}, 413, 'too_large')
         with mock.patch.object(ocr_server, 'PDF_MAX_PAGES', 1):
             self.assert_rejected({'image': self.upload(raster_pdf_bytes(2), 'two.pdf')}, 413, 'too_large')
+
+    def test_decompression_bomb_is_too_large(self):
+        # No patched limit: Pillow's own bomb check (twice MAX_IMAGE_PIXELS) fires while the upload is sniffed.
+        self.assert_rejected({'image': self.upload(bomb_png_bytes(), 'bomb.png')}, 413, 'too_large')
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.scratch_entries('ocr-'), [])
+        self.assertEqual(self.post('/ocr', {'image': self.upload(png_bytes(), 'next.png')}).status_code, 200)
 
 
 class JobGateTests(StubbedEngineTestCase):

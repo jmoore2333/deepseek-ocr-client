@@ -6,7 +6,7 @@ from pathlib import Path
 
 import isolated_backend  # noqa: F401  (isolates the backend before it is imported)
 from backend import ocr_inputs
-from backend_fixtures import png_bytes, raster_pdf_bytes
+from backend_fixtures import BOMB_SIZE, bomb_png_bytes, png_bytes, raster_pdf_bytes
 from PIL import Image
 
 ENCODABLE = {(1024, 768, True), (768, 768, True), (1024, 1024, False)}
@@ -47,6 +47,28 @@ class InputKindTests(TempDirTestCase):
         buffer = self.root / 'image.tiff'
         Image.new('RGB', (8, 8), 'white').save(buffer, format='TIFF')
         self.assert_refused('scan.jpg', buffer.read_bytes(), 'unsupported_file')
+
+    def assert_too_large(self, function, *args, **kwargs):
+        with self.assertRaises(ocr_inputs.InputError) as caught:
+            function(*args, **kwargs)
+        self.assertEqual((caught.exception.error_code, caught.exception.status), ('too_large', 413))
+        return caught.exception
+
+    def test_decompression_bombs_are_too_large(self):
+        # Pillow's real limit (set from the backend's MAX_IMAGE_PIXELS at import), nothing patched: Pillow
+        # refuses the image while opening it, before its size can be read.
+        self.assertLess(Image.MAX_IMAGE_PIXELS * 2, BOMB_SIZE[0] * BOMB_SIZE[1])
+        bomb = self.write('bomb', bomb_png_bytes())
+        self.assert_too_large(ocr_inputs.detect_input_kind, bomb, 'bomb.png')
+        self.assert_too_large(ocr_inputs.detect_input_kind, bomb, 'no-extension', max_pixels=10**8)
+        self.assert_too_large(ocr_inputs.normalize_image, bomb, str(self.root / 'model.png'),
+                              max_pixels=10**9, max_side=4096)
+
+    def test_pixel_limit_is_checked_from_the_header(self):
+        path = self.write('wide', png_bytes((400, 300)))
+        self.assertEqual(ocr_inputs.detect_input_kind(path, 'wide.png', max_pixels=120_000), 'image')
+        error = self.assert_too_large(ocr_inputs.detect_input_kind, path, 'wide.png', max_pixels=119_999)
+        self.assertIn('400x300', str(error))
 
 
 class NormalizeImageTests(TempDirTestCase):

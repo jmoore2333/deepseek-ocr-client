@@ -1851,7 +1851,7 @@ def perform_ocr():
         options = parse_ocr_options(request.form)
         work_dir = SCRATCH.make_request_dir('ocr')
         input_path = save_upload(input_file, os.path.join(work_dir, 'upload'))
-        input_kind = ocr_inputs.detect_input_kind(input_path, input_file.filename)
+        input_kind = ocr_inputs.detect_input_kind(input_path, input_file.filename, MAX_IMAGE_PIXELS)
         if input_kind == 'pdf':
             select_pdf_pages(input_path, options.pdf_page_range)  # Reject bad PDFs before loading the model.
         logger.info("Processing OCR request (%s, prompt type %s)", input_kind, options.prompt_type)
@@ -1948,18 +1948,45 @@ def model_info():
     })
 
 
-def check_image_header(path):
-    """Reject images whose pixel count is over the limit without decoding them."""
-    with Image.open(path, formats=ocr_inputs.ALLOWED_IMAGE_FORMATS) as image:
-        width, height = image.size
-    if width * height > MAX_IMAGE_PIXELS:
-        raise ocr_inputs.InputError(f'The image is too large ({width}x{height} pixels; the limit is '
-                                    f'{MAX_IMAGE_PIXELS // 1_000_000} megapixels).', 'too_large', 413)
+class QueueFullError(ocr_inputs.InputError):
+    """The queue's item or byte limit would be passed."""
+
+    def __init__(self, message):
+        super().__init__(message, 'too_large', 413)
+
+
+def queue_capacity_error(extra_bytes):
+    """QueueFullError if one more item of extra_bytes would pass a queue limit, else None.
+
+    The caller holds queue_lock, and appends the item in the same critical
+    section when this returns None, so concurrent adds cannot pass a limit together.
+    """
+    if len(processing_queue) >= MAX_QUEUE_ITEMS:
+        return QueueFullError(f'The queue is full ({MAX_QUEUE_ITEMS} items); clear finished items first.')
+    waiting_bytes = sum(item.get('size_bytes', 0) for item in processing_queue if item['status'] != 'completed')
+    if waiting_bytes + extra_bytes > MAX_QUEUE_BYTES:
+        return QueueFullError(f'The queue is full ({MAX_QUEUE_BYTES // (1024 * 1024)} MB of files waiting).')
+    return None
+
+
+def queue_add_skip_code(exc):
+    """error_code for a file /queue/add could not take; unexpected errors are logged with their traceback."""
+    if isinstance(exc, ocr_inputs.InputError):
+        return exc.error_code
+    if isinstance(exc, OSError):
+        return 'invalid_input'
+    logger.error("Could not add a file to the queue", exc_info=exc)
+    return 'internal_error'
 
 
 @app.route('/queue/add', methods=['POST'])
 def add_to_queue():
-    """Add files to the processing queue"""
+    """Add files to the processing queue.
+
+    Each file is checked and added on its own: a file that fails, for whatever
+    reason, is listed in 'skipped' (and its copy removed) while the others are
+    added, so the answer always matches what is in the queue.
+    """
     global queue_next_id
     try:
         files = [entry for entry in request.files.getlist('files') if entry and entry.filename]
@@ -1973,56 +2000,51 @@ def add_to_queue():
             with queue_lock:
                 item_id = queue_next_id
                 queue_next_id += 1
-                queued_items = len(processing_queue)
-                queued_bytes = sum(item.get('size_bytes', 0) for item in processing_queue
-                                   if item['status'] != 'completed')
+                capacity_error = queue_capacity_error(0)  # Refuse early, before storing the copy.
             upload_dir = os.path.join(uploads_root, f'item-{item_id}')
             try:
-                if queued_items >= MAX_QUEUE_ITEMS:
-                    queue_full = True
-                    raise ocr_inputs.InputError(f'The queue is full ({MAX_QUEUE_ITEMS} items); clear finished items '
-                                                'first.', 'too_large', 413)
+                if capacity_error is not None:
+                    raise capacity_error
                 input_path = save_upload(upload, upload_dir)
                 size_bytes = os.path.getsize(input_path)
-                if queued_bytes + size_bytes > MAX_QUEUE_BYTES:
-                    queue_full = True
-                    raise ocr_inputs.InputError(f'The queue is full ({MAX_QUEUE_BYTES // (1024 * 1024)} MB of '
-                                                'files waiting).', 'too_large', 413)
-                input_kind = ocr_inputs.detect_input_kind(input_path, upload.filename)
+                input_kind = ocr_inputs.detect_input_kind(input_path, upload.filename, MAX_IMAGE_PIXELS)
                 source_pages = None
                 if input_kind == 'pdf':
                     source_pages, _pages = select_pdf_pages(input_path, options.pdf_page_range)
-                else:
-                    check_image_header(input_path)
-            except (ocr_inputs.InputError, OSError) as exc:
+                sizes, notes = applied_sizes_for(options, input_kind == 'pdf')
+                item = {
+                    'id': item_id,
+                    'filename': upload.filename,
+                    'input_path': input_path,
+                    'upload_dir': upload_dir,
+                    'size_bytes': size_bytes,
+                    'input_type': input_kind,
+                    'source_page_count': source_pages,
+                    'options': options,
+                    'prompt_type': options.prompt_type,
+                    'base_size': options.base_size,
+                    'image_size': options.image_size,
+                    'crop_mode': options.crop_mode,
+                    'pdf_page_range': options.pdf_page_range if input_kind == 'pdf' else None,
+                    'output_dir': None,
+                }
+                reset_queue_item(item)
+                item['warnings'] = list(notes)
+                with queue_lock:
+                    capacity_error = queue_capacity_error(size_bytes)
+                    if capacity_error is None:
+                        processing_queue.append(item)
+                if capacity_error is not None:
+                    raise capacity_error
+            except Exception as exc:  # One file's failure never aborts the files around it.
                 scratch_dirs.remove_dir_quietly(upload_dir)
+                queue_full = queue_full or isinstance(exc, QueueFullError)
                 skipped.append({
                     'filename': upload.filename,
                     'reason': failure_message(exc),
-                    'error_code': getattr(exc, 'error_code', 'invalid_input'),
+                    'error_code': queue_add_skip_code(exc),
                 })
                 continue
-            sizes, notes = applied_sizes_for(options, input_kind == 'pdf')
-            item = {
-                'id': item_id,
-                'filename': upload.filename,
-                'input_path': input_path,
-                'upload_dir': upload_dir,
-                'size_bytes': size_bytes,
-                'input_type': input_kind,
-                'source_page_count': source_pages,
-                'options': options,
-                'prompt_type': options.prompt_type,
-                'base_size': options.base_size,
-                'image_size': options.image_size,
-                'crop_mode': options.crop_mode,
-                'pdf_page_range': options.pdf_page_range if input_kind == 'pdf' else None,
-                'output_dir': None,
-            }
-            reset_queue_item(item)
-            item['warnings'] = list(notes)
-            with queue_lock:
-                processing_queue.append(item)
             added.append({
                 'id': item_id,
                 'filename': upload.filename,
@@ -2035,7 +2057,7 @@ def add_to_queue():
             queue_length = len(processing_queue)
         if not added:
             first = skipped[0]
-            status = 413 if first['error_code'] == 'too_large' else 400
+            status = {'too_large': 413, 'internal_error': 500}.get(first['error_code'], 400)
             return error_response(status, first['error_code'],
                                   f'No file was added: {first["reason"]}', skipped=skipped, added=0,
                                   queue_length=queue_length, queue_full=queue_full)
