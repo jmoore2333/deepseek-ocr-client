@@ -116,9 +116,12 @@ Loading is offline first: the backend checks the local Hugging Face cache
 against `backend/model_manifest.json` (every file present at its reviewed size
 and blob, and the git hash of every code and config file) without contacting
 huggingface.co. A complete cache loads with no network at all, including
-behind TLS inspection or a broken proxy. Only missing files are downloaded, in
-a child process that can be stopped, with weights checked against their
-sha256. A download stalls out after `DEEPSEEK_OCR_DOWNLOAD_STALL_SECONDS`
+behind TLS inspection or a broken proxy. Only missing files and cached files
+that fail this check (damaged, changed or linked to the wrong blob) are
+downloaded, in a child process that can be stopped; a failing cached copy is
+replaced, not reused. Every downloaded file is checked again (weights against
+their sha256); one that still does not match is removed and the load ends with
+`download_failed`. A download stalls out after `DEEPSEEK_OCR_DOWNLOAD_STALL_SECONDS`
 without progress (default 300), not after a fixed time.
 
 With no network and an incomplete cache, the error is

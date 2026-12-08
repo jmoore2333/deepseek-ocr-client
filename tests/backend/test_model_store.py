@@ -1,5 +1,6 @@
-"""F38/F39/F78: pinned revisions, offline-first resolution, verified and cancellable downloads."""
+"""F38/F39/F78: pinned revisions, offline-first resolution, verified, repairing and cancellable downloads."""
 import hashlib
+import http.server
 import json
 import os
 import socket
@@ -10,6 +11,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import unquote
 
 import isolated_backend  # noqa: F401  (isolates the backend before it is imported)
 from backend import model_store
@@ -203,6 +205,118 @@ class DownloadTests(CacheTestCase):
                                        environ=self.environ(self.silent_server()), python_executable=sys.executable)
         self.assertEqual(caught.exception.error_code, 'download_failed')
         self.assertIn('stalled', str(caught.exception))
+
+
+class FakeHub:
+    """A local stand-in for huggingface.co's resolve endpoint (HEAD and GET) serving the fixture files."""
+
+    def __init__(self, files=FILES):
+        self.files = dict(files)
+        self.requests = []
+        hub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def answer(self, send_body):
+                prefix = f'/{REPO}/resolve/{REVISION}/'
+                path = unquote(self.path.split('?')[0])
+                name = path[len(prefix):] if path.startswith(prefix) else None
+                hub.requests.append((self.command, name))
+                if name not in FILES:
+                    self.send_error(404)
+                    return
+                data = hub.files[name]  # The metadata always describes the reviewed file.
+                self.send_response(200)
+                self.send_header('X-Repo-Commit', REVISION)
+                self.send_header('ETag', f'"{git_oid(FILES[name])}"')
+                if name in LFS_FILES:
+                    self.send_header('X-Linked-Etag', f'"{hashlib.sha256(FILES[name]).hexdigest()}"')
+                    self.send_header('X-Linked-Size', str(len(FILES[name])))
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(data)
+
+            def do_HEAD(self):
+                self.answer(False)
+
+            def do_GET(self):
+                self.answer(True)
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.endpoint = f'http://127.0.0.1:{self.server.server_address[1]}'
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(5)
+
+    def downloaded(self):
+        return sorted(name for method, name in self.requests if method == 'GET')
+
+
+@unittest.skipIf(os.name == 'nt', 'symbolic links need extra rights on Windows')
+class RepairTests(CacheTestCase):
+    """R5: cached files that fail the check are downloaded again, not trusted because they exist."""
+
+    def start_hub(self, files=FILES):
+        hub = FakeHub(files)
+        self.addCleanup(hub.close)
+        environ = dict(os.environ, HF_ENDPOINT=hub.endpoint, HF_HUB_ETAG_TIMEOUT='10', HF_HUB_DOWNLOAD_TIMEOUT='10')
+        environ.pop('HF_HUB_OFFLINE', None)
+        return hub, environ
+
+    def assert_reviewed(self, snapshot):
+        for path, data in FILES.items():
+            self.assertEqual((snapshot / path).read_bytes(), data, path)
+        self.assertEqual(model_store.resolve_local(self.cache, spec_for()), (str(snapshot), {}))
+
+    def test_damaged_and_relinked_files_are_downloaded_again(self):
+        snapshot = build_cache(self.cache)
+        code_blob = Path(os.path.realpath(snapshot / 'modeling_tiny.py'))
+        code_blob.write_bytes(FILES['modeling_tiny.py'][:-2] + b'!\n')  # Same size, other content.
+        stray = snapshot.parent.parent / 'blobs' / ('0' * 64)
+        stray.write_bytes(b'not the weights')
+        (snapshot / 'model.safetensors').unlink()
+        os.symlink(os.path.join('..', '..', 'blobs', stray.name), snapshot / 'model.safetensors')
+        self.assertEqual(sorted(model_store.resolve_local(self.cache, spec_for())[1]),
+                         ['model.safetensors', 'modeling_tiny.py'])
+        hub, environ = self.start_hub()
+        folder = model_store.ensure_model(self.cache, spec_for(), environ=environ, stall_seconds=30)
+        self.assertEqual(folder, str(snapshot))
+        self.assert_reviewed(snapshot)
+        self.assertEqual(hub.downloaded(), ['model.safetensors', 'modeling_tiny.py'])  # config.json was fine.
+        hub.requests.clear()
+        model_store.ensure_model(self.cache, spec_for(), environ=environ, stall_seconds=30)
+        self.assertEqual(hub.requests, [])  # Repaired for good: the next load stays offline.
+
+    def test_copied_files_and_damaged_blobs_of_missing_entries_are_replaced(self):
+        snapshot = build_cache(self.cache, use_links=False)
+        (snapshot / 'config.json').write_bytes(b'{"model_type": "other"}\n')
+        # A missing entry whose blob is still cached but damaged: a plain download would link it as it is.
+        (snapshot / 'modeling_tiny.py').unlink()
+        blob = snapshot.parent.parent / 'blobs' / git_oid(FILES['modeling_tiny.py'])
+        blob.write_bytes(b'print("changed")\n')
+        hub, environ = self.start_hub()
+        model_store.ensure_model(self.cache, spec_for(), environ=environ, stall_seconds=30)
+        self.assert_reviewed(snapshot)
+        self.assertEqual(hub.downloaded(), ['config.json', 'modeling_tiny.py'])
+
+    def test_a_download_that_stays_wrong_is_removed_and_reported(self):
+        snapshot = build_cache(self.cache, files={name: data for name, data in FILES.items()
+                                                  if name != 'model.safetensors'})
+        hub, environ = self.start_hub(dict(FILES, **{'model.safetensors': b'\x01' * 4096}))
+        with self.assertRaises(model_store.ModelStoreError) as caught:
+            model_store.ensure_model(self.cache, spec_for(), environ=environ, stall_seconds=30)
+        self.assertEqual(caught.exception.error_code, 'download_failed')
+        self.assertIn('model.safetensors', str(caught.exception))
+        self.assertFalse(os.path.lexists(snapshot / 'model.safetensors'))
+        weights_blob = snapshot.parent.parent / 'blobs' / hashlib.sha256(FILES['model.safetensors']).hexdigest()
+        self.assertFalse(weights_blob.exists())
 
 
 class ManifestTests(unittest.TestCase):

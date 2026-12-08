@@ -7,11 +7,12 @@ reviewed size, and the reviewed git blob hash for code and config files, so
 the remote code that runs with trust_remote_code is exactly the reviewed
 code), and loads from that local folder only.
 
-Only when files are missing does it download them, one file at a time, in a
-child process the backend can kill (cancel, stall timeout, backend exit), with
-bounded HTTP timeouts and byte progress read from the cache's .incomplete
-files. Downloaded weight files are checked against their sha256 before they are
-used.
+Only when files are missing or fail that check does it download them, one
+file at a time, in a child process the backend can kill (cancel, stall
+timeout, backend exit), with bounded HTTP timeouts and byte progress read from
+the cache's .incomplete files. A cached copy that fails the check is replaced,
+not reused, and every downloaded file is checked again (weights against their
+sha256) before it is used.
 """
 import hashlib
 import json
@@ -455,27 +456,61 @@ def _watch_parent_stdin():
         os._exit(3)
 
 
+def verify_downloaded_file(folder, entry):
+    """None when the snapshot entry matches the manifest (sha256 included for weights), else the reason."""
+    reason = check_file(folder, entry)
+    if reason is None and entry.is_lfs:
+        if file_sha256(os.path.join(folder, *entry.path.split('/'))) != entry.sha256:
+            reason = 'checksum differs from the reviewed revision'
+    return reason
+
+
+def discard_cached_file(repo_dir, folder, entry, include_blob=False):
+    """Remove a snapshot entry (a link or a copied file, never a folder) and optionally the blob it links to.
+
+    Only paths inside this repo's cache folder are removed.
+    """
+    path = os.path.join(folder, *entry.path.split('/'))
+    targets = []
+    if os.path.islink(path) or os.path.isfile(path):
+        targets.append(path)
+        blob = os.path.realpath(path)
+        blobs_dir = os.path.realpath(os.path.join(repo_dir, 'blobs'))
+        if include_blob and os.path.islink(path) and os.path.dirname(blob) == blobs_dir and os.path.isfile(blob):
+            targets.append(blob)
+    for target in targets:
+        try:
+            os.remove(target)
+        except OSError:
+            pass
+
+
 def _download_worker():
     request = json.loads(sys.stdin.buffer.readline().decode('utf-8'))
     threading.Thread(target=_watch_parent_stdin, daemon=True).start()
     try:
         from huggingface_hub import hf_hub_download
         cache_dir = request['cache_dir']
+        repo_dir = repo_folder(cache_dir, request['repo_id'])
+        folder = os.path.join(repo_dir, 'snapshots', request['revision'])
         files = [ManifestFile(**item) for item in request['files']]
         for entry in files:
-            path = hf_hub_download(request['repo_id'], entry.path, revision=request['revision'], cache_dir=cache_dir)
-            if entry.is_lfs:
-                actual = file_sha256(path)
-                if actual != entry.sha256:
-                    blob = os.path.realpath(path)
-                    for target in (path, blob):
-                        try:
-                            os.remove(target)
-                        except OSError:
-                            pass
-                    _emit({'event': 'error', 'error_code': 'download_failed',
-                           'message': f'{entry.path} failed its checksum check; it was removed. Try again.'})
-                    return 4
+            hf_hub_download(request['repo_id'], entry.path, revision=request['revision'], cache_dir=cache_dir)
+            problem = verify_downloaded_file(folder, entry)
+            if problem:
+                # For a commit revision hf_hub_download returns a cached file without checking it, and links a
+                # cached blob without checking it. So a damaged or changed copy is replaced: drop the snapshot
+                # entry (the forced download only recreates a missing one) and download the blob again.
+                discard_cached_file(repo_dir, folder, entry)
+                hf_hub_download(request['repo_id'], entry.path, revision=request['revision'], cache_dir=cache_dir,
+                                force_download=True)
+                problem = verify_downloaded_file(folder, entry)
+            if problem:
+                discard_cached_file(repo_dir, folder, entry, include_blob=True)
+                _emit({'event': 'error', 'error_code': 'download_failed',
+                       'message': f'{entry.path} does not match the reviewed revision after downloading it '
+                                  f'({problem}); it was removed. Try again.'})
+                return 4
             _emit({'event': 'file_done', 'path': entry.path})
     except Exception as exc:  # The parent turns this into a /load_model error.
         error_code, message = _classify_download_error(exc)
