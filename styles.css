@@ -436,7 +436,7 @@ body[data-ui-mode="advanced"] .basic-only,
 
 .workspace {
     display: grid;
-    grid-template-columns: minmax(270px, 330px) minmax(420px, 1fr) minmax(280px, 360px);
+    grid-template-columns: minmax(270px, 380px) minmax(420px, 1fr) minmax(280px, 360px);
     grid-template-areas: "controls stage output";
     gap: 10px;
     min-height: 0;
@@ -456,6 +456,13 @@ body[data-ui-mode="advanced"] .basic-only,
 .control-rail > .panel {
     /* Prevent stacked panels from shrinking below their content height. */
     flex: 0 0 auto;
+}
+
+/* The queue takes the rest of the rail, so its list shows as many files as
+   fit; below the list's minimum height the rail scrolls instead. */
+.control-rail > .queue-panel {
+    flex: 1 1 0;
+    min-height: auto;
 }
 
 .stage-panel {
@@ -787,14 +794,13 @@ input[aria-invalid="true"] {
 }
 
 .queue-list {
-    flex: 1;
-    min-height: 88px;
-    max-height: 155px;
+    flex: 1 1 0;
+    min-height: 120px;
     overflow-y: auto;
     border: 1px solid var(--border-soft);
     border-radius: var(--radius-md);
     background: rgba(16, 14, 12, 0.46);
-    padding: 9px;
+    padding: 7px;
 }
 
 .queue-empty {
@@ -804,13 +810,15 @@ input[aria-invalid="true"] {
     padding: 16px;
 }
 
+/* Name on the first line; the status and the buttons share the second line
+   when they fit, else the buttons wrap below. */
 .queue-item {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 8px 10px;
+    gap: 5px 8px;
+    padding: 7px 9px;
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
     background: rgba(255, 250, 244, 0.06);
@@ -821,13 +829,13 @@ input[aria-invalid="true"] {
     margin-bottom: 0;
 }
 
-/* The buttons wrap below the name when the column is narrow. */
 .queue-item-info {
-    min-width: 0;
-    flex: 1 1 140px;
+    display: contents;
 }
 
 .queue-item-filename {
+    flex: 1 0 100%;
+    min-width: 0;
     font-size: 12px;
     font-weight: 600;
     color: var(--ink-1);
@@ -838,7 +846,8 @@ input[aria-invalid="true"] {
 }
 
 .queue-item-status {
-    margin-top: 3px;
+    flex: 0 1 auto;
+    min-width: 0;
 }
 
 .queue-item.processing {
@@ -903,6 +912,7 @@ input[aria-invalid="true"] {
 
 .queue-item-actions {
     display: flex;
+    flex: 1 1 auto;
     flex-wrap: wrap;
     align-items: center;
     justify-content: flex-end;
@@ -919,7 +929,7 @@ input[aria-invalid="true"] {
     background: rgba(255, 249, 240, 0.08);
     color: var(--ink-1);
     border-radius: 999px;
-    padding: 4px 9px;
+    padding: 3px 8px;
     font-family: var(--font-ui);
     font-size: 12px;
     cursor: pointer;
@@ -1793,7 +1803,7 @@ input[aria-invalid="true"] {
 
 @media (max-width: 1480px) {
     .workspace {
-        grid-template-columns: minmax(250px, 310px) minmax(360px, 1fr) minmax(270px, 330px);
+        grid-template-columns: minmax(250px, 380px) minmax(360px, 1fr) minmax(270px, 330px);
     }
 
     .status-cluster {
@@ -1827,7 +1837,7 @@ input[aria-invalid="true"] {
     }
 
     .workspace {
-        grid-template-columns: minmax(250px, 300px) minmax(360px, 1fr) minmax(250px, 320px);
+        grid-template-columns: minmax(250px, 380px) minmax(360px, 1fr) minmax(250px, 320px);
         gap: 8px;
     }
 
@@ -1842,9 +1852,6 @@ input[aria-invalid="true"] {
         padding: 10px;
     }
 
-    .queue-list {
-        max-height: 118px;
-    }
 }
 
 @media (max-width: 1240px) {
@@ -1912,7 +1919,13 @@ input[aria-invalid="true"] {
         overflow: visible;
     }
 
+    /* The rail is as tall as its content here, so the list has its own cap. */
+    .control-rail > .queue-panel {
+        flex: 0 0 auto;
+    }
+
     .queue-list {
+        flex: 0 1 auto;
         max-height: 180px;
     }
 }

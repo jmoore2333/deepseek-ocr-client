@@ -918,6 +918,42 @@ test.describe('Queue items, drops, result notes, loading and setup', () => {
     expect(layout.queueListOverflow).toBeLessThanOrEqual(0);
     expect(layout.cutOff).toEqual([]);
   });
+
+  test('at 1440x900 the queue list shows several finished files, each on two lines', async () => {
+    const files = ['first.png', 'second.png', 'third.png'].map((name) => {
+      const file = path.join(scratch, name);
+      fs.writeFileSync(file, makePng(16, 16));
+      return file;
+    });
+    ({ electronApp, window } = await launchApp(profile));
+    const size = await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize());
+    test.skip(size[0] < 1440 || size[1] < 900, 'the screen is smaller than the default window');
+
+    await stubOpenDialog(electronApp, files);
+    await window.locator('#add-files-btn').click();
+    await window.locator('#process-queue-btn').click();
+    await expect(window.locator('.queue-summary')).toBeVisible({ timeout: 30000 });
+    await expect(window.locator('.queue-item.completed')).toHaveCount(3);
+
+    const rows = await window.evaluate(() => {
+      const list = document.getElementById('queue-list').getBoundingClientRect();
+      return [...document.querySelectorAll('.queue-item')].map((row) => {
+        const box = row.getBoundingClientRect();
+        const badge = row.querySelector('.status-badge').getBoundingClientRect();
+        const actions = row.querySelector('.queue-item-actions').getBoundingClientRect();
+        return {
+          visible: box.top >= list.top - 1 && box.bottom <= list.bottom + 1,
+          badgeBesideButtons: actions.top < badge.bottom && actions.bottom > badge.top
+        };
+      });
+    });
+    // Before 2.1.0's layout fix the list was capped at 118 px: one finished file at a time.
+    expect(rows.filter((row) => row.visible).length).toBeGreaterThanOrEqual(2);
+    if (process.platform === 'darwin') {
+      // 'Show in Explorer' is longer; there the buttons may wrap below the badge.
+      expect(rows.map((row) => row.badgeBesideButtons)).toEqual([true, true, true]);
+    }
+  });
 });
 
 test.describe('Results retention (D8)', () => {
