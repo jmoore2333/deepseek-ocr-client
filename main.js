@@ -19,6 +19,7 @@ const {
   getDirectorySize,
   normalizeRetentionPolicy
 } = require('./lib/retention');
+const { classifyFolderEntries } = require('./lib/folder-inputs');
 const {
   BIND_ERROR_EXIT_CODE,
   buildBackendEnv,
@@ -1703,13 +1704,13 @@ ipcMain.handle('list-folder-inputs', async (event, folderPath) => {
       return { success: false, error: 'Folder does not exist' };
     }
     const entries = fs.readdirSync(folderPath, { withFileTypes: true });
-    const files = entries
-      .filter((entry) => entry.isFile())
-      .map((entry) => entry.name)
-      .filter((name) => Object.prototype.hasOwnProperty.call(INPUT_MIME_TYPES, path.extname(name).toLowerCase()))
-      .sort((a, b) => a.localeCompare(b))
-      .map((name) => path.join(folderPath, name));
-    return { success: true, filePaths: files };
+    const { files, skipped, skippedFolders } = classifyFolderEntries(entries, Object.keys(INPUT_MIME_TYPES));
+    return {
+      success: true,
+      filePaths: files.map((name) => path.join(folderPath, name)),
+      skipped,
+      skippedFolders
+    };
   } catch (error) {
     return { success: false, error: error.message };
   }
