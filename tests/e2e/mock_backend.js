@@ -374,7 +374,7 @@ function safeStem(filename) {
   return stem || 'file';
 }
 
-function publicQueueItem(item) {
+function publicQueueItem(item, includeResults = true) {
   const entry = {
     id: item.id,
     filename: item.filename,
@@ -386,13 +386,18 @@ function publicQueueItem(item) {
     truncated: Boolean(item.truncated),
     warnings: [...(item.warnings || [])]
   };
+  if (includeResults) {
+    entry.output_dir = item.output_dir || null;
+    entry.result_files = [...(item.result_files || [])];
+  }
   if (item.input_type === 'pdf') {
     entry.page_truncated = [...(item.page_truncated || [])];
   }
   return entry;
 }
 
-function queueSummary() {
+// Diagnostics leave out includeResults, like the backend: result folders are named after the documents.
+function queueSummary(includeResults = true) {
   const currentItem = queueItems.find((item) => item.status === 'processing');
   return {
     total: queueItems.length,
@@ -404,11 +409,12 @@ function queueSummary() {
     cancel_requested: queueCancelRequested,
     is_processing: queueProcessing,
     can_retry_failed: queueItems.some((item) => item.status === 'failed'),
-    items: queueItems.map(publicQueueItem),
+    items: queueItems.map((item) => publicQueueItem(item, includeResults)),
     current_file: currentItem
       ? {
           id: currentItem.id,
           filename: currentItem.filename,
+          prompt_type: currentItem.options.prompt_type,
           image_path: currentItem.current_image_path,
           progress: currentItem.progress,
           progress_detail: currentItem.progress_detail
@@ -676,6 +682,9 @@ async function processQueueItem(item, queueFolder, position, total) {
   const rawTokens = buildMockRawTokens();
   item.status = 'processing';
   item.error = null;
+  // Like ocr_server.process_queue_item: the folder exists, and is reported, from the start.
+  fs.mkdirSync(itemDir, { recursive: true });
+  item.output_dir = itemDir;
   log('INFO', `Processing [${position + 1}/${total}] ${item.filename}`);
 
   for (let pageNum = 1; pageNum <= pageCount; pageNum += 1) {
@@ -685,7 +694,9 @@ async function processQueueItem(item, queueFolder, position, total) {
     }
     if (queueCancelRequested && pageNum > 1) {
       writeItemMetadata(itemDir, item, null, 'canceled');
-      Object.assign(item, { status: 'pending', progress: 0, progress_detail: null, current_image_path: null });
+      Object.assign(item, {
+        status: 'pending', progress: 0, progress_detail: null, current_image_path: null, output_dir: null, result_files: []
+      });
       return null;
     }
     item.progress_detail = `Page ${pageNum}/${pageCount}`;
@@ -711,7 +722,9 @@ async function processQueueItem(item, queueFolder, position, total) {
     const message = 'Simulated inference failure (mock)';
     log('ERROR', `Queue item ${item.id} failed: ${message}`);
     writeItemMetadata(itemDir, item, null, 'failed', message);
-    Object.assign(item, { status: 'failed', error: message, progress_detail: null, current_image_path: null });
+    Object.assign(item, {
+      status: 'failed', error: message, progress_detail: null, current_image_path: null, output_dir: itemDir
+    });
     return { id: item.id, filename: item.filename, status: 'failed', error: message, output_dir: itemDir };
   }
   const result = mockOcrResult(item.filename, item.options);
@@ -723,6 +736,7 @@ async function processQueueItem(item, queueFolder, position, total) {
     progress_detail: null,
     current_image_path: null,
     output_dir: itemDir,
+    result_files: result.result_files,
     truncated: result.truncated,
     page_truncated: result.page_truncated || null,
     warnings: result.warnings
@@ -1129,10 +1143,37 @@ async function handleRequest(req, res) {
     for (const item of queueItems) {
       if (item.status === 'failed') {
         retried += 1;
-        Object.assign(item, { status: 'pending', progress: 0, progress_detail: null, error: null });
+        Object.assign(item, { status: 'pending', progress: 0, progress_detail: null, error: null, output_dir: null,
+          result_files: [] });
       }
     }
     sendJson(res, { status: 'success', success: true, retried, missing: 0, missing_items: [] });
+    return;
+  }
+
+  if (req.method === 'POST' && /^\/queue\/retry\/\d+$/.test(pathname)) {
+    const itemId = Number(pathname.slice('/queue/retry/'.length));
+    const item = queueItems.find((entry) => entry.id === itemId);
+    if (!item) {
+      sendError(res, 404, 'not_found', 'Item not found');
+      return;
+    }
+    if (item.status === 'processing' || queueProcessing) {
+      sendError(res, 409, 'busy', 'Cannot retry an item while the queue is processing.');
+      return;
+    }
+    if (!['failed', 'canceled'].includes(item.status)) {
+      sendError(res, 409, 'not_retryable',
+        `Only failed or canceled items can be retried; this one is ${item.status}.`, { item_status: item.status });
+      return;
+    }
+    // Like ocr_server.reset_queue_item (the mock keeps no uploaded copies, so input_missing never happens).
+    Object.assign(item, {
+      status: 'pending', progress: 0, progress_detail: null, current_image_path: null, error: null,
+      output_dir: null, result_files: [], truncated: false, warnings: [],
+      page_truncated: item.input_type === 'pdf' ? [] : null
+    });
+    sendJson(res, { status: 'success', success: true, item: publicQueueItem(item) });
     return;
   }
 
@@ -1205,7 +1246,7 @@ async function handleRequest(req, res) {
         device: 'cpu',
         last_load_error: lastLoadError
       },
-      queue: queueSummary(),
+      queue: queueSummary(false),
       progress: progressData,
       logs_tail: logTail.slice()
     });

@@ -16,6 +16,8 @@
 
   const SUMMARY_MAX_GRAPHEMES = 200;
   const RESTART_BACKEND = 'restart-backend';
+  const EXPORT_DIAGNOSTICS = 'export-diagnostics';
+  const DEFAULT_TYPES_LABEL = 'JPG, JPEG, PNG, GIF, BMP, WEBP or PDF';
 
   // First match wins. action: what the UI can offer next to the message.
   const ERROR_RULES = [
@@ -72,7 +74,11 @@
     if (typeof error.message === 'string') {
       return error.message.trim();
     }
-    return String(error).trim();
+    // An IPC failure: {success: false, error, error_code, data}.
+    if (typeof error.error === 'string') {
+      return error.error.trim();
+    }
+    return typeof error === 'object' ? '' : String(error).trim();
   }
 
   function firstLine(text) {
@@ -80,22 +86,179 @@
     return format.truncateGraphemes(line.trim(), SUMMARY_MAX_GRAPHEMES);
   }
 
+  // 'Page 9 is out of range' -> 'Page 9 is out of range.'
+  function asSentence(text) {
+    return /[.!?:…]$/.test(text) ? text : `${text}.`;
+  }
+
+  // The backend's own first line followed by what to do, or `fallback`.
+  function withBackendText(text, next, fallback) {
+    const line = firstLine(text);
+    return line ? [asSentence(line), next].filter(Boolean).join(' ') : fallback;
+  }
+
+  // error_code (the backend's, see docs/backend-api.md, or main's IPC codes)
+  // -> what the user can do. summary(ctx) gets {text, data, typesLabel}.
+  // generic: the text rules above are tried first, as the code says little.
+  const CODE_RULES = {
+    no_file: {
+      summary: () => 'No file reached the OCR engine. Select the file again, then try again.'
+    },
+    invalid_parameter: {
+      summary: ({ text }) => withBackendText(text, 'Change the setting, then try again.',
+        'A setting is not valid. Check the OCR settings, then try again.')
+    },
+    unsupported_file: {
+      summary: ({ typesLabel }) => `This file is not a supported image or PDF. Use a ${typesLabel} file.`
+    },
+    pdf_invalid: {
+      summary: () => "This PDF can't be read. It may be damaged or password-protected. Remove the password or use another copy."
+    },
+    invalid_input: {
+      summary: () => "The OCR engine couldn't store or read the upload. Make sure the disk has free space, then try again."
+    },
+    too_large: {
+      summary: ({ text, data }) => ((data && data.queue_full) || /\bqueue is full\b/i.test(text)
+        ? 'The queue is full. Process or clear it, then add the rest.'
+        : withBackendText(text, 'Use a smaller file or fewer pages.',
+          'The file is over a size limit. Use a smaller file or fewer pages.'))
+    },
+    busy: {
+      summary: ({ data }) => (data && data.running_job === 'ocr'
+        ? 'Another OCR run is in progress. Wait for it to finish, then try again.'
+        : 'The queue is running. Wait for it to finish or cancel it, then try again.')
+    },
+    not_processing: {
+      summary: () => 'The queue is not running anymore.'
+    },
+    not_loading: {
+      summary: () => 'The model is not loading anymore.'
+    },
+    not_found: {
+      summary: () => 'This item is no longer in the queue.'
+    },
+    not_retryable: {
+      summary: () => 'Only failed or canceled items can be retried.'
+    },
+    input_missing: {
+      summary: () => "The uploaded copy of this file is gone, so it can't run again. Add the file to the queue again."
+    },
+    unsupported_hardware: {
+      summary: () => "This computer can't run the OCR model. It needs an Apple Silicon Mac with macOS 14 or later, " +
+        'or a Windows or Linux PC with an NVIDIA GPU.'
+    },
+    offline_model_missing: {
+      summary: () => "The model isn't downloaded yet and huggingface.co can't be reached. " +
+        'Connect to the internet, then load the model again.'
+    },
+    download_failed: {
+      summary: () => 'The model download failed. Check the internet connection, any proxy, and free disk space, ' +
+        'then load the model again.'
+    },
+    load_failed: {
+      generic: true,
+      summary: () => "The model couldn't be loaded. Close other apps to free memory, then try again. " +
+        'If it keeps failing, export diagnostics and report an issue.',
+      action: EXPORT_DIAGNOSTICS
+    },
+    cancelled: {
+      summary: () => 'Model loading was canceled. Choose Load Model to start it again.'
+    },
+    ocr_failed: {
+      generic: true,
+      summary: () => 'OCR failed on this file. Try again; if it keeps failing, choose a smaller Size setting.',
+      action: EXPORT_DIAGNOSTICS
+    },
+    queue_failed: {
+      generic: true,
+      summary: () => 'The queue run stopped because of an error. Export Diagnostics has the details.',
+      action: EXPORT_DIAGNOSTICS
+    },
+    // The backend's message says how to install Tesseract on this platform.
+    tesseract_missing: {
+      summary: ({ text }) => withBackendText(text, '', 'Searchable PDFs need Tesseract OCR, which is not installed.')
+    },
+    language_missing: {
+      summary: ({ text }) => withBackendText(text, 'Choose another language, or install its Tesseract language data.',
+        'Tesseract has no data for this language. Choose another language, or install its language data.')
+    },
+    tesseract_failed: {
+      generic: true,
+      summary: () => "Tesseract couldn't add the text layer. Try again; if it keeps failing, export diagnostics.",
+      action: EXPORT_DIAGNOSTICS
+    },
+    internal_error: {
+      generic: true,
+      summary: () => 'The OCR engine reported an internal error. Export Diagnostics has the details.',
+      action: EXPORT_DIAGNOSTICS
+    },
+    // Codes from main: lib/backend-requests.js, lib/queue-item-results.js and
+    // the queue item actions in main.js.
+    backend_unreachable: {
+      generic: true,
+      summary: () => "The OCR engine isn't running. Restart it, then try again.",
+      action: RESTART_BACKEND
+    },
+    request_failed: {
+      generic: true,
+      summary: ({ text }) => withBackendText(text, 'Try again.', 'The OCR engine refused the request. Try again.')
+    },
+    file_missing: {
+      summary: ({ text }) => (/^The result file\b/.test(text)
+        ? 'The result file of this item was moved or deleted.'
+        : 'The file was moved or deleted. Select it again.')
+    },
+    file_unreadable: {
+      generic: true,
+      summary: () => "The file can't be read. Check that it still exists and that the app may open it."
+    },
+    folder_missing: {
+      summary: () => 'The results folder of this item was moved or deleted.'
+    },
+    no_results: {
+      summary: () => 'This item has no saved results yet.'
+    },
+    result_too_large: {
+      summary: () => 'This result is too large to copy. Open its folder instead.'
+    }
+  };
+
+  function errorCodeOf(error) {
+    return error && typeof error === 'object' && typeof error.error_code === 'string' ? error.error_code : '';
+  }
+
   /**
-   * {summary, details, action} for an error string or Error. summary is one
-   * readable sentence; details is the original text whenever it says more
-   * than the summary (else ''); action is 'restart-backend' or null.
+   * {summary, details, action} for an error string, Error or IPC failure
+   * ({error, error_code, data}). summary is a readable sentence that says
+   * what to do next; details is the original text whenever it says more than
+   * the summary (else ''); action is 'restart-backend', 'export-diagnostics'
+   * or null. options.typesLabel names the supported file types.
    */
-  function describeError(error) {
+  function describeError(error, { typesLabel = DEFAULT_TYPES_LABEL } = {}) {
     const text = toText(error);
-    if (!text) {
+    const code = errorCodeOf(error);
+    const codeRule = Object.prototype.hasOwnProperty.call(CODE_RULES, code) ? CODE_RULES[code] : null;
+    const textRule = text && (!codeRule || codeRule.generic)
+      ? ERROR_RULES.find((entry) => entry.pattern.test(text))
+      : null;
+    let summary;
+    let action = null;
+    if (textRule) {
+      summary = textRule.summary;
+      action = textRule.action || null;
+    } else if (codeRule) {
+      const data = error.data && typeof error.data === 'object' ? error.data : null;
+      summary = codeRule.summary({ text, data, typesLabel });
+      action = codeRule.action || null;
+    } else if (text) {
+      summary = firstLine(text);
+    } else {
       return { summary: 'Something went wrong.', details: '', action: null };
     }
-    const rule = ERROR_RULES.find((entry) => entry.pattern.test(text));
-    const summary = rule ? rule.summary : firstLine(text);
     return {
       summary,
-      details: text === summary ? '' : text,
-      action: rule && rule.action ? rule.action : null
+      details: !text || text === summary ? '' : text,
+      action
     };
   }
 
@@ -163,6 +326,8 @@
   }
 
   return {
+    CODE_RULES,
+    EXPORT_DIAGNOSTICS,
     RESTART_BACKEND,
     describeError,
     describeStartupFailure

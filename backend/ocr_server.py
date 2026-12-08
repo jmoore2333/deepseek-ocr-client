@@ -1676,12 +1676,15 @@ def reset_queue_item(item, status='pending'):
     item['current_image_path'] = None
     item['error'] = None
     item['result'] = None
+    item['result_files'] = []
+    item['output_dir'] = None
     item['truncated'] = False
     item['page_truncated'] = [] if item.get('input_type') == 'pdf' else None
     item['warnings'] = []
 
 
-def public_queue_item(item):
+def public_queue_item(item, include_results=True):
+    """An item as /queue/status reports it; include_results adds its result folder and file names."""
     entry = {
         'id': item['id'],
         'filename': item['filename'],
@@ -1693,6 +1696,9 @@ def public_queue_item(item):
         'truncated': bool(item.get('truncated')),
         'warnings': list(item.get('warnings') or []),
     }
+    if include_results:
+        entry['output_dir'] = item.get('output_dir')
+        entry['result_files'] = list(item.get('result_files') or [])
     if item.get('input_type') == 'pdf':
         entry['page_truncated'] = list(item.get('page_truncated') or [])
     return entry
@@ -1704,7 +1710,8 @@ def get_recent_backend_logs(limit=250):
     return list(BACKEND_LOG_BUFFER)[-limit:]
 
 
-def get_queue_summary():
+def get_queue_summary(include_results=True):
+    """The /queue/status body. Diagnostics leave out the result folders: they are named after the documents."""
     with queue_lock:
         current_item = next((item for item in processing_queue if item['status'] == 'processing'), None)
         summary = {
@@ -1717,10 +1724,11 @@ def get_queue_summary():
             'cancel_requested': queue_cancel_requested,
             'is_processing': queue_processing_active,
             'can_retry_failed': any(item['status'] == 'failed' for item in processing_queue),
-            'items': [public_queue_item(item) for item in processing_queue],
+            'items': [public_queue_item(item, include_results) for item in processing_queue],
             'current_file': {
                 'id': current_item['id'],
                 'filename': current_item['filename'],
+                'prompt_type': current_item['options'].prompt_type,
                 'image_path': current_item.get('current_image_path'),
                 'progress': current_item['progress'],
                 'progress_detail': current_item.get('progress_detail')
@@ -1784,7 +1792,7 @@ def collect_runtime_diagnostics():
             'disk_used_bytes': disk_usage.used,
             'disk_free_bytes': disk_usage.free
         },
-        'queue': get_queue_summary(),
+        'queue': get_queue_summary(include_results=False),
         'progress': progress_snapshot,
         'logs_tail': get_recent_backend_logs()
     }
@@ -2229,6 +2237,7 @@ def process_queue_item(item, queue_folder, done_count, total_estimate):
             item['progress_detail'] = None
             item['current_image_path'] = None
             item['result'] = result['result']
+            item['result_files'] = list(result['result_files'])
             item['truncated'] = result['truncated']
             item['page_truncated'] = result.get('page_truncated') if item['input_type'] == 'pdf' else None
             item['warnings'] = list(item.get('warnings') or []) + [
@@ -2445,6 +2454,36 @@ def retry_failed_queue_items():
             retried += 1
     return jsonify({'status': 'success', 'success': True, 'retried': retried, 'missing': len(missing_items),
                     'missing_items': missing_items})
+
+
+# Items that did not finish and may run again. A cancelled run puts the item it stopped back to pending
+# itself, so 'canceled' only matters for an item that is ever reported that way.
+RETRYABLE_QUEUE_STATUSES = ('failed', 'canceled')
+
+
+@app.route('/queue/retry/<int:item_id>', methods=['POST'])
+def retry_queue_item(item_id):
+    """Move one failed or canceled item back to pending, like Retry Failed does for all of them.
+
+    Refused during a queue run (as Retry Failed is): the run's summary lists each item once.
+    """
+    with queue_lock:
+        item = next((entry for entry in processing_queue if entry['id'] == item_id), None)
+        if item is None:
+            return error_response(404, 'not_found', 'Item not found')
+        if item['status'] == 'processing' or queue_processing_active:
+            return error_response(409, 'busy', 'Cannot retry an item while the queue is processing.')
+        if item['status'] not in RETRYABLE_QUEUE_STATUSES:
+            return error_response(409, 'not_retryable',
+                                  f"Only failed or canceled items can be retried; this one is {item['status']}.",
+                                  item_status=item['status'])
+        if not queue_item_has_input(item):
+            message = 'The uploaded copy of this file is no longer available. Remove it and add the file again.'
+            item['error'] = message
+            return error_response(409, 'input_missing', message)
+        reset_queue_item(item)
+        entry = public_queue_item(item)
+    return jsonify({'status': 'success', 'success': True, 'item': entry})
 
 
 @app.route('/queue/remove/<int:item_id>', methods=['DELETE'])

@@ -35,10 +35,13 @@ function subscribe(channel, callback) {
 }
 
 contextBridge.exposeInMainWorld('appAPI', {
+  // 'darwin', 'win32' or 'linux': names the file manager in button labels.
+  platform: process.platform,
+
   onStartupStatus: (callback) => subscribe('startup-status', callback),
   getStartupStatus: () => ipcRenderer.invoke('get-startup-status'),
 
-  // Backend lifecycle: { state: 'starting'|'ready'|'exited'|'restarting'|'error', message, code, stderrTail }
+  // Backend lifecycle: { state: 'starting'|'ready'|'exited'|'restarting'|'error', message, code, hint, stderrTail }
   onBackendState: (callback) => subscribe('backend-state', callback),
   getBackendState: () => ipcRenderer.invoke('get-backend-state'),
   restartBackend: () => ipcRenderer.invoke('restart-backend'),
@@ -50,6 +53,8 @@ contextBridge.exposeInMainWorld('appAPI', {
   cancelModelLoad: () => ipcRenderer.invoke('cancel-model-load'),
   getModelInfo: () => ipcRenderer.invoke('get-model-info'),
 
+  // { success, extensions: ['.jpg', ...] }: the one list of input types (lib/input-types.js).
+  getSupportedInputTypes: () => ipcRenderer.invoke('get-supported-input-types'),
   selectImage: () => ipcRenderer.invoke('select-image'),
   selectImages: () => ipcRenderer.invoke('select-images'),
   selectFolder: () => ipcRenderer.invoke('select-folder'),
@@ -70,8 +75,9 @@ contextBridge.exposeInMainWorld('appAPI', {
     return result && result.success ? result.filePath : null;
   },
   listFolderInputs: (folderPath) => ipcRenderer.invoke('list-folder-inputs', folderPath),
-  // Opens the last queue run's folder (or the outputs folder); main decides which.
-  openFolder: () => ipcRenderer.invoke('open-folder'),
+  // Opens the folder of the last 'queue' run (the default) or 'single' OCR run,
+  // or the outputs folder; main decides which folder that is.
+  openFolder: (target) => ipcRenderer.invoke('open-folder', { target: target === 'single' ? 'single' : 'queue' }),
   // https links only; other sites ask the user first.
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
 
@@ -86,6 +92,11 @@ contextBridge.exposeInMainWorld('appAPI', {
   resumeQueue: () => ipcRenderer.invoke('resume-queue'),
   cancelQueue: () => ipcRenderer.invoke('cancel-queue'),
   retryFailedQueue: () => ipcRenderer.invoke('retry-failed-queue'),
+  // Per-item actions by the backend's item id; main finds the item's folder and files.
+  retryQueueItem: (itemId) => ipcRenderer.invoke('retry-queue-item', itemId),
+  openQueueItemFolder: (itemId) => ipcRenderer.invoke('open-queue-item-folder', itemId),
+  showQueueItemResult: (itemId) => ipcRenderer.invoke('show-queue-item-result', itemId),
+  copyQueueItemResult: (itemId) => ipcRenderer.invoke('copy-queue-item-result', itemId),
 
   runPreflightCheck: () => ipcRenderer.invoke('run-preflight-check'),
   exportDiagnostics: () => ipcRenderer.invoke('export-diagnostics'),

@@ -373,6 +373,48 @@ body[data-ui-mode="advanced"] .basic-only,
     margin-top: 10px;
 }
 
+.startup-hint {
+    margin-top: 6px;
+    font-size: 13px;
+    color: var(--ink-1);
+    overflow-wrap: anywhere;
+}
+
+.startup-code {
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-3);
+}
+
+.startup-cancel {
+    margin-top: 10px;
+}
+
+/* Notes under a single result: cut-off pages, warnings, changed settings. */
+.result-notes {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 10px;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(216, 173, 87, 0.42);
+    background: rgba(216, 173, 87, 0.12);
+    color: var(--warning-ink);
+    font-size: 12px;
+    max-height: 30%;
+    overflow-y: auto;
+    flex-shrink: 0;
+}
+
+.result-note-warnings {
+    margin: 0;
+    padding-inline-start: 18px;
+    overflow-wrap: anywhere;
+    unicode-bidi: plaintext;
+}
+
 .startup-progress-track,
 .progress-bar-container {
     width: 100%;
@@ -764,6 +806,7 @@ input[aria-invalid="true"] {
 
 .queue-item {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -778,9 +821,10 @@ input[aria-invalid="true"] {
     margin-bottom: 0;
 }
 
+/* The buttons wrap below the name when the column is narrow. */
 .queue-item-info {
     min-width: 0;
-    flex: 1;
+    flex: 1 1 140px;
 }
 
 .queue-item-filename {
@@ -810,6 +854,11 @@ input[aria-invalid="true"] {
 .queue-item.failed {
     border-color: rgba(215, 111, 105, 0.45);
     background: rgba(215, 111, 105, 0.16);
+}
+
+.queue-item.canceled {
+    border-color: rgba(186, 165, 123, 0.4);
+    background: rgba(186, 165, 123, 0.1);
 }
 
 .status-badge {
@@ -846,10 +895,43 @@ input[aria-invalid="true"] {
     color: #ffd6d3;
 }
 
+.status-badge.canceled {
+    border-color: rgba(186, 165, 123, 0.4);
+    background: rgba(186, 165, 123, 0.16);
+    color: #f5dfbb;
+}
+
 .queue-item-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    justify-content: flex-end;
     gap: 6px;
+    margin-inline-start: auto;
+}
+
+.queue-item-actions:empty {
+    display: none;
+}
+
+.queue-item-action {
+    border: 1px solid var(--border-strong);
+    background: rgba(255, 249, 240, 0.08);
+    color: var(--ink-1);
+    border-radius: 999px;
+    padding: 4px 9px;
+    font-family: var(--font-ui);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.queue-item-action:hover:not(:disabled) {
+    background: rgba(255, 249, 240, 0.16);
+}
+
+.queue-item-action:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
 }
 
 .queue-item-remove {
@@ -862,8 +944,14 @@ input[aria-invalid="true"] {
     cursor: pointer;
 }
 
-.queue-item-remove:hover {
+.queue-item-remove:hover:not(:disabled) {
     background: rgba(215, 111, 105, 0.25);
+}
+
+/* Files dragged over the queue panel are added to the queue. */
+.queue-panel.is-drag-over {
+    outline: 2px dashed rgba(245, 165, 116, 0.82);
+    outline-offset: -4px;
 }
 
 .queue-progress {
@@ -1295,6 +1383,15 @@ input[aria-invalid="true"] {
     color: var(--error-ink);
     font-weight: 700;
     margin-bottom: 4px;
+}
+
+.result-error-details {
+    margin-top: 6px;
+    color: var(--ink-3);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 
 .queue-summary {

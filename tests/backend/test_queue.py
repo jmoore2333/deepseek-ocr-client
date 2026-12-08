@@ -256,6 +256,120 @@ class FailureAndRetryTests(QueueTestCase):
         return AUTH_HEADERS
 
 
+class StatusFieldTests(QueueTestCase):
+    def test_completed_items_name_their_result_folder_and_files(self):
+        self.responses += [Response(), Response(error=RuntimeError('GPU hiccup'))]
+        self.add((png_bytes(), 'done.png'), (png_bytes(), 'broken.png'), prompt_type='ocr')
+        pending = self.items()['done.png']
+        self.assertEqual((pending['output_dir'], pending['result_files']), (None, []))
+        body = self.process()
+        done = self.items()['done.png']
+        reported = next(entry for entry in body['results'] if entry['filename'] == 'done.png')
+        self.assertEqual(done['output_dir'], reported['output_dir'])
+        self.assertEqual(Path(done['output_dir']).parent, Path(body['queue_folder']))
+        self.assertEqual(done['result_files'], ['result.txt', 'raw_tokens.txt'])
+        self.assertTrue(all((Path(done['output_dir']) / name).is_file() for name in done['result_files']))
+        self.assertEqual(self.items()['broken.png']['result_files'], [])
+
+        # Diagnostics leave out the result folders: they are named after the documents.
+        diagnostics_items = self.get('/diagnostics').get_json()['queue']['items']
+        self.assertEqual([key for item in diagnostics_items for key in ('output_dir', 'result_files') if key in item],
+                         [])
+
+    def test_the_current_file_reports_its_own_prompt_type(self):
+        gate = threading.Event()
+        self.responses.append(Response(gate=gate))
+        self.add((png_bytes(), 'figure.png'), prompt_type='figure')
+        thread, result = self.in_thread(self.post, '/queue/process')
+        self.wait_for_call(1)
+        current = self.status()['current_file']
+        self.assertEqual((current['filename'], current['prompt_type']), ('figure.png', 'figure'))
+        gate.set()
+        thread.join(30)
+        self.assertEqual(result['response'].status_code, 200)
+        self.assertIsNone(self.status()['current_file'])
+
+
+class RetryItemTests(QueueTestCase):
+    def retry(self, item_id):
+        return self.post(f'/queue/retry/{item_id}')
+
+    def test_a_failed_item_goes_back_to_pending_and_runs_again(self):
+        self.responses += [Response(error=RuntimeError('GPU hiccup')), Response(), Response()]
+        self.add((png_bytes(), 'a.png'), (png_bytes(), 'b.png'))
+        self.process()
+        failed = self.items()['a.png']
+        self.assertEqual(failed['status'], 'failed')
+
+        response = self.retry(failed['id'])
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        item = response.get_json()['item']
+        self.assertEqual((item['id'], item['status'], item['error'], item['output_dir']),
+                         (failed['id'], 'pending', None, None))
+        self.assertEqual(self.items()['b.png']['status'], 'completed')  # Only that item changed.
+        second = self.process()
+        self.assertEqual((second['completed'], second['failed'], second['total']), (1, 0, 1))
+        self.assertEqual(self.items()['a.png']['status'], 'completed')
+
+    def test_unknown_items_and_items_that_cannot_be_retried_are_refused(self):
+        self.add((png_bytes(), 'waiting.png'))
+        unknown = self.retry(9999)
+        self.assertEqual((unknown.status_code, unknown.get_json()['error_code']), (404, 'not_found'))
+        waiting = self.items()['waiting.png']
+        refused = self.retry(waiting['id'])
+        self.assertEqual((refused.status_code, refused.get_json()['error_code'], refused.get_json()['item_status']),
+                         (409, 'not_retryable', 'pending'))
+        self.process()
+        completed = self.retry(waiting['id'])
+        self.assertEqual((completed.status_code, completed.get_json()['error_code']), (409, 'not_retryable'))
+        self.assertEqual(self.items()['waiting.png']['status'], 'completed')
+        without_token = self.client.post(f"/queue/retry/{waiting['id']}", headers={'Host': AUTH_HEADERS['Host']})
+        self.assertEqual(without_token.status_code, 401)
+
+    def test_the_item_being_processed_is_busy(self):
+        gate = threading.Event()
+        self.responses.append(Response(gate=gate))
+        self.add((png_bytes(), 'slow.png'))
+        thread, _result = self.in_thread(self.post, '/queue/process')
+        self.wait_for_call(1)
+        busy = self.retry(self.items()['slow.png']['id'])
+        self.assertEqual((busy.status_code, busy.get_json()['error_code']), (409, 'busy'))
+        gate.set()
+        thread.join(30)
+        self.assertEqual(self.items()['slow.png']['status'], 'completed')
+
+    def test_a_failed_item_waits_for_the_run_to_end(self):
+        # Like Retry Failed: during a run nothing is retried, so the run's summary lists each item once.
+        gate = threading.Event()
+        self.responses += [Response(error=RuntimeError('boom')), Response(gate=gate), Response()]
+        self.add((png_bytes(), 'flaky.png'), (png_bytes(), 'slow.png'))
+        thread, result = self.in_thread(self.post, '/queue/process')
+        self.wait_for_call(2)
+        busy = self.retry(self.items()['flaky.png']['id'])
+        self.assertEqual((busy.status_code, busy.get_json()['error_code']), (409, 'busy'))
+        self.assertEqual(self.items()['flaky.png']['status'], 'failed')
+        gate.set()
+        thread.join(30)
+        body = result['response'].get_json()
+        self.assertEqual([(entry['filename'], entry['status']) for entry in body['results']],
+                         [('flaky.png', 'failed'), ('slow.png', 'completed')])
+        self.assertEqual(self.retry(self.items()['flaky.png']['id']).status_code, 200)
+        self.assertEqual(self.process()['completed'], 1)
+        self.assertEqual(self.items()['flaky.png']['status'], 'completed')
+
+    def test_an_item_whose_input_is_gone_stays_failed(self):
+        self.responses.append(Response(error=RuntimeError('boom')))
+        self.add((png_bytes(), 'a.png'))
+        self.process()
+        with ocr_server.queue_lock:
+            os.remove(ocr_server.processing_queue[0]['input_path'])
+        response = self.retry(self.items()['a.png']['id'])
+        self.assertEqual((response.status_code, response.get_json()['error_code']), (409, 'input_missing'))
+        item = self.items()['a.png']
+        self.assertEqual(item['status'], 'failed')
+        self.assertIn('no longer available', item['error'])
+
+
 class MidRunTests(QueueTestCase):
     def test_items_added_or_removed_during_a_run(self):
         gate = threading.Event()

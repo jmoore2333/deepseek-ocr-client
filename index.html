@@ -61,9 +61,12 @@
                     <span id="startup-percent" class="startup-percent">0%</span>
                 </div>
                 <div id="startup-message" class="startup-message" role="status" aria-live="polite">Preparing application...</div>
+                <p id="startup-hint" class="startup-hint" dir="auto" hidden></p>
+                <p id="startup-code" class="startup-code" hidden></p>
                 <div class="startup-progress-track">
                     <div id="startup-progress-bar" class="startup-progress-bar"></div>
                 </div>
+                <button id="cancel-setup-btn" class="btn btn-small startup-cancel" hidden>Cancel Setup</button>
                 <details id="startup-details" class="startup-details" hidden>
                     <summary>Details</summary>
                     <pre id="startup-details-text" class="startup-details-text" tabindex="0"></pre>
@@ -164,6 +167,7 @@
 
                         <div class="controls-buttons">
                             <button id="load-model-btn" class="btn btn-secondary" disabled>Load Model</button>
+                            <button id="cancel-load-btn" class="btn btn-secondary" hidden>Cancel Load</button>
                             <button id="ocr-btn" class="btn btn-primary" disabled>
                                 <span id="ocr-btn-text">Run OCR</span>
                             </button>
@@ -188,7 +192,7 @@
                     </div>
 
                     <div id="queue-list" class="queue-list">
-                        <p class="queue-empty">Queue is empty. Add files to begin.</p>
+                        <p class="queue-empty">Queue is empty. Add files or drop them here.</p>
                     </div>
 
                     <div class="queue-progress">
@@ -255,12 +259,15 @@
                             <button id="view-boxes-btn" class="btn btn-small advanced-only" style="display: none;">View Boxes Image</button>
                             <button id="view-tokens-btn" class="btn btn-small advanced-only" style="display: none;">View Raw Tokens</button>
                             <button id="copy-btn" class="btn btn-small" style="display: none;">Copy to Clipboard</button>
+                            <button id="open-result-folder-btn" class="btn btn-small" style="display: none;">Open Folder</button>
                             <button id="download-searchable-pdf-btn" class="btn btn-small" style="display: none;">Save Searchable PDF</button>
                             <button id="download-zip-btn" class="btn btn-small" style="display: none;">Download ZIP</button>
                         </div>
                     </div>
 
                     <div id="message-banner" class="message-region" role="status" aria-live="polite"></div>
+
+                    <div id="result-notes" class="result-notes" role="note" aria-label="Notes on this result" hidden></div>
 
                     <div id="model-progress" class="loading-indicator" style="display: none;">
                         <div class="spinner"></div>
@@ -327,6 +334,11 @@
     <script src="ui/controls.js"></script>
     <script src="ui/retention-view.js"></script>
     <script src="ui/queue-summary.js"></script>
+    <script src="ui/input-types.js"></script>
+    <script src="ui/queue-items.js"></script>
+    <script src="ui/result-notes.js"></script>
+    <script src="ui/model-load.js"></script>
+    <script src="ui/setup-status.js"></script>
     <script src="renderer.js"></script>
 </body>
 </html>
