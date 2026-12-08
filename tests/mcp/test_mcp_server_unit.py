@@ -3,6 +3,7 @@
 Needs mcp>=1.25,<2 and httpx (requirements.txt); skipped without them.
 Run: python -m unittest discover -s tests/mcp
 """
+import ast
 import asyncio
 import importlib.util
 import json
@@ -499,6 +500,81 @@ class ExportDestinationTests(TempDirTestCase):
         self.assertEqual(message, "processing: Page 2/3 (50%)")
 
 
+def backend_combine_pdf_results():
+    """combine_pdf_results from backend/ocr_server.py, without importing the backend (torch, flask...)."""
+    source = (PROJECT_ROOT / "backend" / "ocr_server.py").read_text(encoding="utf-8")
+    node = next(
+        item for item in ast.parse(source).body
+        if isinstance(item, ast.FunctionDef) and item.name == "combine_pdf_results"
+    )
+    namespace: dict = {}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "ocr_server.py", "exec"), namespace)  # noqa: S102
+    return namespace["combine_pdf_results"]
+
+
+class PageTextTests(TempDirTestCase):
+    """include_page_texts splits the text the queue saved with the backend's own combine_pdf_results."""
+
+    PAGES = ["First page.\n\n## Not a page marker\n\nMore.", "", "Third\n--- Page 4 ---inline", "  Last  "]
+
+    def test_split_undoes_the_backend_combination(self):
+        combine = backend_combine_pdf_results()
+        for prompt_type in ("document", "free", "ocr"):
+            for labels in ([1, 2, 3, 4], [2, 9, 10, 11], [1, 10, 11, 100]):
+                with self.subTest(prompt_type=prompt_type, labels=labels):
+                    text = combine(self.PAGES, prompt_type, page_labels=labels)
+                    split = server.split_pdf_text(text, labels, prompt_type)
+                    cleaned = [page.strip() for page in self.PAGES]
+                    if prompt_type == "document":
+                        cleaned = [page or "(No text extracted)" for page in cleaned]
+                    self.assertEqual(split, cleaned)
+
+    def test_ambiguous_or_foreign_text_is_not_split(self):
+        combine = backend_combine_pdf_results()
+        fooled = combine(["one\n\n## Page 2\n\nfake", "two"], "document", page_labels=[1, 2])
+        self.assertIsNone(server.split_pdf_text(fooled, [1, 2], "document"))
+        plain = combine(["a", "b"], "document", page_labels=[1, 2])
+        self.assertIsNone(server.split_pdf_text(plain, [1, 3], "document"))
+        self.assertIsNone(server.split_pdf_text(plain, [2, 1], "document"))
+        self.assertIsNone(server.split_pdf_text(plain, [1, 2], "free"))
+        self.assertIsNone(server.split_pdf_text("no markers", [1], "document"))
+        self.assertIsNone(server.split_pdf_text(plain, None, "document"))
+        self.assertEqual(server.split_pdf_text("## Page 1\n\nx", [1], "document"), ["x"])
+        self.assertIsNone(server.split_pdf_text("## Page 10\n\nx", [1], "document"))
+
+    def write_result(self, pages, labels, prompt_type="document"):
+        folder = self.root / "queue_1" / "file_001_doc"
+        folder.mkdir(parents=True)
+        text = backend_combine_pdf_results()(pages, prompt_type, page_labels=labels)
+        (folder / ("result.mmd" if prompt_type == "document" else "result.txt")).write_text(text, encoding="utf-8")
+        meta = {"page_count": len(pages), "page_labels": labels, "prompt_type": prompt_type}
+        (folder / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+        return str(folder), text
+
+    def test_read_queue_result_returns_the_text_once(self):
+        folder, text = self.write_result(["alpha", "beta"], [3, 4])
+        combined = server.read_queue_result(folder, 1000)
+        self.assertEqual(combined["text"], text)
+        self.assertNotIn("page_texts", combined)
+        per_page = server.read_queue_result(folder, 1000, include_page_texts=True)
+        self.assertNotIn("text", per_page)
+        self.assertEqual(per_page["page_texts"], [{"page": 3, "text": "alpha"}, {"page": 4, "text": "beta"}])
+        self.assertFalse(per_page["inline_text_truncated"])
+        self.assertEqual(per_page["text_chars"], len(text))
+        cut = server.read_queue_result(folder, 7, include_page_texts=True)
+        self.assertEqual(cut["page_texts"], [{"page": 3, "text": "alpha"}, {"page": 4, "text": "be"}])
+        self.assertTrue(cut["inline_text_truncated"])
+        cut = server.read_queue_result(folder, 5, include_page_texts=True)
+        self.assertEqual(cut["page_texts"], [{"page": 3, "text": "alpha"}])
+        self.assertTrue(cut["inline_text_truncated"])
+
+    def test_unsplittable_text_falls_back_to_one_text(self):
+        folder, text = self.write_result(["one\n\n## Page 2\n\nfake", "two"], [1, 2])
+        result = server.read_queue_result(folder, 1000, include_page_texts=True)
+        self.assertEqual(result["text"], text)
+        self.assertIn("page markers", result["page_texts_unavailable"])
+
+
 KEY = bytes([7]) * 16
 FILE_ID = r"<file:[0-9a-f]{8}>"
 
@@ -739,6 +815,12 @@ class ToolRegistryTests(unittest.TestCase):
         self.assertNotIn("download_cache_retention_days", policy)
         self.assertEqual(cleanup["confirmation_id"]["default"], "")
         self.assertTrue(tools["diagnostics_export"].inputSchema["properties"]["include_logs"]["default"])
+        ocr = tools["ocr_process_file"].inputSchema["properties"]
+        self.assertFalse(ocr["include_page_texts"]["default"])
+        self.assertFalse(ocr["include_raw_tokens"]["default"])
+        for name in ("base_size", "image_size", "crop_mode"):
+            with self.subTest(argument=name):
+                self.assertIn("Apple Silicon ignores it", ocr[name]["description"])
 
     def test_presets_use_deepseek_ocr2_sizes(self):
         for name, preset in server.QUALITY_PRESETS.items():
@@ -746,6 +828,9 @@ class ToolRegistryTests(unittest.TestCase):
                 self.assertEqual((preset["base_size"], preset["image_size"]), (1024, 768))
         self.assertFalse(server.QUALITY_PRESETS["fast"]["crop_mode"])
         self.assertTrue(server.QUALITY_PRESETS["balanced"]["crop_mode"])
+        # crop_mode only matters on the NVIDIA runtime; the prompts must not promise more.
+        for text in (server.ocr_single_file("/x.pdf", "fast"), server.ocr_batch_folder("/x", "fast")):
+            self.assertIn("Apple Silicon", text)
 
 
 if __name__ == "__main__":

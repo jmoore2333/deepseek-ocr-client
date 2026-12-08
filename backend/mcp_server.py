@@ -912,8 +912,70 @@ def describe_queue_run(run: QueueRun | None) -> dict | None:
     return described
 
 
-def read_queue_result(output_dir: str | None, max_chars: int) -> dict:
-    """Text and settings of one queue item, read from its output folder."""
+def split_pdf_text(text: str, page_labels, prompt_type: str) -> list[str] | None:
+    """The page texts that backend/ocr_server.py combine_pdf_results joined into one text.
+
+    The queue saves a PDF's pages as one text: "## Page N" + blank line + text
+    (document mode) or "--- Page N ---" + newline + text, joined by blank lines.
+    Returns None unless each page's marker is there exactly once and in order
+    (a page whose own text contains such a line would make the split a guess).
+    """
+    if not isinstance(text, str) or not isinstance(page_labels, list) or not page_labels:
+        return None
+    document = prompt_type == "document"
+    headers = [f"## Page {label}" if document else f"--- Page {label} ---" for label in page_labels]
+    body_start = "\n\n" if document else "\n"
+
+    def marker_lines(header: str) -> list[int]:
+        """Where header stands as a whole line at the start or after a blank line."""
+        found = []
+        at = 0 if text.startswith(header) else text.find("\n\n" + header)
+        while at >= 0:
+            start = at if at == 0 and text.startswith(header) else at + 2
+            if text[start + len(header) : start + len(header) + 1] in ("", "\n"):
+                found.append(start)
+            at = text.find("\n\n" + header, at + 1)
+        return found
+
+    positions: list[int] = []
+    for header in headers:
+        found = marker_lines(header)
+        if len(found) != 1 or (positions and found[0] <= positions[-1]) or (not positions and found[0] != 0):
+            return None
+        positions.append(found[0])
+    pages = []
+    for index, at in enumerate(positions):
+        end = positions[index + 1] - 2 if index + 1 < len(positions) else len(text)
+        body = text[at + len(headers[index]) : end]
+        if body.startswith(body_start):
+            body = body[len(body_start) :]
+        elif body.strip():
+            return None
+        pages.append(body)
+    return pages
+
+
+def _page_texts(text: str, meta: dict, max_chars: int) -> tuple[list[dict] | None, bool]:
+    """[{page, text}] within max_chars in total, and whether anything was cut; (None, False) if not splittable."""
+    pages = split_pdf_text(text, meta.get("page_labels"), meta.get("prompt_type") or "document")
+    if pages is None:
+        return None, False
+    budget = max_chars
+    listed = []
+    for label, body in zip(meta["page_labels"], pages):
+        if budget <= 0:
+            return listed, True
+        listed.append({"page": label, "text": body[:budget]})
+        budget -= len(body)
+    return listed, budget < 0
+
+
+def read_queue_result(output_dir: str | None, max_chars: int, include_page_texts: bool = False) -> dict:
+    """Text and settings of one queue item, read from its output folder.
+
+    With include_page_texts the text is returned per page (page_texts) instead
+    of as one text, when the saved text has the backend's page markers.
+    """
     if not output_dir:
         return {"text": None, "message": "The backend did not report an output folder for this file."}
     folder = Path(output_dir)
@@ -942,6 +1004,15 @@ def read_queue_result(output_dir: str | None, max_chars: int) -> dict:
         details["message"] = f"Cannot read {result_file}: {exc}"
         return details
     details["text_chars"] = len(text)
+    if include_page_texts:
+        page_texts, truncated = _page_texts(text, meta, max_chars)
+        if page_texts is not None:
+            details["inline_text_truncated"] = truncated
+            details["page_texts"] = page_texts
+            return details
+        details["page_texts_unavailable"] = (
+            "The saved text does not have the page markers of this PDF's pages; it is returned as one text."
+        )
     details["inline_text_truncated"] = len(text) > max_chars
     details["text"] = text[:max_chars]
     return details
@@ -1721,15 +1792,30 @@ PromptTypeArg = Annotated[
     PromptType,
     Field(description="document (markdown with layout), ocr (plain text), free (no layout), figure, describe."),
 ]
+# The sizes and crop mode reach the model only on the NVIDIA (torch/CUDA)
+# runtime; the Apple Silicon (MLX) runtime uses its own fixed preprocessing.
 BaseSizeArg = Annotated[
     int,
-    Field(ge=512, le=1280, description="Global view size in px. DeepSeek-OCR-2 uses 1024; others are adapted."),
+    Field(
+        ge=512,
+        le=1280,
+        description="Global view size in px (NVIDIA runtime only; Apple Silicon ignores it). "
+        "DeepSeek-OCR-2 uses 1024; others are adapted.",
+    ),
 ]
 ImageSizeArg = Annotated[
     int,
-    Field(ge=512, le=1280, description="Crop tile size in px. DeepSeek-OCR-2 uses 768; others are adapted."),
+    Field(
+        ge=512,
+        le=1280,
+        description="Crop tile size in px (NVIDIA runtime only; Apple Silicon ignores it). "
+        "DeepSeek-OCR-2 uses 768; others are adapted.",
+    ),
 ]
-CropModeArg = Annotated[bool, Field(description="Tile the page into crops (more detail, slower).")]
+CropModeArg = Annotated[
+    bool,
+    Field(description="Tile the page into crops: more detail, slower (NVIDIA runtime only; Apple Silicon ignores it)."),
+]
 PageRangeArg = Annotated[str, Field(max_length=200, description="PDF pages, e.g. '1-3,5'. Empty: all pages.")]
 
 
@@ -1749,6 +1835,13 @@ async def ocr_process_file(
     ] = DEFAULT_MAX_CHARS,
     include_raw_tokens: Annotated[
         bool, Field(description="Images only: also return the model's raw grounding tokens.")
+    ] = False,
+    include_page_texts: Annotated[
+        bool,
+        Field(
+            description="PDFs only: return the text per page (page_texts: [{page, text}]) instead of one "
+            "combined text. max_chars applies to all pages together."
+        ),
     ] = False,
     ctx: Context | None = None,
 ) -> dict:
@@ -1802,7 +1895,9 @@ async def ocr_process_file(
         if not is_pdf:
             return await _ocr_image(path, form, common, target, deadline, reporter, include_raw_tokens)
         item_id, run = await _start_pdf_run(path, form, target, reporter, queue_state)
-    return await _finish_pdf_run(path, item_id, run, common, target, deadline, reporter, max_chars)
+    return await _finish_pdf_run(
+        path, item_id, run, common, target, deadline, reporter, max_chars, include_page_texts
+    )
 
 
 async def _ocr_image(path, form, common, target, deadline, reporter, include_raw_tokens) -> dict:
@@ -1847,7 +1942,9 @@ async def _start_pdf_run(path, form, target, reporter, queue_state) -> tuple[Any
     return item_id, run
 
 
-async def _finish_pdf_run(path, item_id, run, common, target, deadline, reporter, max_chars) -> dict:
+async def _finish_pdf_run(
+    path, item_id, run, common, target, deadline, reporter, max_chars, include_page_texts=False
+) -> dict:
     await _wait_for_run(run, target, deadline, reporter)
     result = {"input_type": "pdf", **common, "queue_item_id": item_id, "run_id": run.run_id}
     if run.state == "running":
@@ -1875,7 +1972,9 @@ async def _finish_pdf_run(path, item_id, run, common, target, deadline, reporter
         raise ToolError("The queue run ended without a result for this file.")
     if entry.get("status") == "failed":
         raise ToolError(f"OCR of {path.name} failed: {entry.get('error') or 'no details'}")
-    details = await anyio.to_thread.run_sync(read_queue_result, entry.get("output_dir"), max_chars)
+    details = await anyio.to_thread.run_sync(
+        read_queue_result, entry.get("output_dir"), max_chars, include_page_texts
+    )
     result.update(status="completed", **details)
     return result
 
@@ -2447,12 +2546,20 @@ async def get_preflight() -> str:
 # ---------------------------------------------------------------------------
 
 # DeepSeek-OCR-2 encodes 1024 px global views and 768 px crops, so there are
-# two useful settings; "quality" is kept as a name for "balanced".
+# two useful settings; "quality" is kept as a name for "balanced". They differ
+# only on the NVIDIA (torch/CUDA) runtime: the Apple Silicon (MLX) runtime
+# ignores base_size, image_size and crop_mode.
 QUALITY_PRESETS = {
     "fast": {"base_size": 1024, "image_size": 768, "crop_mode": False},
     "balanced": {"base_size": 1024, "image_size": 768, "crop_mode": True},
     "quality": {"base_size": 1024, "image_size": 768, "crop_mode": True},
 }
+
+
+PRESET_RUNTIME_NOTE = (
+    "The settings matter only on the NVIDIA (torch/CUDA) runtime; on Apple Silicon (runtime_backend 'mlx') "
+    "fast and balanced run the same way."
+)
 
 
 def _preset_text(quality: str) -> str:
@@ -2470,10 +2577,12 @@ def ocr_single_file(file_path: str, quality: str = "balanced") -> str:
     Args:
         file_path: Path of the file to process.
         quality: "fast" (one 1024 px view, no crops) or "balanced" (crops; "quality" is the same).
+            Only the NVIDIA runtime distinguishes them; Apple Silicon runs both the same way.
     """
     return f"""OCR this file with DeepSeek OCR:
 File: {file_path}
 Settings ({quality}): {_preset_text(quality)}
+{PRESET_RUNTIME_NOTE}
 
 Steps:
 1. Call backend_status. If backend_reachable is false, ask the user to start the DeepSeek OCR app.
@@ -2482,6 +2591,8 @@ Steps:
    If it returns status "model_loading", call model_load with wait_seconds=300 and retry.
    If it returns status "running", call queue_wait_for_completion until it is no longer "timeout".
 4. Return the text. For a PDF also give result_file (the full text) when inline_text_truncated is true.
+   A PDF's text marks each page ("## Page N" for document, "--- Page N ---" otherwise);
+   include_page_texts=true returns page_texts per page instead.
 5. Mention runtime_backend and the settings used (applied_settings when present).
 """
 
@@ -2492,11 +2603,13 @@ def ocr_batch_folder(folder_path: str, quality: str = "balanced") -> str:
 
     Args:
         folder_path: Folder to process.
-        quality: "fast" or "balanced" ("quality" is the same as "balanced").
+        quality: "fast" or "balanced" ("quality" is the same as "balanced"); only the NVIDIA
+            runtime distinguishes them.
     """
     return f"""OCR every image and PDF in this folder:
 Folder: {folder_path}
 Settings ({quality}): {_preset_text(quality)}
+{PRESET_RUNTIME_NOTE}
 
 Steps:
 1. Call backend_status. If backend_reachable is false, ask the user to start the DeepSeek OCR app.
