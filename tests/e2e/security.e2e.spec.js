@@ -251,17 +251,30 @@ test.describe('Window security', () => {
     }
 
     // The window cannot load an unchosen local file either, only a chosen one.
-    const loadImage = (filePath) => window.evaluate((src) => new Promise((resolve) => {
+    const loadSource = (source) => window.evaluate((src) => new Promise((resolve) => {
       const image = new Image();
       image.onload = () => resolve('loaded');
       image.onerror = () => resolve('blocked');
       image.src = src;
-    }), pathToFileURL(filePath).href);
+    }), source);
+    const loadImage = (filePath) => loadSource(pathToFileURL(filePath).href);
     expect(await loadImage(fixtures.imagePath)).toBe('blocked');
 
     await chooseFilesInApp(electronApp, window, [fixtures.imagePath]);
     expect(await loadImage(fixtures.imagePath)).toBe('loaded');
     expect(await loadImage(outsideImage)).toBe('blocked');
+
+    // A '%' in the path that starts no %XX escape is a literal '%', as in
+    // Chromium's own file loader: such a chosen file previews whether the
+    // window asks for its raw path (as renderer.js does) or a file URL.
+    const percentDir = path.join(profile.root, '50% off');
+    fs.mkdirSync(percentDir);
+    const percentImage = path.join(percentDir, 'Invoice 100% paid.png');
+    fs.writeFileSync(percentImage, PNG_1X1);
+    expect(await loadSource(percentImage)).toBe('blocked');
+    await chooseFilesInApp(electronApp, window, [percentImage]);
+    expect(await loadSource(percentImage)).toBe('loaded');
+    expect(await loadImage(percentImage)).toBe('loaded');
     const ocr = await window.evaluate((payload) => window.appAPI.performOCR(payload), { ...ocrPayload, imagePath: fixtures.imagePath });
     expect(ocr.success).toBe(true);
     // Choosing one file does not approve its neighbours.
