@@ -11,15 +11,24 @@ __pycache__/
 *.so
 .Python
 venv/
+.venv/
 env/
 ENV/
 *.egg-info/
-dist/
-build/
 
-# Model cache
+# Build output. build/ holds generated build resources; only the NSIS include
+# (build/installer.nsh) is tracked.
+dist/
+out/
+.webpack/
+build/
+!/build/
+/build/*
+!/build/installer.nsh
+
+# Model cache (legacy repo-local cache from standalone backend runs)
 .cache/
-cache/
+/cache/
 *.pth
 *.bin
 *.safetensors
@@ -36,16 +45,23 @@ cache/
 Thumbs.db
 Desktop.ini
 
-# Logs
+# Logs and test output
 *.log
 logs/
 playwright-report/
 test-results/
+test-artifacts/
 
-# Electron
-out/
-dist/
-.webpack/
+# Local tool state, scratch space and working notes. Never commit these: they can
+# hold OCR output of private documents or machine-specific settings.
+.codex/
+.playwright-mcp/
+.claude/settings.local.json
+.claude/worktrees/
+/scratch/
+/tmp/
+/handover/
+/handover.md
 
 # Environment
 .env
