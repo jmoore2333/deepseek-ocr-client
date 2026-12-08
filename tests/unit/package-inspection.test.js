@@ -671,6 +671,22 @@ test('checkSourceState refuses installers from a dirty tree unless explicitly al
   assert.match(checkSourceState({ isDir: false, ...many }, {}), /\.\.\. and 3 more/);
 });
 
+// The Windows release runner checks out with core.autocrlf=true. A file committed
+// with CRLF (or mixed) line endings would then show as modified, and dist.js would
+// refuse to build the installer from a "dirty" tree.
+test('no tracked text file is stored with CRLF line endings', (t) => {
+  const result = require('child_process').spawnSync('git', ['ls-files', '--eol'], { cwd: REPO_ROOT, encoding: 'utf8' });
+  if (result.status !== 0) {
+    t.skip('not a git checkout');
+    return;
+  }
+  const offenders = result.stdout
+    .split('\n')
+    .filter((line) => /^i\/(crlf|mixed)\s/.test(line))
+    .map((line) => line.split('\t').pop());
+  assert.deepEqual(offenders, [], 'Store these files with LF line endings');
+});
+
 test('sourceMetadataArgs records the commit and whether the tree was dirty', () => {
   assert.deepEqual(sourceMetadataArgs(SHA, false), [`-c.extraMetadata.gitCommit=${SHA}`, '-c.extraMetadata.gitDirty=false']);
   assert.deepEqual(sourceMetadataArgs(SHA, true), [`-c.extraMetadata.gitCommit=${SHA}`, '-c.extraMetadata.gitDirty=true']);
