@@ -26,6 +26,25 @@ import socket
 import uuid
 from dataclasses import dataclass, field
 from typing import List, Optional
+
+# Verify TLS against the operating system's certificate store, before any
+# library creates an SSL context: the model download then works on networks
+# that inspect HTTPS with a root CA installed in the OS (as setup's uv does
+# with UV_SYSTEM_CERTS). A runtime from before 2.1 has no truststore and keeps
+# certifi's bundle. hf-xet downloads use their own TLS client and are not
+# covered by this.
+TLS_TRUST = 'certifi'
+try:
+    import truststore
+except ImportError:
+    truststore = None
+else:
+    try:
+        truststore.inject_into_ssl()
+        TLS_TRUST = 'system'
+    except Exception as exc:  # pragma: no cover - keep certifi rather than not start
+        TLS_TRUST = f'certifi (truststore failed: {exc})'
+
 from flask import Flask, request, jsonify, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from werkzeug.serving import make_server
@@ -1710,7 +1729,8 @@ def collect_runtime_diagnostics():
             'torch_available': is_torch_available(),
             'mlx_available': is_mlx_available(),
             'torch_import_error': TORCH_IMPORT_ERROR,
-            'mlx_import_error': MLX_IMPORT_ERROR
+            'mlx_import_error': MLX_IMPORT_ERROR,
+            'tls_trust': TLS_TRUST
         },
         'model': {
             'model_name': MODEL_NAME,
@@ -2604,6 +2624,7 @@ def run_server():
 
 if __name__ == '__main__':
     logger.info("Starting DeepSeek OCR Server...")
+    logger.info(f"TLS certificates: {TLS_TRUST}")
     logger.info("Model will be automatically downloaded on first use")
 
     # Suppress werkzeug's per-request logging

@@ -251,6 +251,21 @@ class ConfigurationTests(unittest.TestCase):
                 ocr_server.parse_listen_host(bad)
 
 
+class TlsTrustTests(unittest.TestCase):
+    """With truststore (the 2.1 locks) the model download trusts the OS store, so HTTPS inspection with an OS-installed CA works."""
+
+    def test_diagnostics_report_which_certificates_verify_tls(self):
+        import ssl
+        runtime = ocr_server.collect_runtime_diagnostics()['runtime']
+        try:
+            import truststore
+        except ImportError:  # a runtime from before 2.1
+            self.assertEqual(runtime['tls_trust'], 'certifi')
+            return
+        self.assertEqual(runtime['tls_trust'], 'system')
+        self.assertIs(ssl.SSLContext, truststore.SSLContext)
+
+
 class DiscoveryFileTests(unittest.TestCase):
     def setUp(self):
         temp_dir = tempfile.TemporaryDirectory()
