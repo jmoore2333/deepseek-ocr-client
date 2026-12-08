@@ -702,7 +702,9 @@ async function restartEngine() {
     restartBackendBtn.textContent = 'Restarting…';
     try {
         const result = await api.restartBackend();
-        if (!result.success) {
+        if (!result.success && result.data && result.data.code === 'setup_cancelled') {
+            // The user's own Cancel Setup: the startup panel says how to start it again.
+        } else if (!result.success) {
             showError(result, { title: 'The OCR engine could not restart' });
         } else {
             showMessage('The OCR engine is running again.', 'success');
@@ -2345,6 +2347,18 @@ function showRunError(error, title = 'OCR failed') {
     resultsContent.replaceChildren(box);
 }
 
+// Cancel Load while a run waited for the model is the user's own choice, not a failed run.
+function isCanceledModelLoad(error) {
+    return Boolean(error) && error.error_code === 'cancelled';
+}
+
+function showCanceledModelLoad(startLabel) {
+    clearOverlay();
+    clearOutput();
+    setPlaceholder(`Model loading was canceled. Choose ${startLabel} to start again.`);
+    showMessage('Model loading canceled.', 'info');
+}
+
 async function performOCR() {
     if (!currentImagePath || appState.ocrState !== 'idle' || appState.queueRunInFlight) return;
 
@@ -2471,7 +2485,9 @@ async function performOCR() {
             showRunError(result);
         }
     } catch (error) {
-        if (!reportInputError(error)) {
+        if (isCanceledModelLoad(error)) {
+            showCanceledModelLoad('Run OCR');
+        } else if (!reportInputError(error)) {
             showRunError(error);
         }
     } finally {
@@ -2927,7 +2943,11 @@ async function processQueue() {
         }
     } catch (error) {
         clearStage();
-        showRunError(error, 'The queue could not run');
+        if (isCanceledModelLoad(error)) {
+            showCanceledModelLoad('Process Queue');
+        } else {
+            showRunError(error, 'The queue could not run');
+        }
     } finally {
         stopQueuePolling();
         appState.queueRunInFlight = false;

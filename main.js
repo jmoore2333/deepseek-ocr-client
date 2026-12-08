@@ -1794,7 +1794,7 @@ handleIpc('restart-backend', async () => {
 });
 
 // Stops a running first-run setup; the start then fails with code
-// 'setup_cancelled' and Retry (restart-backend) runs setup again.
+// 'setup_cancelled' and Restart OCR engine (restart-backend) runs setup again.
 handleIpc('cancel-setup', async () => (cancelSetup() ? { success: true } : { success: false, error: 'No setup is running.' }));
 
 // The renderer's only view of /progress (it never talks to the backend itself).

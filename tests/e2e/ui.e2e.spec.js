@@ -363,6 +363,39 @@ test.describe('Renderer UI', () => {
     expect(await electronApp.evaluate(() => global.__saveDialogs)).toBe(1);
   });
 
+  test('Cancel Load while Run OCR waits for the model is a notice, not a failed run', async () => {
+    ({ electronApp, window } = await launchApp({ ...profile, env: { MOCK_SLOW_DOWNLOAD: '1' } }));
+    await loadInput(electronApp, window, fixtures.imagePath);
+    await window.locator('#ocr-btn').click();
+    await expect(window.locator('#cancel-load-btn')).toBeVisible({ timeout: 30000 });
+    await window.locator('#cancel-load-btn').click();
+    await expect(window.locator('#ocr-btn-text')).toHaveText('Run OCR', { timeout: 30000 });
+    await expect(window.locator('#results-content .placeholder-text'))
+      .toHaveText('Model loading was canceled. Choose Run OCR to start again.');
+    await expect(window.locator('#results-content .result-error')).toHaveCount(0);
+    await expect(window.locator('#message-banner .message-card.error')).toHaveCount(0);
+  });
+
+  test('Restart OCR engine after the user canceled its setup shows no failure', async () => {
+    ({ electronApp, window } = await launchApp(profile));
+    const canceled = 'Setup was cancelled. Choose Restart OCR engine to start it again.';
+    const errorState = { state: 'error', message: canceled, code: 'setup_cancelled', hint: '', stderrTail: '' };
+    // main's restart-backend answer when the setup it ran was canceled.
+    await electronApp.evaluate(({ ipcMain }, data) => {
+      ipcMain.removeHandler('restart-backend');
+      ipcMain.handle('restart-backend', async () => ({ success: false, error: data.message, data }));
+    }, errorState);
+    await electronApp.evaluate(({ BrowserWindow }, data) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      contents.send('backend-state', data);
+      contents.send('startup-status', { phase: 'error', message: `Startup failed: ${data.message}`, progress: 100, state: 'error' });
+    }, errorState);
+    await window.locator('#restart-backend-btn').click();
+    await expect(window.locator('#startup-message')).toContainText('Setup was canceled.');
+    await window.waitForTimeout(500);
+    await expect(window.locator('#message-banner .message-card.error')).toHaveCount(0);
+  });
+
   test('live regions exist, the mode toggle reports its state, and Escape closes the lightbox', async () => {
     ({ electronApp, window } = await launchApp(profile));
 
