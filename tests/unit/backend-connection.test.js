@@ -167,6 +167,22 @@ describe('buildBackendEnv', () => {
     assert.deepEqual(baseEnv, { NO_PROXY: 'corp.example', no_proxy: 'localhost,.lan', No_Proxy: 'other.example' });
   });
 
+  it('drops inherited legacy model-cache variables so downloads stay in the data root', () => {
+    const baseEnv = {
+      TRANSFORMERS_CACHE: '/elsewhere/a',
+      transformers_cache: '/elsewhere/b',
+      PYTORCH_TRANSFORMERS_CACHE: '/elsewhere/c',
+      PYTORCH_PRETRAINED_BERT_CACHE: '/elsewhere/d',
+      HUGGINGFACE_HUB_CACHE: '/elsewhere/e',
+      HF_HOME: '/elsewhere/f'
+    };
+    const env = buildBackendEnv(launchOptions({ baseEnv }));
+    const legacy = Object.keys(env).filter((key) => /^(PYTORCH_)?(TRANSFORMERS|PRETRAINED_BERT|HUGGINGFACE_HUB)_CACHE$/i.test(key));
+    assert.deepEqual(legacy, []);
+    assert.equal(env.HF_HOME, '/data/root/models');
+    assert.equal(env.HF_HUB_CACHE, '/data/root/models');
+  });
+
   it('adds launch extras and the mock port only for the mock', () => {
     const real = buildBackendEnv(launchOptions({ launchEnv: { DEEPSEEK_OCR_GPU_TARGET: 'mps' } }));
     assert.equal(real.DEEPSEEK_OCR_GPU_TARGET, 'mps');

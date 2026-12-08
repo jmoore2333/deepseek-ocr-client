@@ -12,6 +12,13 @@
 // - reports instance and app_version on /health;
 // - writes the discovery file after binding and removes it on clean exit.
 //
+// Its routes follow docs/backend-api.md: error bodies with error_code, one
+// job at a time (409 busy), loading stages with download progress and cancel,
+// truncation fields, result files on disk for single OCR and every queue item,
+// Retry Failed, and searchable PDF capabilities and errors. Inference is
+// simulated: every PDF has 3 pages, and sizes follow the OCR-2 rules (the MLX
+// base_size rule is not simulated).
+//
 // Like the real backend it logs to stderr (file names included) and prints the
 // model's token stream to stdout.
 //
@@ -22,6 +29,14 @@
 //                                        then fail like a taken port (exit 98)
 //   MOCK_IMPORT_ERROR_ONCE_FILE=<file>   likewise, but fail like a missing Python
 //                                        package (traceback, exit 1)
+//   MOCK_LOAD_ERROR_CODE=<code>          loading fails with this error_code:
+//                                        unsupported_hardware at once (422), the
+//                                        others after the resolving stage
+//   MOCK_SLOW_DOWNLOAD=1                 loading stays in the downloading stage,
+//                                        with byte progress, until it is cancelled
+//   MOCK_TESSERACT_MISSING=1             searchable PDF export has no Tesseract
+// File names: an upload whose name contains 'mock-fail' fails inference
+// (ocr_failed, or a failed queue item); 'mock-truncated' comes back truncated.
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -41,6 +56,30 @@ const MODEL_CACHE_DIR = process.env.DEEPSEEK_OCR_MODEL_CACHE_DIR || (DATA_DIR ? 
 // Only written when main names it: a standalone mock run must not touch a real profile.
 const DISCOVERY_FILE = process.env.DEEPSEEK_OCR_DISCOVERY_FILE || '';
 const LOG_TAIL_LIMIT = 200;
+const MODEL_NAME = 'mock/deepseek-ocr';
+const MODEL_REVISION = '0'.repeat(40);
+const MOCK_PDF_PAGES = 3;
+const MOCK_TOKEN_CAP = 4096;
+const PROMPT_TYPES = new Set(['document', 'ocr', 'free', 'figure', 'describe']);
+const INPUT_KINDS = {
+  '.pdf': 'pdf',
+  '.png': 'image',
+  '.jpg': 'image',
+  '.jpeg': 'image',
+  '.gif': 'image',
+  '.bmp': 'image',
+  '.webp': 'image'
+};
+const LOAD_ERROR_STATUS = {
+  unsupported_hardware: 422,
+  offline_model_missing: 503,
+  download_failed: 502,
+  load_failed: 500,
+  cancelled: 409
+};
+const MOCK_DOWNLOAD_TOTAL_BYTES = 6 * 1024 * 1024 * 1024;
+const MOCK_DOWNLOAD_FILES = 8;
+const TESSERACT_LANGUAGES = ['deu', 'eng'];
 
 // 1x1 PNG, served as the page currently being processed.
 const PAGE_IMAGE_PNG = Buffer.from(
@@ -61,6 +100,10 @@ const CONTENT_TYPES = {
 let boundPort = null;
 let modelLoaded = false;
 let modelLoading = false;
+let loadPromise = null;
+let loadCancelRequested = false;
+let lastLoadError = null;
+let activeJob = null;
 let queueProcessing = false;
 let queuePaused = false;
 let queueCancelRequested = false;
@@ -76,6 +119,8 @@ let progressData = {
   chars_generated: 0,
   raw_token_stream: '',
   current_page_image: '',
+  job_id: null,
+  job_kind: null,
   timestamp: Date.now() / 1000
 };
 
@@ -102,7 +147,8 @@ function printTokenStream(text) {
   process.stdout.write(`${text}\n`);
 }
 
-function updateProgress(status, stage = '', message = '', progressPercent = 0, charsGenerated = 0, rawTokenStream = '', currentPageImage = '') {
+// extra: optional fields (error_code, error, download_*), only while they apply.
+function updateProgress(status, stage = '', message = '', progressPercent = 0, charsGenerated = 0, rawTokenStream = '', currentPageImage = '', extra = {}) {
   progressData = {
     status,
     stage,
@@ -111,7 +157,10 @@ function updateProgress(status, stage = '', message = '', progressPercent = 0, c
     chars_generated: charsGenerated,
     raw_token_stream: rawTokenStream,
     current_page_image: currentPageImage,
-    timestamp: nowSeconds()
+    job_id: activeJob ? activeJob.id : null,
+    job_kind: activeJob ? activeJob.kind : null,
+    timestamp: nowSeconds(),
+    ...extra
   };
 }
 
@@ -144,6 +193,158 @@ function readDocumentMarkdownOverride() {
   return filePath ? fs.readFileSync(filePath, 'utf-8') : null;
 }
 
+function inputKind(filename) {
+  return INPUT_KINDS[path.extname(filename).toLowerCase()] || null;
+}
+
+function unsupportedFileMessage(filename) {
+  return `Unsupported file type "${path.extname(filename) || filename}". Supported: PDF, PNG, JPEG, GIF, BMP and WebP.`;
+}
+
+// The OCR-2 encodable views: crop on -> base 1024 (768 when 768 or less was asked) + 768 tiles; off -> one 1024 view.
+function appliedSizes(options, isPdf) {
+  const crop = isPdf ? false : options.crop_mode;
+  const applied = crop
+    ? { base_size: options.base_size <= 768 ? 768 : 1024, image_size: 768, crop_mode: true }
+    : { base_size: 1024, image_size: 1024, crop_mode: false };
+  const warnings = [];
+  if (isPdf && (options.crop_mode || options.base_size !== 1024)) {
+    warnings.push('PDF fast mode: each page is read as one 1024 px view with Crop mode off (DEEPSEEK_OCR_PDF_FAST_MODE=0 uses your settings).');
+  }
+  const changes = [];
+  if (applied.base_size !== options.base_size) {
+    changes.push(`base_size ${options.base_size} -> ${applied.base_size}`);
+  }
+  if (applied.image_size !== options.image_size) {
+    changes.push(`image_size ${options.image_size} -> ${applied.image_size}`);
+  }
+  if (changes.length) {
+    warnings.push(`Adjusted to sizes the model can encode: ${changes.join(', ')}.`);
+  }
+  return { applied, warnings };
+}
+
+// { prompt_type, base_size, image_size, crop_mode, pdf_page_range } or { error }.
+function parseOcrOptions(bodyText) {
+  const promptType = parseMultipartField(bodyText, 'prompt_type', 'document') || 'document';
+  if (!PROMPT_TYPES.has(promptType)) {
+    return { error: `Unknown prompt_type '${promptType}'; use one of: ${[...PROMPT_TYPES].join(', ')}.` };
+  }
+  const sizes = {};
+  for (const [name, fallback] of [['base_size', 1024], ['image_size', 768]]) {
+    const text = parseMultipartField(bodyText, name, '');
+    const value = text === '' ? fallback : Number(text);
+    // Same range as ocr_inputs.parse_size (values are coerced to encodable views afterwards).
+    if (!Number.isInteger(value) || value < 64 || value > 8192) {
+      return { error: `${name} must be a whole number between 64 and 8192, got '${text}'.` };
+    }
+    sizes[name] = value;
+  }
+  const cropText = parseMultipartField(bodyText, 'crop_mode', 'true').toLowerCase();
+  if (!['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'].includes(cropText)) {
+    return { error: `Invalid boolean value '${cropText}'.` };
+  }
+  return {
+    prompt_type: promptType,
+    base_size: sizes.base_size,
+    image_size: sizes.image_size,
+    crop_mode: ['1', 'true', 'yes', 'on'].includes(cropText),
+    pdf_page_range: parseMultipartField(bodyText, 'pdf_page_range', '').trim() || null
+  };
+}
+
+function requestedSettings(options) {
+  return { base_size: options.base_size, image_size: options.image_size, crop_mode: options.crop_mode };
+}
+
+function truncationWarning(pageLabel) {
+  const where = pageLabel === undefined ? 'The output' : `Page ${pageLabel}`;
+  return `${where} reached the ${MOCK_TOKEN_CAP}-token limit, so its text may be incomplete (raise DEEPSEEK_OCR_MAX_NEW_TOKENS or DEEPSEEK_OCR_PDF_MAX_NEW_TOKENS).`;
+}
+
+// Simulated inference for one upload: the fields every OCR result carries.
+function mockOcrResult(filename, options) {
+  const kind = inputKind(filename);
+  const isPdf = kind === 'pdf';
+  const truncated = filename.includes('mock-truncated');
+  const rawTokens = buildMockRawTokens();
+  const { applied, warnings } = appliedSizes(options, isPdf);
+  const settings = { ...applied, max_new_tokens: MOCK_TOKEN_CAP };
+  const result = { is_pdf: isPdf, raw_tokens: rawTokens, figures: [], applied_settings: settings, warnings };
+  if (isPdf) {
+    const labels = Array.from({ length: MOCK_PDF_PAGES }, (_, index) => index + 1);
+    const pageTruncated = labels.map((label) => truncated && label === MOCK_PDF_PAGES);
+    result.page_count = labels.length;
+    result.page_labels = labels;
+    result.page_texts = labels.map((label) => `Mock PDF OCR output page ${label}.`);
+    // Like the real backend: raw_tokens is null for a PDF (the renderer draws raw_tokens over the one page it
+    // shows); each page's tokens are in page_raw_tokens.
+    result.raw_tokens = null;
+    result.page_raw_tokens = labels.map(() => rawTokens);
+    result.page_truncated = pageTruncated;
+    result.truncated = pageTruncated.some(Boolean);
+    if (truncated) {
+      warnings.push(truncationWarning(MOCK_PDF_PAGES));
+    }
+    // Pages joined like ocr_postprocess.combine_page_texts.
+    result.result = options.prompt_type === 'document'
+      ? readDocumentMarkdownOverride()
+        ?? labels.map((label, index) => `## Page ${label}\n\n${result.page_texts[index]}`).join('\n\n')
+      : labels.map((label, index) => `--- Page ${label} ---\n${result.page_texts[index]}`).join('\n\n');
+  } else {
+    result.truncated = truncated;
+    if (truncated) {
+      warnings.push(truncationWarning());
+    }
+    result.result = options.prompt_type === 'document'
+      ? readDocumentMarkdownOverride() ?? '# Mock OCR Output\n\nThis is a mock markdown OCR result.'
+      : 'Mock plain-text OCR output for image input.';
+  }
+  return result;
+}
+
+// result.mmd (document) or result.txt, plus raw_tokens.txt for the grounding prompts (document, ocr), with
+// '--- Page N ---' sections for a PDF, like ocr_postprocess.write_result_files; returns the file names.
+function writeResultFiles(folder, promptType, result) {
+  fs.mkdirSync(folder, { recursive: true });
+  for (const name of ['result.mmd', 'result.txt', 'raw_tokens.txt']) {
+    fs.rmSync(path.join(folder, name), { force: true });
+  }
+  const resultName = promptType === 'document' ? 'result.mmd' : 'result.txt';
+  fs.writeFileSync(path.join(folder, resultName), result.result, 'utf-8');
+  if (!['document', 'ocr'].includes(promptType)) {
+    return [resultName];
+  }
+  const rawTokens = result.is_pdf
+    ? result.page_raw_tokens.map((tokens, index) => `--- Page ${result.page_labels[index]} ---\n${tokens}`).join('\n\n')
+    : result.raw_tokens;
+  fs.writeFileSync(path.join(folder, 'raw_tokens.txt'), rawTokens, 'utf-8');
+  return [resultName, 'raw_tokens.txt'];
+}
+
+function safeStem(filename) {
+  const stem = path.basename(filename, path.extname(filename)).replace(/[<>:"/\\|?*\x00-\x1f\x7f\s]+/g, '_').slice(0, 48);
+  return stem || 'file';
+}
+
+function publicQueueItem(item) {
+  const entry = {
+    id: item.id,
+    filename: item.filename,
+    input_type: item.input_type,
+    status: item.status,
+    progress: item.progress,
+    progress_detail: item.progress_detail,
+    error: item.error,
+    truncated: Boolean(item.truncated),
+    warnings: [...(item.warnings || [])]
+  };
+  if (item.input_type === 'pdf') {
+    entry.page_truncated = [...(item.page_truncated || [])];
+  }
+  return entry;
+}
+
 function queueSummary() {
   const currentItem = queueItems.find((item) => item.status === 'processing');
   return {
@@ -156,14 +357,7 @@ function queueSummary() {
     cancel_requested: queueCancelRequested,
     is_processing: queueProcessing,
     can_retry_failed: queueItems.some((item) => item.status === 'failed'),
-    items: queueItems.map((item) => ({
-      id: item.id,
-      filename: item.filename,
-      status: item.status,
-      progress: item.progress,
-      progress_detail: item.progress_detail,
-      error: item.error
-    })),
+    items: queueItems.map(publicQueueItem),
     current_file: currentItem
       ? {
           id: currentItem.id,
@@ -176,10 +370,11 @@ function queueSummary() {
   };
 }
 
-function send(res, statusCode, body, contentType) {
+function send(res, statusCode, body, contentType, extraHeaders = {}) {
   const headers = {
     'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff'
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders
   };
   if (contentType) {
     headers['Content-Type'] = contentType;
@@ -190,6 +385,11 @@ function send(res, statusCode, body, contentType) {
 
 function sendJson(res, payload, statusCode = 200) {
   send(res, statusCode, JSON.stringify(payload), 'application/json; charset=utf-8');
+}
+
+// The real backend's error body: { success: false, status: 'error', error_code, error, message, ...extra }.
+function sendError(res, statusCode, errorCode, message, extra = {}) {
+  sendJson(res, { success: false, status: 'error', error_code: errorCode, error: message, message, ...extra }, statusCode);
 }
 
 function readBody(req) {
@@ -248,120 +448,310 @@ function resolveOutputFile(pathname) {
   return fs.statSync(filePath, { throwIfNoEntry: false })?.isFile() ? filePath : null;
 }
 
-async function kickModelLoading() {
-  if (modelLoaded || modelLoading) {
-    return;
-  }
-  modelLoading = true;
-  const stages = [
-    { stage: 'tokenizer', message: 'Loading tokenizer...', percent: 20 },
-    { stage: 'model', message: 'Downloading model files...', percent: 45 },
-    { stage: 'gpu', message: 'Optimizing model on GPU...', percent: 70 },
-    { stage: 'warmup', message: 'Running warmup inference...', percent: 92 }
-  ];
+// --- Jobs -------------------------------------------------------------------
 
-  for (const item of stages) {
-    updateProgress('loading', item.stage, item.message, item.percent);
-    await sleep(120);
+function tryBeginJob(kind) {
+  if (activeJob) {
+    return null;
   }
+  activeJob = { id: crypto.randomBytes(6).toString('hex'), kind };
+  return activeJob;
+}
 
+function endJob(job) {
+  if (activeJob === job) {
+    activeJob = null;
+  }
+}
+
+function sendBusy(res, wanted) {
+  const running = activeJob ? activeJob.kind : null;
+  const message = running === 'queue'
+    ? 'The queue is processing. Wait for it to finish or cancel it first.'
+    : 'Another OCR request is running. Wait for it to finish first.';
+  sendError(res, 409, 'busy', message, { running_job: running, requested_job: wanted });
+}
+
+// --- Model loading ------------------------------------------------------------
+
+function loadError(errorCode, message) {
+  const error = new Error(message);
+  error.errorCode = errorCode;
+  return error;
+}
+
+function sendModelError(res, error) {
+  sendError(res, LOAD_ERROR_STATUS[error.errorCode] || 500, error.errorCode || 'load_failed', error.message);
+}
+
+function mockLoadFailureMessage(errorCode) {
+  switch (errorCode) {
+    case 'unsupported_hardware':
+      return 'No usable NVIDIA GPU was found (CPU-only computers are not supported). (mock)';
+    case 'offline_model_missing':
+      return 'The model is not downloaded yet and huggingface.co cannot be reached. (mock)';
+    case 'download_failed':
+      return 'The model download failed: the connection was reset. (mock)';
+    default:
+      return 'The model could not be loaded. (mock)';
+  }
+}
+
+async function runModelLoad() {
+  const failCode = process.env.MOCK_LOAD_ERROR_CODE || '';
+  const slowDownload = process.env.MOCK_SLOW_DOWNLOAD === '1';
+  updateProgress('loading', 'resolving', 'Checking the model files...', 5);
+  await sleep(120);
+  if (failCode) {
+    throw loadError(failCode, mockLoadFailureMessage(failCode));
+  }
+  const steps = slowDownload ? Number.POSITIVE_INFINITY : 3;
+  for (let step = 1; step <= steps; step += 1) {
+    if (loadCancelRequested) {
+      throw loadError('cancelled', 'The model download was cancelled.');
+    }
+    const bytes = Math.min(MOCK_DOWNLOAD_TOTAL_BYTES - 1, step * 64 * 1024 * 1024);
+    const filesDone = Math.min(MOCK_DOWNLOAD_FILES - 1, step);
+    updateProgress('loading', 'downloading', `Downloading the model: ${Math.round(bytes / 1048576)} MB`,
+      10 + Math.min(60, step), 0, '', '', {
+        download_bytes: bytes,
+        download_total_bytes: MOCK_DOWNLOAD_TOTAL_BYTES,
+        download_files_done: filesDone,
+        download_files_total: MOCK_DOWNLOAD_FILES
+      });
+    await sleep(slowDownload ? 100 : 60);
+  }
+  if (loadCancelRequested) {
+    throw loadError('cancelled', 'The model load was cancelled.');
+  }
+  updateProgress('loading', 'loading_weights', 'Loading the model weights...', 85);
+  await sleep(120);
   modelLoaded = true;
-  modelLoading = false;
   log('INFO', `Model loaded from ${MODEL_CACHE_DIR || 'the default cache'}`);
   updateProgress('loaded', 'complete', 'Model ready!', 100);
+}
+
+// Starts a load unless one runs or the model is loaded; throws unsupported_hardware at once.
+function startModelLoad() {
+  if (modelLoaded) {
+    return 'loaded';
+  }
+  if (modelLoading) {
+    return 'loading';
+  }
+  if (process.env.MOCK_LOAD_ERROR_CODE === 'unsupported_hardware') {
+    const error = loadError('unsupported_hardware', mockLoadFailureMessage('unsupported_hardware'));
+    lastLoadError = { error_code: error.errorCode, error: error.message };
+    updateProgress('error', 'failed', error.message, 0, 0, '', '', { error_code: error.errorCode, error: error.message });
+    throw error;
+  }
+  modelLoading = true;
+  loadCancelRequested = false;
+  lastLoadError = null;
+  loadPromise = runModelLoad()
+    .catch((error) => {
+      lastLoadError = { error_code: error.errorCode || 'load_failed', error: error.message };
+      log('ERROR', `Model load failed (${lastLoadError.error_code}): ${error.message}`);
+      updateProgress('error', 'failed', error.message, 0, 0, '', '', lastLoadError);
+    })
+    .finally(() => {
+      modelLoading = false;
+    });
+  return 'loading';
 }
 
 async function ensureModelLoaded() {
   if (modelLoaded) {
     return;
   }
-  await kickModelLoading();
+  startModelLoad();
+  await loadPromise;
+  if (!modelLoaded) {
+    throw loadError(lastLoadError?.error_code || 'load_failed', lastLoadError?.error || 'The model is not loaded.');
+  }
+}
+
+// --- Queue --------------------------------------------------------------------
+
+function writeItemMetadata(itemDir, item, result, status, error = null) {
+  const metadata = {
+    filename: item.filename,
+    input_type: item.input_type,
+    status,
+    error,
+    prompt_type: item.options.prompt_type,
+    pdf_page_range: item.options.pdf_page_range,
+    page_count: result ? (result.page_count || 1) : null,
+    applied_settings: result ? result.applied_settings : {},
+    truncated: Boolean(result && result.truncated),
+    warnings: result ? result.warnings : [],
+    result_files: result ? result.result_files : [],
+    runtime_backend: 'mock',
+    model: `${MODEL_NAME}@${MODEL_REVISION}`,
+    processed_at: new Date().toISOString()
+  };
+  if (item.input_type === 'pdf') {
+    metadata.page_truncated = result ? result.page_truncated : [];
+  }
+  fs.mkdirSync(itemDir, { recursive: true });
+  fs.writeFileSync(path.join(itemDir, 'metadata.json'), JSON.stringify(metadata, null, 2), 'utf-8');
+}
+
+// queue_YYYYmmdd_HHMMSS_fff (UTC here), with _1, _2, ... when the name is taken.
+function createQueueFolder() {
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '_').replace('.', '_').replace('Z', '');
+  const base = path.join(OUTPUT_DIR || DATA_DIR, `queue_${stamp}`);
+  fs.mkdirSync(path.dirname(base), { recursive: true });
+  for (let counter = 0; ; counter += 1) {
+    const candidate = counter ? `${base}_${counter}` : base;
+    try {
+      fs.mkdirSync(candidate, { recursive: false });
+      return candidate;
+    } catch (error) {
+      if (error.code !== 'EEXIST') {
+        throw error;
+      }
+    }
+  }
+}
+
+// One item; returns its results entry, or null when it was canceled between pages (back to pending).
+async function processQueueItem(item, queueFolder, position, total) {
+  const itemDir = path.join(queueFolder, `file_${String(item.id).padStart(3, '0')}_${safeStem(item.filename)}`);
+  const pageCount = item.input_type === 'pdf' ? MOCK_PDF_PAGES : 1;
+  const rawTokens = buildMockRawTokens();
+  item.status = 'processing';
+  item.error = null;
+  log('INFO', `Processing [${position + 1}/${total}] ${item.filename}`);
+
+  for (let pageNum = 1; pageNum <= pageCount; pageNum += 1) {
+    while (queuePaused && !queueCancelRequested) {
+      item.progress_detail = `Page ${pageNum}/${pageCount} (Paused)`;
+      await sleep(80);
+    }
+    if (queueCancelRequested && pageNum > 1) {
+      writeItemMetadata(itemDir, item, null, 'canceled');
+      Object.assign(item, { status: 'pending', progress: 0, progress_detail: null, current_image_path: null });
+      return null;
+    }
+    item.progress_detail = `Page ${pageNum}/${pageCount}`;
+    item.current_image_path = null;
+    for (let step = 1; step <= 5; step += 1) {
+      item.progress = Math.min(Math.round((((pageNum - 1) + step / 5) / pageCount) * 100), 95);
+      const overallProgress = Math.min(100, Math.round(((position + item.progress / 100) / Math.max(total, 1)) * 100));
+      const charsGenerated = Math.round(rawTokens.length * (step / 5));
+      updateProgress(
+        'processing',
+        'queue',
+        `[${position + 1}/${total}] ${item.filename} (${item.progress_detail.toLowerCase()})`,
+        overallProgress,
+        charsGenerated,
+        rawTokens.slice(0, charsGenerated)
+      );
+      await sleep(90);
+    }
+    printTokenStream(rawTokens);
+  }
+
+  if (item.filename.includes('mock-fail')) {
+    const message = 'Simulated inference failure (mock)';
+    log('ERROR', `Queue item ${item.id} failed: ${message}`);
+    writeItemMetadata(itemDir, item, null, 'failed', message);
+    Object.assign(item, { status: 'failed', error: message, progress_detail: null, current_image_path: null });
+    return { id: item.id, filename: item.filename, status: 'failed', error: message, output_dir: itemDir };
+  }
+  const result = mockOcrResult(item.filename, item.options);
+  result.result_files = writeResultFiles(itemDir, item.options.prompt_type, result);
+  writeItemMetadata(itemDir, item, result, 'completed');
+  Object.assign(item, {
+    status: 'completed',
+    progress: 100,
+    progress_detail: null,
+    current_image_path: null,
+    output_dir: itemDir,
+    truncated: result.truncated,
+    page_truncated: result.page_truncated || null,
+    warnings: result.warnings
+  });
+  const entry = {
+    id: item.id,
+    filename: item.filename,
+    status: 'completed',
+    output_dir: itemDir,
+    result_files: result.result_files,
+    truncated: result.truncated,
+    warnings: result.warnings
+  };
+  if (item.input_type === 'pdf') {
+    entry.page_truncated = result.page_truncated;
+  }
+  return entry;
 }
 
 async function processMockQueue() {
-  if (queueProcessing) {
+  if (!queueItems.some((item) => item.status === 'pending')) {
+    return { results: [], queueFolder: null, canceled: false };
+  }
+  const queueFolder = createQueueFolder();
+  const results = [];
+  let canceled = false;
+  // Items added during the run are picked up; removed ones are skipped.
+  for (;;) {
+    if (queueCancelRequested) {
+      canceled = true;
+      break;
+    }
+    const item = queueItems.find((entry) => entry.status === 'pending');
+    if (!item) {
+      break;
+    }
+    const remaining = queueItems.filter((entry) => entry.status === 'pending').length - 1;
+    const entry = await processQueueItem(item, queueFolder, results.length, results.length + 1 + remaining);
+    if (entry === null) {
+      canceled = true;
+      break;
+    }
+    results.push(entry);
+  }
+  const completed = results.filter((item) => item.status === 'completed').length;
+  fs.writeFileSync(path.join(queueFolder, 'queue_summary.json'), JSON.stringify({
+    processed_at: new Date().toISOString(),
+    total_files: results.length,
+    completed,
+    failed: results.length - completed,
+    canceled,
+    output_folder: queueFolder,
+    results
+  }, null, 2), 'utf-8');
+  return { results, queueFolder, canceled };
+}
+
+// --- Searchable PDF -------------------------------------------------------------
+
+function searchableCapabilities() {
+  const available = process.env.MOCK_TESSERACT_MISSING !== '1';
+  return {
+    tesseract_available: available,
+    tesseract_version: available ? '5.5.0' : null,
+    tesseract_path: available ? '/mock/bin/tesseract' : null,
+    languages: available ? TESSERACT_LANGUAGES : [],
+    default_language: process.env.DEEPSEEK_OCR_TESSERACT_LANG || 'eng',
+    install_hint: available ? null : 'Install Tesseract with your package manager. (mock)'
+  };
+}
+
+// The uploaded file's bytes from a multipart body (the first file part).
+function multipartFileBytes(body) {
+  const start = body.indexOf('\r\n\r\n', body.indexOf('filename="'));
+  if (start < 0) {
     return null;
   }
-
-  queueProcessing = true;
-  queuePaused = false;
-  queueCancelRequested = false;
-  const pendingItems = queueItems.filter((item) => item.status === 'pending');
-  const results = [];
-  const totalItems = Math.max(pendingItems.length, 1);
-  const rawTokens = buildMockRawTokens();
-  const queueFolder = path.join(OUTPUT_DIR || DATA_DIR, `queue_${Date.now()}`);
-
-  for (let itemIdx = 0; itemIdx < pendingItems.length; itemIdx += 1) {
-    if (queueCancelRequested) {
-      break;
-    }
-    const item = pendingItems[itemIdx];
-    const pageCount = item.filename.toLowerCase().endsWith('.pdf') ? 3 : 1;
-
-    item.status = 'processing';
-    item.error = null;
-    log('INFO', `Processing [${itemIdx + 1}/${pendingItems.length}] ${item.filename}`);
-
-    for (let pageNum = 1; pageNum <= pageCount; pageNum += 1) {
-      while (queuePaused && !queueCancelRequested) {
-        item.progress_detail = `Page ${pageNum}/${pageCount} (Paused)`;
-        await sleep(80);
-      }
-      if (queueCancelRequested) {
-        item.status = 'pending';
-        item.progress = 0;
-        item.progress_detail = null;
-        item.current_image_path = null;
-        break;
-      }
-      item.progress_detail = `Page ${pageNum}/${pageCount}`;
-      item.current_image_path = null;
-
-      for (let step = 1; step <= 5; step += 1) {
-        const pageStepProgress = Math.round((((pageNum - 1) + step / 5) / pageCount) * 100);
-        item.progress = Math.min(pageStepProgress, 95);
-
-        const overallProgress = Math.round(((itemIdx + item.progress / 100) / totalItems) * 100);
-        const charsGenerated = Math.round(rawTokens.length * (step / 5));
-
-        updateProgress(
-          'processing',
-          'queue',
-          `[${itemIdx + 1}/${pendingItems.length}] ${item.filename} (${item.progress_detail.toLowerCase()})`,
-          overallProgress,
-          charsGenerated,
-          rawTokens.slice(0, charsGenerated)
-        );
-
-        await sleep(90);
-      }
-      printTokenStream(rawTokens);
-    }
-    if (queueCancelRequested) {
-      break;
-    }
-
-    item.status = 'completed';
-    item.progress = 100;
-    item.progress_detail = null;
-    item.result = `Mock queue OCR output for ${item.filename}`;
-    item.current_image_path = null;
-
-    results.push({
-      id: item.id,
-      filename: item.filename,
-      status: 'completed',
-      output_dir: path.join(queueFolder, `file_${String(item.id).padStart(3, '0')}`)
-    });
-  }
-
-  updateProgress('idle', '', '', 0, 0, '');
-  queuePaused = false;
-  queueCancelRequested = false;
-  queueProcessing = false;
-  return { results, queueFolder };
+  const boundaryLine = body.subarray(0, body.indexOf('\r\n'));
+  const end = body.indexOf(Buffer.concat([Buffer.from('\r\n'), boundaryLine]), start + 4);
+  return end < 0 ? null : body.subarray(start + 4, end);
 }
+
+// --- Routes ---------------------------------------------------------------------
 
 async function handleRequest(req, res) {
   if (rejectUnauthorized(req, res)) {
@@ -375,6 +765,9 @@ async function handleRequest(req, res) {
       model_loaded: modelLoaded,
       model_initialized: modelLoaded,
       loading_in_progress: modelLoading,
+      model_name: MODEL_NAME,
+      model_revision: MODEL_REVISION,
+      active_job: activeJob ? activeJob.kind : null,
       runtime_backend: 'mock',
       preferred_device: 'cpu',
       gpu_available: false,
@@ -399,7 +792,7 @@ async function handleRequest(req, res) {
   if (req.method === 'GET' && pathname.startsWith('/outputs/')) {
     const filePath = resolveOutputFile(pathname);
     if (!filePath) {
-      sendJson(res, { status: 'error', message: 'Not found' }, 404);
+      sendError(res, 404, 'not_found', 'Not found');
       return;
     }
     const contentType = CONTENT_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
@@ -409,7 +802,9 @@ async function handleRequest(req, res) {
 
   if (req.method === 'GET' && pathname === '/model_info') {
     sendJson(res, {
-      model_name: 'mock/deepseek-ocr',
+      model_name: MODEL_NAME,
+      model_revision: MODEL_REVISION,
+      model_pinned: true,
       cache_dir: MODEL_CACHE_DIR,
       model_loaded: modelLoaded,
       gpu_available: false,
@@ -420,59 +815,95 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === 'POST' && pathname === '/load_model') {
-    kickModelLoading().catch((error) => {
-      modelLoading = false;
-      updateProgress('error', 'failed', error.message, 0);
+    let state;
+    try {
+      state = startModelLoad();
+    } catch (error) {
+      sendModelError(res, error);
+      return;
+    }
+    sendJson(res, {
+      success: true,
+      status: state,
+      message: state === 'loaded' ? 'Model already loaded' : 'Model loading started',
+      model_name: MODEL_NAME,
+      model_revision: MODEL_REVISION
     });
-    sendJson(res, { status: 'success', message: 'Model loading started' });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/load_model/cancel') {
+    if (!modelLoading) {
+      sendError(res, 409, 'not_loading', 'No model download or load is in progress.');
+      return;
+    }
+    loadCancelRequested = true;
+    sendJson(res, { success: true, status: 'cancelling', message: 'Cancelling the model load...' });
     return;
   }
 
   if (req.method === 'POST' && pathname === '/ocr') {
-    await ensureModelLoaded();
     const body = await readBody(req);
-    const bodyText = body.toString('latin1');
-    const promptType = parseMultipartField(bodyText, 'prompt_type', 'document');
-    const filename = parseMultipartFilenames(bodyText)[0] || 'input.jpg';
-    const isPdf = filename.toLowerCase().endsWith('.pdf');
-    const pageCount = isPdf ? 3 : 1;
-    const rawTokens = buildMockRawTokens();
-    const pageImagePath = isPdf && OUTPUT_DIR ? path.join(OUTPUT_DIR, 'pdf_pages', 'page_1.png') : '';
-    log('INFO', `OCR request for ${filename} (prompt ${promptType})`);
-
-    for (let step = 1; step <= 4; step += 1) {
-      const chars = Math.round(rawTokens.length * (step / 4));
-      updateProgress('processing', 'ocr', `Processing ${filename}...`, 15 + step * 20, chars, rawTokens.slice(0, chars), pageImagePath);
-      await sleep(70);
+    const job = tryBeginJob('ocr');
+    if (!job) {
+      sendBusy(res, 'ocr');
+      return;
     }
-    printTokenStream(rawTokens);
-
-    let resultText;
-    if (promptType === 'document') {
-      resultText = readDocumentMarkdownOverride() ?? (isPdf
-        ? '## Page 1\n\nMock PDF OCR output.\n\n## Page 2\n\nMock PDF OCR output.'
-        : '# Mock OCR Output\n\nThis is a mock markdown OCR result.');
-    } else {
-      resultText = isPdf
-        ? 'Mock plain-text OCR output for PDF input.'
-        : 'Mock plain-text OCR output for image input.';
+    try {
+      const bodyText = body.toString('latin1');
+      const filename = parseMultipartFilenames(bodyText)[0];
+      if (!filename) {
+        sendError(res, 400, 'no_file', 'No file provided');
+        return;
+      }
+      const options = parseOcrOptions(bodyText);
+      if (options.error) {
+        sendError(res, 400, 'invalid_parameter', options.error);
+        return;
+      }
+      if (!inputKind(filename)) {
+        sendError(res, 400, 'unsupported_file', unsupportedFileMessage(filename));
+        return;
+      }
+      try {
+        await ensureModelLoaded();
+      } catch (error) {
+        sendModelError(res, error);
+        return;
+      }
+      const rawTokens = buildMockRawTokens();
+      const isPdf = inputKind(filename) === 'pdf';
+      const pageImagePath = isPdf && OUTPUT_DIR ? path.join(OUTPUT_DIR, 'pdf_pages', 'page_1.png') : '';
+      log('INFO', `OCR request for ${filename} (prompt ${options.prompt_type})`);
+      for (let step = 1; step <= 4; step += 1) {
+        const chars = Math.round(rawTokens.length * (step / 4));
+        updateProgress('processing', 'ocr', `Processing ${filename}...`, 15 + step * 20, chars, rawTokens.slice(0, chars), pageImagePath);
+        await sleep(70);
+      }
+      printTokenStream(rawTokens);
+      if (filename.includes('mock-fail')) {
+        log('ERROR', `OCR failed for ${filename}`);
+        sendError(res, 500, 'ocr_failed', 'Simulated inference failure (mock)');
+        return;
+      }
+      const result = mockOcrResult(filename, options);
+      result.result_files = OUTPUT_DIR ? writeResultFiles(OUTPUT_DIR, options.prompt_type, result) : [];
+      log('INFO', `OCR finished for ${filename}`);
+      sendJson(res, {
+        status: 'success',
+        success: true,
+        job_id: job.id,
+        prompt_type: options.prompt_type,
+        boxes_image_path: null,
+        requested_settings: requestedSettings(options),
+        ...result
+      });
+    } finally {
+      endJob(job);
+      if (progressData.status === 'processing') {
+        updateProgress('idle', '', '', 0, 0, '');
+      }
     }
-
-    updateProgress('idle', '', '', 0, 0, '');
-    log('INFO', `OCR finished for ${filename}`);
-    sendJson(res, {
-      status: 'success',
-      result: resultText,
-      boxes_image_path: null,
-      prompt_type: promptType,
-      raw_tokens: rawTokens,
-      is_pdf: isPdf,
-      page_count: pageCount,
-      page_labels: isPdf ? ['1', '2', '3'] : [],
-      page_texts: isPdf
-        ? ['Mock PDF OCR output page 1.', 'Mock PDF OCR output page 2.', 'Mock PDF OCR output page 3.']
-        : []
-    });
     return;
   }
 
@@ -480,44 +911,59 @@ async function handleRequest(req, res) {
     const body = await readBody(req);
     const bodyText = body.toString('latin1');
     const filenames = parseMultipartFilenames(bodyText);
-    const promptType = parseMultipartField(bodyText, 'prompt_type', 'document');
-    const baseSize = Number(parseMultipartField(bodyText, 'base_size', '1024'));
-    const imageSize = Number(parseMultipartField(bodyText, 'image_size', '640'));
-    const cropMode = parseMultipartField(bodyText, 'crop_mode', 'true').toLowerCase() === 'true';
-    const pdfPageRange = parseMultipartField(bodyText, 'pdf_page_range', '').trim() || null;
-
     if (!filenames.length) {
-      sendJson(res, { status: 'error', message: 'No files provided' }, 400);
+      sendError(res, 400, 'no_file', 'No files provided');
+      return;
+    }
+    const options = parseOcrOptions(bodyText);
+    if (options.error) {
+      sendError(res, 400, 'invalid_parameter', options.error);
       return;
     }
 
     const added = [];
+    const skipped = [];
     for (const filename of filenames) {
+      const kind = inputKind(filename);
+      if (!kind) {
+        skipped.push({ filename, reason: unsupportedFileMessage(filename), error_code: 'unsupported_file' });
+        continue;
+      }
+      const { applied, warnings } = appliedSizes(options, kind === 'pdf');
       const item = {
         id: nextQueueId,
         filename,
+        input_type: kind,
         status: 'pending',
         progress: 0,
         progress_detail: null,
         error: null,
         current_image_path: null,
-        prompt_type: promptType,
-        base_size: baseSize,
-        image_size: imageSize,
-        crop_mode: cropMode,
-        pdf_page_range: pdfPageRange
+        options,
+        truncated: false,
+        page_truncated: null,
+        warnings
       };
       nextQueueId += 1;
       queueItems.push(item);
-      added.push({ id: item.id, filename: item.filename });
+      added.push({ id: item.id, filename, input_type: kind, applied_settings: applied });
       log('INFO', `Queued ${filename}`);
     }
-
+    if (!added.length) {
+      sendError(res, 400, skipped[0].error_code, `No file was added: ${skipped[0].reason}`, {
+        skipped, added: 0, queue_length: queueItems.length, queue_full: false
+      });
+      return;
+    }
     sendJson(res, {
       status: 'success',
+      success: true,
       added: added.length,
       files: added,
-      queue_length: queueItems.length
+      skipped,
+      queue_length: queueItems.length,
+      queue_full: false,
+      requested_settings: requestedSettings(options)
     });
     return;
   }
@@ -528,89 +974,95 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === 'POST' && pathname === '/queue/process') {
-    await ensureModelLoaded();
-    const run = await processMockQueue();
-    if (run === null) {
-      sendJson(res, { status: 'error', message: 'Queue already processing' }, 409);
+    if (queueProcessing) {
+      sendError(res, 409, 'busy', 'Queue is already processing');
       return;
     }
-    const { results, queueFolder } = run;
-    const completed = results.filter((item) => item.status === 'completed').length;
-    const failed = results.filter((item) => item.status === 'failed').length;
-    sendJson(res, {
-      status: 'success',
-      queue_folder: queueFolder,
-      completed,
-      failed,
-      total: results.length,
-      canceled: false,
-      results
-    });
+    const job = tryBeginJob('queue');
+    if (!job) {
+      sendBusy(res, 'queue');
+      return;
+    }
+    queueProcessing = true;
+    queuePaused = false;
+    queueCancelRequested = false;
+    try {
+      if (queueItems.some((item) => item.status === 'pending')) {
+        try {
+          await ensureModelLoaded();
+        } catch (error) {
+          sendModelError(res, error);
+          return;
+        }
+      }
+      const { results, queueFolder, canceled } = await processMockQueue();
+      const completed = results.filter((item) => item.status === 'completed').length;
+      sendJson(res, {
+        status: 'success',
+        success: true,
+        queue_folder: queueFolder,
+        completed,
+        failed: results.filter((item) => item.status === 'failed').length,
+        total: results.length,
+        canceled,
+        truncated: results.filter((item) => item.truncated).length,
+        results
+      });
+    } finally {
+      queueProcessing = false;
+      queuePaused = false;
+      queueCancelRequested = false;
+      endJob(job);
+      if (progressData.status === 'processing') {
+        updateProgress('idle', '', '', 0, 0, '');
+      }
+    }
     return;
   }
 
   if (req.method === 'POST' && pathname === '/queue/clear') {
     if (queueProcessing) {
-      sendJson(res, { status: 'error', message: 'Cannot clear queue while processing' }, 409);
+      sendError(res, 409, 'busy', 'Cannot clear queue while processing');
       return;
     }
     queueItems = [];
     updateProgress('idle', '', '', 0, 0, '');
-    sendJson(res, { status: 'success', message: 'Queue cleared' });
+    sendJson(res, { status: 'success', success: true, message: 'Queue cleared' });
     return;
   }
 
-  if (req.method === 'POST' && pathname === '/queue/pause') {
+  if (req.method === 'POST' && ['/queue/pause', '/queue/resume', '/queue/cancel'].includes(pathname)) {
     if (!queueProcessing) {
-      sendJson(res, { status: 'error', message: 'Queue is not processing' }, 409);
+      sendError(res, 409, 'not_processing', 'Queue is not processing');
       return;
     }
-    queuePaused = true;
-    sendJson(res, { status: 'success', message: 'Queue paused' });
-    return;
-  }
-
-  if (req.method === 'POST' && pathname === '/queue/resume') {
-    if (!queueProcessing) {
-      sendJson(res, { status: 'error', message: 'Queue is not processing' }, 409);
-      return;
+    if (pathname === '/queue/pause') {
+      queuePaused = true;
+      sendJson(res, { status: 'success', success: true, message: 'Queue paused' });
+    } else if (pathname === '/queue/resume') {
+      queuePaused = false;
+      sendJson(res, { status: 'success', success: true, message: 'Queue resumed' });
+    } else {
+      queueCancelRequested = true;
+      queuePaused = false;
+      sendJson(res, { status: 'success', success: true, message: 'Queue cancellation requested' });
     }
-    queuePaused = false;
-    sendJson(res, { status: 'success', message: 'Queue resumed' });
-    return;
-  }
-
-  if (req.method === 'POST' && pathname === '/queue/cancel') {
-    if (!queueProcessing) {
-      sendJson(res, { status: 'error', message: 'Queue is not processing' }, 409);
-      return;
-    }
-    queueCancelRequested = true;
-    queuePaused = false;
-    sendJson(res, { status: 'success', message: 'Queue cancellation requested' });
     return;
   }
 
   if (req.method === 'POST' && pathname === '/queue/retry_failed') {
     if (queueProcessing) {
-      sendJson(res, { status: 'error', message: 'Cannot retry while queue is processing' }, 409);
+      sendError(res, 409, 'busy', 'Cannot retry while queue is processing');
       return;
     }
     let retried = 0;
-    queueItems = queueItems.map((item) => {
+    for (const item of queueItems) {
       if (item.status === 'failed') {
         retried += 1;
-        return {
-          ...item,
-          status: 'pending',
-          progress: 0,
-          progress_detail: null,
-          error: null
-        };
+        Object.assign(item, { status: 'pending', progress: 0, progress_detail: null, error: null });
       }
-      return item;
-    });
-    sendJson(res, { status: 'success', retried });
+    }
+    sendJson(res, { status: 'success', success: true, retried, missing: 0, missing_items: [] });
     return;
   }
 
@@ -619,11 +1071,49 @@ async function handleRequest(req, res) {
     const itemId = Number(idText);
     const idx = queueItems.findIndex((item) => item.id === itemId);
     if (idx === -1) {
-      sendJson(res, { status: 'error', message: 'Item not found' }, 404);
+      sendError(res, 404, 'not_found', 'Item not found');
+      return;
+    }
+    if (queueItems[idx].status === 'processing') {
+      sendError(res, 409, 'busy', 'Cannot remove item currently processing');
       return;
     }
     queueItems.splice(idx, 1);
-    sendJson(res, { status: 'success', message: `Item ${itemId} removed` });
+    sendJson(res, { status: 'success', success: true, message: `Item ${itemId} removed` });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/searchable_pdf/capabilities') {
+    sendJson(res, searchableCapabilities());
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/searchable_pdf') {
+    const body = await readBody(req);
+    const bodyText = body.toString('latin1');
+    const capabilities = searchableCapabilities();
+    const pdfBytes = multipartFileBytes(body);
+    const language = parseMultipartField(bodyText, 'language', '') || capabilities.default_language;
+    if (!capabilities.tesseract_available) {
+      sendError(res, 503, 'tesseract_missing', `Searchable PDF export needs Tesseract OCR. ${capabilities.install_hint}`);
+      return;
+    }
+    const missing = language.split('+').filter((code) => !capabilities.languages.includes(code));
+    if (missing.length) {
+      sendError(res, 400, 'language_missing', `Tesseract has no language data for ${missing.join(', ')}. (mock)`);
+      return;
+    }
+    if (!pdfBytes || !pdfBytes.subarray(0, 1024).includes('%PDF-')) {
+      sendError(res, 400, 'pdf_invalid', 'The file is not a PDF.');
+      return;
+    }
+    log('INFO', `Searchable PDF export (${language}, ${pdfBytes.length} bytes)`);
+    send(res, 200, pdfBytes, 'application/pdf', {
+      'Content-Disposition': 'attachment; filename="ocr-output-searchable.pdf"',
+      'X-Text-Layer-Pages': '1',
+      'X-Skipped-Text-Pages': '0',
+      'X-Tesseract-Language': language
+    });
     return;
   }
 
@@ -639,9 +1129,11 @@ async function handleRequest(req, res) {
         model_cache_dir: MODEL_CACHE_DIR
       },
       model: {
-        model_name: 'mock/deepseek-ocr',
+        model_name: MODEL_NAME,
+        model_revision: MODEL_REVISION,
         loaded: modelLoaded,
-        device: 'cpu'
+        device: 'cpu',
+        last_load_error: lastLoadError
       },
       queue: queueSummary(),
       progress: progressData,
@@ -650,14 +1142,14 @@ async function handleRequest(req, res) {
     return;
   }
 
-  sendJson(res, { status: 'error', message: 'Not found' }, 404);
+  sendError(res, 404, 'not_found', 'Not found');
 }
 
 const server = http.createServer((req, res) => {
   handleRequest(req, res).catch((error) => {
     log('ERROR', `Request failed: ${error.message}`);
     if (!res.headersSent) {
-      sendJson(res, { status: 'error', message: error.message }, 500);
+      sendError(res, 500, 'internal_error', error.message);
     } else {
       res.destroy();
     }

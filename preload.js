@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('appAPI', {
   checkServerStatus: () => ipcRenderer.invoke('check-server-status'),
   getProgress: () => ipcRenderer.invoke('get-progress'),
   loadModel: () => ipcRenderer.invoke('load-model'),
+  cancelModelLoad: () => ipcRenderer.invoke('cancel-model-load'),
   getModelInfo: () => ipcRenderer.invoke('get-model-info'),
 
   selectImage: () => ipcRenderer.invoke('select-image'),
@@ -47,6 +48,7 @@ contextBridge.exposeInMainWorld('appAPI', {
   exportDiagnostics: () => ipcRenderer.invoke('export-diagnostics'),
   saveDocumentZip: (markdownText) => ipcRenderer.invoke('save-document-zip', { markdownText }),
   saveSearchablePdf: (payload) => ipcRenderer.invoke('save-searchable-pdf', payload),
+  getSearchablePdfCapabilities: () => ipcRenderer.invoke('get-searchable-pdf-capabilities'),
 
   getRetentionPolicy: () => ipcRenderer.invoke('get-retention-policy'),
   updateRetentionPolicy: (policy) => ipcRenderer.invoke('update-retention-policy', policy),
