@@ -95,6 +95,29 @@ test.describe('Queue controls', () => {
     fs.rmSync(holdFile, { force: true });
   }
 
+  test('a finished row keeps its buttons while another item runs, so a click is not lost to a status poll', async () => {
+    await start();
+    await addFiles(inputFiles('first.png'));
+    await window.locator('#process-queue-btn').click();
+    const first = queueItem(window, 'first.png');
+    await expect(first).toHaveClass(/completed/);
+    await stubOpenDialog(electronApp, inputFiles('second.png'));
+    await window.locator('#add-files-btn').click();
+    await expect(window.locator('.queue-item')).toHaveCount(2);
+
+    hold();
+    await window.locator('#process-queue-btn').click();
+    await expect(queueItem(window, 'second.png')).toHaveClass(/processing/);
+    // Mark the finished row's Copy button, then let several 500 ms status polls pass:
+    // the button must still be the same element, not a rebuilt copy.
+    await first.locator('.queue-item-copy').evaluate((button) => { button.dataset.probe = 'kept'; });
+    await window.waitForTimeout(1600);
+    await expect(first.locator('.queue-item-copy')).toHaveAttribute('data-probe', 'kept');
+
+    release();
+    await expect(queueItem(window, 'second.png')).toHaveClass(/completed/);
+  });
+
   test('Pause, Resume and Cancel', async () => {
     await start();
     await addFiles(inputFiles('first.png', 'second.png', 'third.png'));

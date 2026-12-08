@@ -2680,17 +2680,51 @@ function createQueueItemElement(item) {
     return div;
 }
 
-// Rebuilds the list, keeping keyboard focus on the same item's same button.
+// Updates the list after each status poll. A row is rebuilt only when what it
+// shows changes (its item, a run starting or ending, the backend state), and
+// rows that stay are never moved: a click or key press on a row's button must
+// not be lost to the 500 ms poll replacing the button under it. Keyboard focus
+// stays on the same item's same button when its row is rebuilt.
 function renderQueueItems() {
     const focused = document.activeElement;
     const focusedButton = focused && queueList.contains(focused) && focused.dataset ? focused.dataset.action : null;
     const focusedItem = focusedButton ? focused.closest('.queue-item')?.dataset.id : null;
     if (queueItems.length === 0) {
-        queueList.replaceChildren(createElement('p', { className: 'queue-empty', text: 'Queue is empty. Add files or drop them here.' }));
+        if (!(queueList.childElementCount === 1 && queueList.firstElementChild.classList.contains('queue-empty'))) {
+            queueList.replaceChildren(createElement('p', { className: 'queue-empty', text: 'Queue is empty. Add files or drop them here.' }));
+        }
     } else {
-        queueList.replaceChildren(...queueItems.map(createQueueItemElement));
+        const context = JSON.stringify([
+            Boolean(appState.queue.active || appState.queueRunInFlight),
+            appState.backend.state === 'ready',
+            api.platform
+        ]);
+        const existing = new Map(Array.from(queueList.querySelectorAll(':scope > .queue-item'))
+            .map((element) => [element.dataset.id, element]));
+        const rows = queueItems.map((item) => {
+            const key = `${context}${JSON.stringify(item)}`;
+            const current = existing.get(String(item.id));
+            if (current && current.dataset.renderKey === key) {
+                return current;
+            }
+            const row = createQueueItemElement(item);
+            row.dataset.renderKey = key;
+            return row;
+        });
+        const keep = new Set(rows);
+        for (const child of Array.from(queueList.children)) {
+            if (!keep.has(child)) {
+                child.remove();
+            }
+        }
+        rows.forEach((row, index) => {
+            const at = queueList.children[index] || null;
+            if (at !== row) {
+                queueList.insertBefore(row, at);
+            }
+        });
     }
-    if (focusedButton && focusedItem) {
+    if (focusedButton && focusedItem && !queueList.contains(document.activeElement)) {
         const again = Array.from(queueList.querySelectorAll('.queue-item'))
             .find((element) => element.dataset.id === focusedItem)
             ?.querySelector(`[data-action="${focusedButton}"]`);
