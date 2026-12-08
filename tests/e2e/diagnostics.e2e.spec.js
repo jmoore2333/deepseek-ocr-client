@@ -2,9 +2,11 @@
 // document names, document text and the backend token.
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 const JSZip = require('jszip');
 const { test, expect } = require('@playwright/test');
 const {
+  APP_ROOT,
   PNG_1X1,
   createIsolatedProfile,
   invokeIpc,
@@ -30,6 +32,16 @@ function stubDiagnosticsDialogs(electronApp, { includeLogs, filePath }) {
       return { canceled: false, filePath: answers.filePath };
     };
   }, { includeLogs, filePath });
+}
+
+// HEAD of the checkout the app runs from, or null when git cannot tell (no git,
+// or a source folder without its own .git), which is what the app then reports.
+function checkoutHead() {
+  if (!fs.existsSync(path.join(APP_ROOT, '.git'))) return null;
+  const result = spawnSync('git', ['rev-parse', '--show-toplevel', 'HEAD'], { cwd: APP_ROOT, encoding: 'utf8' });
+  if (result.status !== 0) return null;
+  const [topLevel, head] = result.stdout.trim().split(/\r?\n/);
+  return fs.realpathSync(topLevel).toLowerCase() === fs.realpathSync(APP_ROOT).toLowerCase() ? head : null;
 }
 
 async function readBundle(filePath) {
@@ -111,6 +123,15 @@ test.describe('Diagnostics privacy', () => {
     expect(bundle['main-logs.json']).toMatch(/<file:[0-9a-f]{8}>\.png/);
     const diagnostics = JSON.parse(bundle['diagnostics.json']);
     expect(diagnostics.logsIncluded).toBe(true);
+    // The version and the source it was built from: in a development run, this checkout.
+    const head = checkoutHead();
+    expect(diagnostics.app.version).toBe(require('../../package.json').version);
+    expect(diagnostics.app.gitCommit).toBe(head);
+    if (head) {
+      expect(typeof diagnostics.app.gitDirty).toBe('boolean');
+    } else {
+      expect(diagnostics.app.gitDirty).toBeNull();
+    }
     expect(diagnostics.backendDiagnostics.logs_tail).toBeUndefined();
     expect(diagnostics.backendDiagnostics.queue.items[0].filename).toMatch(/^<file:[0-9a-f]{8}>\.png$/);
 

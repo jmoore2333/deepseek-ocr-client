@@ -11,7 +11,9 @@
 // - no Python bytecode (__pycache__, *.pyc), no updater metadata. Bytecode canaries
 //   are planted next to the Python sources before packaging (and removed after),
 //   so the exclusion filter is exercised even on a clean checkout;
-// - the packaged version, the embedded gitCommit (== HEAD) and gitDirty;
+// - the packaged version, the embedded gitCommit (== HEAD) and gitDirty, both in the
+//   packaged package.json and in resources/build-info.json (written by
+//   scripts/after-pack.js; the diagnostics export and the About panel read it);
 // - macOS: LSMinimumSystemVersion 14.0, a valid ad-hoc seal (codesign --verify
 //   --deep --strict) and a Gatekeeper verdict of "rejected", never "damaged".
 const fs = require('fs');

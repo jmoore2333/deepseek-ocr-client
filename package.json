@@ -1,6 +1,6 @@
 {
   "name": "deepseek-ocr-client",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "description": "Electron GUI for DeepSeek-OCR-2",
   "homepage": "https://github.com/jmoore2333/deepseek-ocr-client#readme",
   "repository": {

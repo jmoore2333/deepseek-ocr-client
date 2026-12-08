@@ -7,8 +7,8 @@
 // - no updater metadata (latest*.yml, *.blockmap);
 // - dist/SHA256SUMS.txt lists exactly those installers, with correct hashes;
 // - the unpacked app passes the build smoke checks (uv, runtime files and locks,
-//   build.extraResources, no bytecode, version, gitCommit/gitDirty, macOS minimum
-//   version and seal);
+//   build.extraResources, no bytecode, version, gitCommit/gitDirty in package.json
+//   and build-info.json, macOS minimum version and seal);
 // - macOS: the DMG verifies, and the app inside the mounted DMG has a valid seal
 //   with a Gatekeeper verdict other than "damaged".
 // Older files in dist/ are ignored: only output written by this run counts.

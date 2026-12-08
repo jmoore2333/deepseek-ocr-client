@@ -8,7 +8,9 @@
 // On top of a plain electron-builder run it:
 // - embeds the commit being built as "gitCommit" in the packaged package.json, and
 //   "gitDirty" (true when the working tree had uncommitted or untracked files), so
-//   every artifact records its source (the release workflow builds from the tag);
+//   every artifact records its source (the release workflow builds from the tag).
+//   The afterPack hook (scripts/after-pack.js) writes the same values into
+//   resources/build-info.json, which the app's diagnostics export reports;
 // - refuses to build installers from a dirty working tree, because they would claim
 //   a commit they do not match; set DEEPSEEK_OCR_ALLOW_DIRTY_BUILD=1 to build
 //   anyway (for testing; gitDirty is then true). --dir builds are always allowed;
