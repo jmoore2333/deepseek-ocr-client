@@ -1152,6 +1152,28 @@ function revealRetentionSettings() {
     retentionOutputDays.focus();
 }
 
+// One retention action at a time: a second click while a preview or a
+// confirmation is pending would otherwise replace (and cancel) its dialog.
+// The buttons stay enabled so keyboard focus can return to them.
+let retentionBusy = false;
+
+function setRetentionBusy(busy) {
+    retentionBusy = busy;
+    retentionPanel.setAttribute('aria-busy', String(busy));
+}
+
+async function withRetentionLock(task) {
+    if (retentionBusy) {
+        return;
+    }
+    setRetentionBusy(true);
+    try {
+        await task();
+    } finally {
+        setRetentionBusy(false);
+    }
+}
+
 let retentionDialogResolve = null;
 
 function finishRetentionDialog(confirmed) {
@@ -1172,6 +1194,11 @@ retentionDialog.addEventListener('cancel', (event) => {
     finishRetentionDialog(false);
 });
 retentionDialog.addEventListener('close', () => {
+    // The close event of a dialog that confirmWithDialog replaced arrives after
+    // the new one opened; it must not cancel the new one.
+    if (retentionDialog.open) {
+        return;
+    }
     finishRetentionDialog(false);
     restoreFocusAfterDialog();
 });
@@ -1250,7 +1277,16 @@ async function savePolicyRequest(request) {
     return true;
 }
 
-async function onStartupCleanupToggle() {
+function onStartupCleanupToggle() {
+    if (retentionBusy) {
+        // Another retention action is pending: undo this click.
+        retentionCleanupStartup.checked = !retentionCleanupStartup.checked;
+        return Promise.resolve();
+    }
+    return withRetentionLock(toggleStartupCleanup);
+}
+
+async function toggleStartupCleanup() {
     const criteria = readRetentionInputs();
     if (criteria.error) {
         retentionCleanupStartup.checked = Boolean(retentionPolicyState && retentionPolicyState.cleanupOnStartup);
@@ -1278,7 +1314,11 @@ async function onStartupCleanupToggle() {
     }
 }
 
-async function saveRetentionPolicy() {
+function saveRetentionPolicy() {
+    return withRetentionLock(saveRetentionPolicyNow);
+}
+
+async function saveRetentionPolicyNow() {
     const criteria = readRetentionInputs();
     if (criteria.error) {
         retentionStatus.textContent = criteria.error;
@@ -1304,13 +1344,16 @@ async function saveRetentionPolicy() {
 }
 
 // Lists the runs the on-screen limits select and deletes exactly those, after confirmation.
-async function runRetentionCleanup() {
+function runRetentionCleanup() {
+    return withRetentionLock(runRetentionCleanupNow);
+}
+
+async function runRetentionCleanupNow() {
     const criteria = readRetentionInputs();
     if (criteria.error) {
         retentionStatus.textContent = criteria.error;
         return;
     }
-    runCleanupBtn.disabled = true;
     retentionStatus.textContent = 'Listing the runs these limits select…';
     try {
         const preview = await previewCleanup(criteria);
@@ -1345,8 +1388,6 @@ async function runRetentionCleanup() {
         retentionStatus.textContent = uiRetention.describeCleanupReport(result.data);
     } catch (error) {
         retentionStatus.textContent = `Cleanup failed: ${uiErrors.describeError(error).summary}`;
-    } finally {
-        runCleanupBtn.disabled = false;
     }
 }
 

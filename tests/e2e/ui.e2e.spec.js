@@ -581,7 +581,11 @@ test.describe('Results retention (D8)', () => {
     const dialog = window.locator('#retention-dialog');
     const listedIds = () => window.locator('#retention-dialog-rows tr').evaluateAll((rows) => rows.map((row) => row.dataset.runId));
 
-    await window.locator('#run-cleanup-btn').click();
+    // A double click starts one cleanup: the second click neither opens a second
+    // dialog nor cancels the first.
+    await window.locator('#run-cleanup-btn').dblclick();
+    await expect(dialog).toHaveAttribute('open', '');
+    await window.waitForTimeout(400);
     await expect(dialog).toHaveAttribute('open', '');
     expect(await listedIds()).toEqual(['queue_20250101_000000', 'queue_20250201_000000']);
     await expect(window.locator('#retention-dialog-total')).toContainText('2 runs');
@@ -645,6 +649,23 @@ test.describe('Results retention (D8)', () => {
     await expect(window.locator('#retention-max-runs')).toHaveValue('40');
     await expect(window.locator('#retention-cleanup-startup')).not.toBeChecked();
     await expect(window.locator('#retention-status')).toContainText('Cleanup at startup is off until you turn it on again');
+
+    // A confirmation that replaces a pending one cancels only the first: the
+    // late close event of the first dialog must not cancel the second.
+    const replaced = await window.evaluate(async () => {
+      const first = confirmWithDialog({ title: 'First', intro: 'one', confirmLabel: 'OK' });
+      void confirmWithDialog({ title: 'Second', intro: 'two', confirmLabel: 'OK' });
+      const firstResult = await first;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return {
+        firstResult,
+        open: document.getElementById('retention-dialog').open,
+        title: document.getElementById('retention-dialog-title').textContent
+      };
+    });
+    expect(replaced).toEqual({ firstResult: false, open: true, title: 'Second' });
+    await window.locator('#retention-dialog-cancel').click();
+    await expect(window.locator('#retention-dialog')).not.toHaveAttribute('open', '');
   });
 
   test('turning on cleanup at startup needs a confirmation that says what each launch deletes', async () => {
@@ -677,6 +698,19 @@ test.describe('Results retention (D8)', () => {
       startupCleanupConfirmedFor: { outputRetentionDays: 30, maxQueueRuns: 0 }
     });
     expect(typeof saved.startupCleanupConfirmedAt).toBe('string');
+
+    // New limits need a new confirmation. A double click on Save Policy asks
+    // once: the second click must not replace and cancel the pending dialog.
+    await window.locator('#retention-output-days').fill('60');
+    await window.locator('#save-retention-btn').dblclick();
+    await expect(dialog).toHaveAttribute('open', '');
+    await expect(window.locator('#retention-dialog-intro')).toContainText('older than 60 days');
+    await window.waitForTimeout(400);
+    await expect(dialog).toHaveAttribute('open', '');
+    await window.locator('#retention-dialog-cancel').click();
+    await expect(window.locator('#retention-status')).toHaveText('Nothing was saved.');
+    expect(JSON.parse(fs.readFileSync(policyFile, 'utf-8'))).toMatchObject({ outputRetentionDays: 30, cleanupOnStartup: true });
+    await window.locator('#retention-output-days').fill('30');
 
     // The confirmed policy runs at the next launch, on matching runs only.
     await electronApp.close();
