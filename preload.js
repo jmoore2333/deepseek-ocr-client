@@ -49,5 +49,6 @@ contextBridge.exposeInMainWorld('appAPI', {
 
   getRetentionPolicy: () => ipcRenderer.invoke('get-retention-policy'),
   updateRetentionPolicy: (policy) => ipcRenderer.invoke('update-retention-policy', policy),
-  applyRetentionCleanup: () => ipcRenderer.invoke('apply-retention-cleanup')
+  applyRetentionCleanup: (request) => ipcRenderer.invoke('apply-retention-cleanup', request),
+  previewRetentionCleanup: (criteria) => ipcRenderer.invoke('preview-retention-cleanup', criteria)
 });
