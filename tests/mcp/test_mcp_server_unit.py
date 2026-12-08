@@ -7,6 +7,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -121,6 +122,18 @@ class BackendTargetTests(TempDirTestCase):
         # A legacy config that sets only DEEPSEEK_OCR_URL keeps working through the discovery file.
         del env["DEEPSEEK_OCR_API_TOKEN"]
         self.assertEqual(server.resolve_backend_target(env).url, "http://127.0.0.1:43210")
+
+    def test_env_override_must_be_a_loopback_url(self):
+        env = {
+            "DEEPSEEK_OCR_DISCOVERY_FILE": str(self.root / "missing.json"),
+            "DEEPSEEK_OCR_API_TOKEN": "env-token",
+        }
+        for url in ("http://203.0.113.9:8080", "https://127.0.0.1:5000", "http://127.0.0.1.evil.test:80", "ftp://localhost/"):
+            with self.subTest(url=url), self.assertRaisesRegex(server.BackendUnavailableError, "not a local"):
+                server.resolve_backend_target({**env, "DEEPSEEK_OCR_URL": url})
+        for url in ("http://127.0.0.1:5999", "http://localhost:5999/", "http://[::1]:5999"):
+            with self.subTest(url=url):
+                self.assertEqual(server.resolve_backend_target({**env, "DEEPSEEK_OCR_URL": url}).url, url.rstrip("/"))
 
     def test_default_discovery_file_per_platform(self):
         home = self.root / "home"
@@ -440,12 +453,148 @@ class ExportDestinationTests(TempDirTestCase):
         self.assertEqual(destination.read_bytes(), b'{"a": 1}')
         self.assertEqual(sorted(p.name for p in self.downloads.iterdir()), ["d.json"])
 
-    def test_document_text_is_removed_from_diagnostics(self):
-        cleaned = server.strip_document_text({"progress": {"status": "processing", "raw_token_stream": "secret text"}})
-        self.assertNotIn("secret text", json.dumps(cleaned))
-        self.assertIn("11 characters", cleaned["progress"]["raw_token_stream"])
+    def test_progress_messages_are_short_status_lines(self):
         message = server.format_progress_message({"status": "processing", "message": "Page 2/3", "progress_percent": 50.5})
         self.assertEqual(message, "processing: Page 2/3 (50%)")
+
+
+KEY = bytes([7]) * 16
+FILE_ID = r"<file:[0-9a-f]{8}>"
+
+
+class DiagnosticsPrivacyTests(TempDirTestCase):
+    """The rules of lib/diagnostics-privacy.js (its unit tests, ported) plus the bundle built from them."""
+
+    def redactor(self, **options):
+        return server.Redactor(key=options.pop("key", KEY), **options)
+
+    def test_known_names_and_their_stems_share_one_stable_id(self):
+        redactor = self.redactor(file_names=["/Users/alice/Documents/Q3 Board Deck.pdf"])
+        line = redactor.text(
+            "Processing [1/1] Q3 Board Deck.pdf (page 2/3) -> outputs/queue_1/file_001_Q3 Board Deck/result.md"
+        )
+        self.assertNotIn("Board Deck", line)
+        ids = re.findall(FILE_ID, line)
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids[0], ids[1])
+        self.assertRegex(line, rf"^Processing \[1/1\] {FILE_ID}\.pdf \(page 2/3\)")
+        self.assertRegex(line, rf"file_001_{FILE_ID}/result\.md$")
+        self.assertIn(ids[0], redactor.text("Q3 Board Deck.pdf"))
+
+    def test_ids_differ_per_bundle_key(self):
+        first = self.redactor(file_names=["scan.pdf"], key=bytes([1]) * 16).text("scan.pdf")
+        second = self.redactor(file_names=["scan.pdf"], key=bytes([2]) * 16).text("scan.pdf")
+        self.assertNotEqual(first, second)
+
+    def test_other_image_and_pdf_names_are_hashed_with_a_lower_case_extension(self):
+        redactor = self.redactor()
+        self.assertRegex(
+            redactor.text("opened IMG_0042.JPG and tax-return_2025.pdf"), rf"^opened {FILE_ID}\.jpg and {FILE_ID}\.pdf$"
+        )
+        self.assertRegex(redactor.text('"filename": "contract.TIFF"'), rf'^"filename": "{FILE_ID}\.tiff"$')
+
+    def test_code_versions_and_look_alikes_stay(self):
+        redactor = self.redactor(file_names=["a.png"])
+        for text in ("torch 2.6.0 with mps", "module.pdfx", "cache.json", "a stands alone", "the png format"):
+            with self.subTest(text=text):
+                self.assertEqual(redactor.text(text), text)
+        self.assertRegex(redactor.text("a.png"), rf"^{FILE_ID}\.png$")
+        self.assertEqual(self.redactor(file_names=["ab.png", "2024.pdf"]).text("ab 2024"), "ab 2024")
+        self.assertRegex(self.redactor(file_names=["file.png", "file"]).text("file.png"), rf"^{FILE_ID}\.png$")
+
+    def test_output_folders_named_after_unknown_documents_are_hashed(self):
+        # Beyond lib/diagnostics-privacy.js: the backend logs file_NNN_<document name> folders.
+        line = self.redactor().text("Completed: <file:1234abcd>.pdf -> /d/outputs/queue_1/file_007_Divorce Settlement")
+        self.assertNotIn("Divorce", line)
+        self.assertRegex(line, rf"queue_1/file_007_{FILE_ID}$")
+        self.assertEqual(self.redactor().text("profile_001_x and file_ids"), "profile_001_x and file_ids")
+
+    def test_home_folder(self):
+        mac = self.redactor(home_dir="/Users/alice", system="darwin")
+        self.assertEqual(mac.text("data at /Users/alice/Library/x"), "data at ~/Library/x")
+        self.assertEqual(mac.text('"/users/ALICE"'), '"~"')
+        self.assertEqual(mac.text("/Users/alice2/x"), "/Users/alice2/x")
+        self.assertEqual(mac.text("/Users/alice"), "~")
+        self.assertEqual(mac.text("/Users/alice\n"), "~\n")
+        linux = self.redactor(home_dir="/home/alice", system="linux")
+        self.assertEqual(linux.text("/home/alice/.cache"), "~/.cache")
+        self.assertEqual(linux.text("/home/ALICE/.cache"), "/home/ALICE/.cache")
+        windows = self.redactor(home_dir="C:\\Users\\Alice", system="win32")
+        self.assertEqual(windows.text("C:\\Users\\Alice\\AppData\\Local"), "~\\AppData\\Local")
+        self.assertEqual(windows.text("c:/users/alice/Desktop"), "~/Desktop")
+        self.assertEqual(windows.text('{"path": "C:\\\\Users\\\\Alice\\\\Desktop"}'), '{"path": "~\\\\Desktop"}')
+
+    def test_secrets_and_nested_values(self):
+        token = "f" * 64
+        redactor = self.redactor(secret_values=[token, "short", None], home_dir="/home/alice", system="linux",
+                                 file_names=["memo.pdf"])
+        self.assertEqual(redactor.text(f"header {token}!"), "header <redacted>!")
+        self.assertEqual(redactor.text("short"), "short")
+        result = redactor.value({"paths": ["/home/alice/memo.pdf", 42, None, True], "nested": {"file": "memo.pdf", "n": 3}})
+        self.assertRegex(result["paths"][0], rf"^~/{FILE_ID}\.pdf$")
+        self.assertEqual(result["paths"][1:], [42, None, True])
+        self.assertRegex(result["nested"]["file"], rf"^{FILE_ID}\.pdf$")
+        self.assertEqual(result["nested"]["n"], 3)
+
+    def test_sanitize_drops_the_log_tail_and_document_content(self):
+        sanitized = server.sanitize_backend_diagnostics({
+            "model": {"loaded": True},
+            "progress": {"status": "processing", "raw_token_stream": "Dear Mr. Smith",
+                         "current_page_image": "/tmp/page_1.png", "chars_generated": 14},
+            "queue": {"items": [{"filename": "memo.pdf", "result": "Dear Mr. Smith", "page_texts": ["a"]},
+                                {"filename": "x.pdf", "result": ""}]},
+            "logs_tail": ["secret line"],
+        })
+        marker = server.OMITTED_MARKER
+        self.assertEqual(sanitized, {
+            "model": {"loaded": True},
+            "progress": {"status": "processing", "raw_token_stream": marker, "current_page_image": marker,
+                         "chars_generated": 14},
+            "queue": {"items": [{"filename": "memo.pdf", "result": marker, "page_texts": marker},
+                                {"filename": "x.pdf", "result": ""}]},
+        })
+        self.assertEqual(
+            list(server.collect_file_names({"queue": {"items": [{"filename": "a.pdf"}], "current_file": {
+                "filename": "b.png", "image_path": "/tmp/p/page_1.png"}}, "progress": {"message": "c.pdf"}})),
+            ["a.pdf", "b.png", "/tmp/p/page_1.png"],
+        )
+
+    def test_bundle_has_no_document_names_text_home_path_or_token(self):
+        home = self.root / "home"
+        data_dir = home / "Library" / "Application Support" / "deepseek-ocr-client" / "ocr-data"
+        token = "a1" * 32
+        target = server.BackendTarget("http://127.0.0.1:1", token, str(home / "backend.json"), home / "backend.json",
+                                      data_dir=data_dir)
+        server.remember_document_names([self.root / "in" / "old-patient-123-labs.png"])
+        payload = {
+            "runtime": {"platform": "macOS-15-arm64"},
+            "cache": {"cache_dir": str(data_dir), "output_dir": str(data_dir / "outputs")},
+            "queue": {
+                "items": [{"id": 1, "filename": "divorce-settlement.pdf", "status": "processing"}],
+                "current_file": {"id": 1, "filename": "divorce-settlement.pdf",
+                                 "image_path": str(data_dir / "tmp" / "queue_pdf_pages_x" / "page_1.png")},
+            },
+            "progress": {"status": "processing", "message": "[1/1] divorce-settlement.pdf (page 1, 1/3)",
+                         "raw_token_stream": "Petitioner John Doe", "current_page_image": "/tmp/page_1.png"},
+            "logs_tail": [
+                "Queued divorce-settlement.pdf",
+                f"✓ Completed: old-patient-123-labs.png -> {data_dir}/outputs/queue_1/file_001_old-patient-123-labs",
+                f"token {token}",
+            ],
+        }
+        with mock.patch.object(server.Path, "home", return_value=home):
+            bundle = server.build_diagnostics_bundle(payload, target, dict(server.DEFAULT_RETENTION_POLICY), True)
+            without_logs = server.build_diagnostics_bundle(payload, target, {}, False)
+        text = json.dumps(bundle, ensure_ascii=False)
+        for secret in ("divorce-settlement", "patient-123-labs", "Petitioner", str(home), token):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, text)
+        self.assertEqual(len(bundle["backend_logs"]), 3)
+        self.assertIn("~/Library/Application Support", bundle["mcp_server"]["data_dir"])
+        self.assertEqual(bundle["backend"]["progress"]["current_page_image"], server.OMITTED_MARKER)
+        self.assertNotIn("logs_tail", bundle["backend"])
+        self.assertNotIn("backend_logs", without_logs)
+        self.assertFalse(without_logs["logs_included"])
 
 
 @unittest.skipIf(server is None, "mcp and httpx are not installed")
@@ -465,6 +614,7 @@ class ToolRegistryTests(unittest.TestCase):
         self.assertFalse(cleanup["confirm"]["default"])
         policy = tools["retention_policy_update"].inputSchema["properties"]
         self.assertNotIn("download_cache_retention_days", policy)
+        self.assertTrue(tools["diagnostics_export"].inputSchema["properties"]["include_logs"]["default"])
 
     def test_presets_use_deepseek_ocr2_sizes(self):
         for name, preset in server.QUALITY_PRESETS.items():

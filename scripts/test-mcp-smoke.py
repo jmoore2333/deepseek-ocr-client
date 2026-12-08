@@ -594,11 +594,38 @@ def check_retention(client, outputs_dir, external_target, policy_file):
 
 
 def check_diagnostics(client, home, data_dir, cwd, token):
-    step("diagnostics_export")
-    zshrc = home / ".zshrc"
+    step("diagnostics_export: privacy")
+    secret_name = "patient-123-labs"
+    secret_file = home / "Documents" / f"{secret_name}.png"
+    secret_file.parent.mkdir(exist_ok=True)
+    secret_file.write_bytes(PNG_BYTES)
+    # Processed once (its name reaches the backend log and an output folder name), then queued again.
+    ok(client, "ocr_process_file", {"file_path": str(secret_file)}, timeout=60)
+    ok(client, "queue_add_files", {"file_paths": [str(secret_file)]})
+
+    def private(text, label):
+        check(secret_name not in text, f"{label}: no document name")
+        check(str(home) not in text, f"{label}: no home folder path")
+        check(token not in text, f"{label}: no API token")
+        for content in ("Mock OCR Output", "synthetic OCR response", "<|ref|>"):
+            check(content not in text, f"{label}: no document text ({content!r})")
+
     inline = ok(client, "diagnostics_export")
     check("backend" in inline and "mcp_server" in inline, "diagnostics are returned inline by default")
-    check(token not in json.dumps(inline), "diagnostics never contain the API token")
+    check(len(inline.get("backend_logs") or []) > 0, "the backend's log lines are included by default")
+    shown_data_dir = inline["mcp_server"]["data_dir"]
+    check(shown_data_dir == "~/app-data", f"the data folder is shown relative to '~' (got {shown_data_dir!r})")
+    private(json.dumps(inline, ensure_ascii=False), "inline bundle")
+    resource = client.request("resources/read", {"uri": "deepseek-ocr://diagnostics"})["contents"][0]["text"]
+    private(resource, "diagnostics resource")
+    without_logs = ok(client, "diagnostics_export", {"include_logs": False})
+    check("backend_logs" not in without_logs and without_logs["logs_included"] is False, "include_logs=false omits logs")
+    saved = ok(client, "diagnostics_export", {"output_path": "~/Downloads/private.json"})
+    private(Path(saved["saved_to"]).read_text(encoding="utf-8"), "saved bundle")
+    ok(client, "queue_clear")
+
+    step("diagnostics_export: destinations")
+    zshrc = home / ".zshrc"
 
     expect_error(client, "diagnostics_export", {"output_path": "~/.zshrc"}, ".json")
     expect_error(client, "diagnostics_export", {"output_path": "~/.zshrc", "overwrite": True}, ".json")
@@ -657,13 +684,35 @@ def check_failures(client, mock, mock_log, discovery_file, data_dir):
     discovery_file.unlink()
 
 
+def check_remote_override(server_command, env, cwd, log_path, uv):
+    step("DEEPSEEK_OCR_URL must be a local address")
+    env = dict(env)
+    env.update({"DEEPSEEK_OCR_URL": "http://203.0.113.9:8080", "DEEPSEEK_OCR_API_TOKEN": "x" * 64})
+    client = McpClient(server_command, env, cwd, log_path)
+    try:
+        client.request(
+            "initialize",
+            {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "mcp-smoke", "version": "1"}},
+            timeout=180.0 if uv else 30.0,
+        )
+        client.notify("notifications/initialized")
+        status = ok(client, "backend_status", timeout=15)
+        check(status["backend_reachable"] is False and "not a local" in status["error"], "a remote override is refused")
+        expect_error(client, "queue_status", {}, "not a local", timeout=15)
+    finally:
+        client.close()
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 
 def build_fixtures(root):
-    home = root / "home"
+    # Not named "home": the app (and this server) hide known document names before the home
+    # folder, so with ~/home-inputs/home.png queued a home folder called "home" would show as
+    # <file:id> instead of "~" (still private, but not what the checks below look for).
+    home = root / "alice"
     (home / "Downloads").mkdir(parents=True)
     (home / ".zshrc").write_text("original-zshrc", encoding="utf-8")
     (home / "home-inputs").mkdir()
@@ -685,7 +734,9 @@ def build_fixtures(root):
         pdf.write_bytes(PDF_BYTES)
         pdfs.append(pdf)
 
-    data_dir = root / "data"
+    # Like a real install, the app's folders are inside the home folder, so the
+    # diagnostics checks can see that the home path is redacted.
+    data_dir = home / "app-data"
     outputs_dir = data_dir / "outputs"
     outputs_dir.mkdir(parents=True)
     for name, days_ago in (("queue_old_a", 40), ("queue_old_b", 35), ("queue_recent", 0), ("other_old_dir", 40)):
@@ -706,7 +757,7 @@ def build_fixtures(root):
         SYMLINKS_SUPPORTED = False
         print(f"Symlinks unavailable ({exc}); the link checks are skipped.")
 
-    user_data = root / "user-data"
+    user_data = home / "user-data"
     user_data.mkdir()
     cwd = root / "cwd"
     cwd.mkdir()
@@ -793,6 +844,13 @@ def main(argv=None):
         check_diagnostics(client, home, data_dir, cwd, record["token"])
         check_failures(client, mock, mock_log, discovery_file, data_dir)
         mock = mock_log = None
+        check_remote_override(
+            server_command,
+            server_environment(root, home, discovery_file, data_dir),
+            str(cwd),
+            root / "mcp-server-remote.stderr.log",
+            args.uv,
+        )
     except SmokeFailure as failure:
         print(f"FAIL: {failure}", file=sys.stderr)
         print(f"Logs: {root} (kept)", file=sys.stderr)

@@ -20,8 +20,8 @@ Usage:
 Backend discovery: the app's backend writes a discovery file (backend.json in
 the app's user-data folder) with its URL, per-launch API token and data folder.
 DEEPSEEK_OCR_DISCOVERY_FILE points at another discovery file. Setting both
-DEEPSEEK_OCR_URL and DEEPSEEK_OCR_API_TOKEN bypasses the file; the results
-tools then need DEEPSEEK_OCR_DATA_DIR too.
+DEEPSEEK_OCR_URL and DEEPSEEK_OCR_API_TOKEN bypasses the file (loopback URLs
+only); the results tools then need DEEPSEEK_OCR_DATA_DIR too.
 
 Safety: no tool deletes OCR results unless the call names the exact run
 folders (as listed by retention_cleanup_preview or outputs_list_runs) and sets
@@ -32,6 +32,8 @@ startup cleanup.
 
 import asyncio
 import contextlib
+import hashlib
+import hmac
 import json
 import math
 import mimetypes
@@ -229,6 +231,13 @@ def resolve_backend_target(environ=None) -> BackendTarget:
     env_url = (environ.get("DEEPSEEK_OCR_URL") or "").strip()
     env_token = (environ.get("DEEPSEEK_OCR_API_TOKEN") or "").strip()
     if env_url and env_token:
+        # The backend only ever listens on loopback; anything else would send the
+        # token and the user's documents to another machine.
+        if not _is_loopback_http_url(env_url):
+            raise BackendUnavailableError(
+                f"DEEPSEEK_OCR_URL={env_url!r} is not a local http://127.0.0.1 (or localhost/::1) address; "
+                "refusing to send the API token and documents there."
+            )
         return BackendTarget(
             url=env_url.rstrip("/"),
             token=env_token,
@@ -378,6 +387,7 @@ async def _post_files(
             sent.append(path)
         if not files:
             return None, [], unreadable
+        remember_document_names(sent)
         payload = await _request("POST", route, target=target, timeout=timeout, data=form, files=files)
     return payload, sent, unreadable
 
@@ -1285,16 +1295,235 @@ def _package_version(name: str) -> str | None:
         return None
 
 
-def strip_document_text(backend_diagnostics: dict) -> dict:
-    """Drop OCR'd document text (the live token stream) from a diagnostics payload."""
-    cleaned = dict(backend_diagnostics)
-    progress = cleaned.get("progress")
-    if isinstance(progress, dict) and progress.get("raw_token_stream"):
-        progress = dict(progress)
-        removed = len(str(progress["raw_token_stream"]))
-        progress["raw_token_stream"] = f"<removed: {removed} characters of document text>"
-        cleaned["progress"] = progress
-    return cleaned
+# ---------------------------------------------------------------------------
+# Diagnostics privacy: the rules of the app's lib/diagnostics-privacy.js
+# ---------------------------------------------------------------------------
+
+DOCUMENT_EXTENSIONS = ("pdf", "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff")
+# Backend fields that hold document text or point at rendered pages.
+DOCUMENT_CONTENT_KEYS = frozenset({"raw_token_stream", "raw_tokens", "result", "page_texts", "current_page_image"})
+# Backend fields whose values are input or page file names/paths.
+FILE_NAME_KEYS = frozenset({"filename", "image_path", "temp_path", "current_image_path"})
+OMITTED_MARKER = "[omitted: document content]"
+# Stems shorter than this, or without a letter, are too common to replace safely.
+MIN_STEM_LENGTH = 3
+# A file-like token: starts with a letter, digit or underscore, no separators or
+# quotes, and ends in a document extension (any case).
+GENERIC_FILE_NAME = r"\w[^\s\"'<>|*?:/\\\[\]{},;=]*\.(?:" + "|".join(
+    "".join(f"[{letter}{letter.upper()}]" for letter in extension) for extension in DOCUMENT_EXTENSIONS
+) + ")"
+# The backend names each queue item's output folder file_NNN_<document name>.
+OUTPUT_FOLDER_NAME = re.compile(r"(?<![^\W_])(file_\d{3,}_)([^/\\\"'<>|\r\n]+)")
+# Not preceded / followed by a letter or digit (\w without the underscore).
+NOT_ALNUM_BEFORE = r"(?<![^\W_])"
+NOT_ALNUM_AFTER = r"(?![^\W_])"
+# Document names this server uploaded, so they are redacted even after they left the queue.
+MAX_SESSION_DOCUMENT_NAMES = 10000
+_session_document_names: dict[str, None] = {}
+
+
+def remember_document_names(paths) -> None:
+    for path in paths:
+        name = Path(path).name
+        if name:
+            _session_document_names.pop(name, None)
+            _session_document_names[name] = None
+    while len(_session_document_names) > MAX_SESSION_DOCUMENT_NAMES:
+        _session_document_names.pop(next(iter(_session_document_names)))
+
+
+def _base_name(file_path) -> str:
+    trimmed = re.sub(r"[\\/]+$", "", str(file_path or ""))
+    return trimmed[max(trimmed.rfind("/"), trimmed.rfind("\\")) + 1:]
+
+
+def _extension_of(name: str) -> str:
+    dot = name.rfind(".")
+    return name[dot:] if dot > 0 else ""
+
+
+def _js_platform() -> str:
+    return {"Darwin": "darwin", "Windows": "win32"}.get(platform.system(), "linux")
+
+
+class Redactor:
+    """lib/diagnostics-privacy.js createRedactor in Python, for one bundle.
+
+    home_dir becomes '~' (ignoring case on macOS and Windows); file_names (names
+    or paths of documents) and their distinctive stems become stable per-bundle
+    ids such as <file:1a2b3c4d>.pdf; secret_values are removed outright. Any
+    other token that looks like an image or PDF name is hashed too. Beyond the
+    JavaScript original, the document name in the backend's file_NNN_<name>
+    output folders is hashed as well (hash_output_folders), because log lines
+    name those folders after documents that may have left the queue.
+    """
+
+    def __init__(
+        self,
+        *,
+        home_dir: str = "",
+        system: str | None = None,
+        file_names=(),
+        secret_values=(),
+        key=None,
+        hash_output_folders: bool = True,
+    ):
+        self._key = key if key is not None else os.urandom(16)
+        self._hash_output_folders = hash_output_folders
+        system = system or _js_platform()
+        self._replacements: dict[str, str] = {}
+        for entry in file_names:
+            name = _base_name(entry)
+            if not name or name in self._replacements:
+                continue
+            extension = _extension_of(name)
+            file_id = self._id_for(name)
+            self._replacements[name] = f"<file:{file_id}>{extension}"
+            stem = name[: -len(extension)] if extension else ""
+            if len(stem) >= MIN_STEM_LENGTH and any(ch.isalpha() for ch in stem) and stem not in self._replacements:
+                self._replacements[stem] = f"<file:{file_id}>"
+        literals = [re.escape(name) for name in sorted(self._replacements, key=len, reverse=True)]
+        # One pass over the text, so a replacement is never matched again.
+        self._names = re.compile(f"{NOT_ALNUM_BEFORE}(?:{'|'.join([*literals, GENERIC_FILE_NAME])}){NOT_ALNUM_AFTER}")
+        flags = re.IGNORECASE if system in ("darwin", "win32") else 0
+        self._homes = [
+            re.compile(re.escape(variant) + r"(?=\Z|[\\/\s\"'<>,;:)\]}])", flags)
+            for variant in self._home_variants(home_dir, system)
+        ]
+        self._secrets = [value for value in secret_values if isinstance(value, str) and len(value) >= 8]
+
+    @staticmethod
+    def _home_variants(home_dir: str, system: str) -> list[str]:
+        if not home_dir:
+            return []
+        variants = {home_dir}
+        if system == "win32":
+            variants.add(home_dir.replace("\\", "/"))
+            # As it appears inside JSON text in a log line.
+            variants.add(home_dir.replace("\\", "\\\\"))
+        return sorted(variants, key=len, reverse=True)
+
+    def _id_for(self, name: str) -> str:
+        return hmac.new(self._key, name.encode("utf-8"), hashlib.sha256).hexdigest()[:8]
+
+    def _replace_name(self, match: re.Match) -> str:
+        text = match.group(0)
+        known = self._replacements.get(text)
+        if known:
+            return known
+        return f"<file:{self._id_for(text)}>{_extension_of(text).lower()}"
+
+    def _replace_output_folder(self, match: re.Match) -> str:
+        # Known names were replaced by the first pass ('<' never starts a match here).
+        return f"{match.group(1)}<file:{self._id_for(match.group(2))}>"
+
+    def text(self, value) -> str:
+        result = str(value)
+        for secret in self._secrets:
+            result = result.replace(secret, "<redacted>")
+        result = self._names.sub(self._replace_name, result)
+        if self._hash_output_folders:
+            result = OUTPUT_FOLDER_NAME.sub(self._replace_output_folder, result)
+        for pattern in self._homes:
+            result = pattern.sub("~", result)
+        return result
+
+    def value(self, data):
+        if isinstance(data, str):
+            return self.text(data)
+        if isinstance(data, (list, tuple)):
+            return [self.value(item) for item in data]
+        if isinstance(data, dict):
+            return {key: self.value(item) for key, item in data.items()}
+        return data
+
+
+def sanitize_backend_diagnostics(diagnostics):
+    """The backend /diagnostics payload without document content and without its log tail."""
+    if not isinstance(diagnostics, dict):
+        return diagnostics
+
+    def strip(data):
+        if isinstance(data, list):
+            return [strip(item) for item in data]
+        if not isinstance(data, dict):
+            return data
+        output = {}
+        for key, item in data.items():
+            if key in DOCUMENT_CONTENT_KEYS:
+                empty = item is None or item == "" or (isinstance(item, list) and not item)
+                output[key] = item if empty else OMITTED_MARKER
+            else:
+                output[key] = strip(item)
+        return output
+
+    return strip({key: item for key, item in diagnostics.items() if key != "logs_tail"})
+
+
+def collect_file_names(data, names: dict | None = None) -> dict:
+    """File names and paths named anywhere in a backend payload (queue items, current file), in order."""
+    names = {} if names is None else names
+    if isinstance(data, list):
+        for item in data:
+            collect_file_names(item, names)
+    elif isinstance(data, dict):
+        for key, item in data.items():
+            if key in FILE_NAME_KEYS and isinstance(item, str) and item:
+                names[item] = None
+            else:
+                collect_file_names(item, names)
+    return names
+
+
+def build_diagnostics_bundle(
+    backend_diagnostics: dict,
+    target: BackendTarget,
+    policy: dict,
+    include_logs: bool,
+    *,
+    key: bytes | None = None,
+) -> dict:
+    """The diagnostics bundle, redacted like the app's own export (main.js exportDiagnosticsBundle)."""
+    logs = backend_diagnostics.get("logs_tail") if isinstance(backend_diagnostics, dict) else None
+    redactor = Redactor(
+        home_dir=str(Path.home()),
+        file_names=[*_session_document_names, *collect_file_names(backend_diagnostics)],
+        secret_values=[target.token],
+        key=key,
+    )
+    bundle: dict[str, Any] = {
+        "privacy": (
+            "Document text and page images are removed, document names are replaced by <file:id> "
+            "(ids differ per export), the home folder is shown as '~', and the API token is never included."
+        ),
+        "backend": sanitize_backend_diagnostics(backend_diagnostics),
+        "logs_included": bool(include_logs),
+        "mcp_server": {
+            "backend_url": target.url,
+            "connection_source": target.source,
+            "data_dir": str(target.data_dir) if target.data_dir else None,
+            "outputs_dir": str(target.outputs_dir) if target.outputs_dir else None,
+            "platform": platform.platform(),
+            "python_version": platform.python_version(),
+            "mcp_version": _package_version("mcp"),
+            "httpx_version": _package_version("httpx"),
+        },
+        "retention_policy": policy,
+        "timestamp": _now_iso(),
+    }
+    if include_logs:
+        bundle["backend_logs"] = [line for line in logs if isinstance(line, str)] if isinstance(logs, list) else []
+    return redactor.value(bundle)
+
+
+async def _diagnostics_bundle(target: BackendTarget, include_logs: bool) -> dict:
+    backend_diagnostics = await _request("GET", "/diagnostics", target=target)
+
+    def build() -> dict:
+        _, policy = read_retention_policy(retention_policy_path())
+        return build_diagnostics_bundle(backend_diagnostics, target, policy, include_logs)
+
+    return await anyio.to_thread.run_sync(build)
 
 
 def _app_diagnostics_dir(target: BackendTarget) -> Path | None:
@@ -1876,31 +2105,18 @@ async def diagnostics_export(
         ),
     ] = "",
     overwrite: Annotated[bool, Field(description="Replace an existing .json file at output_path.")] = False,
+    include_logs: Annotated[bool, Field(description="Include the backend's recent log lines (redacted).")] = True,
 ) -> dict:
-    """Collect diagnostics (backend runtime, model, cache, queue, logs; no document text).
+    """Collect diagnostics for troubleshooting: backend runtime, model, cache, queue, recent logs.
 
-    Returned inline by default. When saved, only .json files inside the user's
-    Downloads folder or <data dir>/diagnostics are allowed, and an existing file
-    is replaced only with overwrite=true.
+    Redacted like the app's own diagnostics export: no document text or page
+    images, document names replaced by <file:id>, the home folder shown as '~',
+    no API token. Returned inline by default. When saved, only .json files
+    inside the user's Downloads folder or <data dir>/diagnostics are allowed,
+    and an existing file is replaced only with overwrite=true.
     """
     target = resolve_backend_target()
-    backend_diagnostics = strip_document_text(await _request("GET", "/diagnostics", target=target))
-    _, policy = read_retention_policy(retention_policy_path())
-    bundle = {
-        "backend": backend_diagnostics,
-        "mcp_server": {
-            "backend_url": target.url,
-            "connection_source": target.source,
-            "data_dir": str(target.data_dir) if target.data_dir else None,
-            "outputs_dir": str(target.outputs_dir) if target.outputs_dir else None,
-            "platform": platform.platform(),
-            "python_version": platform.python_version(),
-            "mcp_version": _package_version("mcp"),
-            "httpx_version": _package_version("httpx"),
-        },
-        "retention_policy": policy,
-        "timestamp": _now_iso(),
-    }
+    bundle = await _diagnostics_bundle(target, include_logs)
     if not output_path.strip():
         return bundle
     app_diagnostics_dir = _app_diagnostics_dir(target)
@@ -1944,8 +2160,8 @@ async def get_queue_status() -> str:
 
 @mcp.resource("deepseek-ocr://diagnostics")
 async def get_diagnostics() -> str:
-    """Runtime diagnostics snapshot from the backend (no document text)."""
-    return json.dumps(strip_document_text(await _request("GET", "/diagnostics")), indent=2)
+    """Diagnostics snapshot, redacted like diagnostics_export (no document text or names)."""
+    return json.dumps(await _diagnostics_bundle(resolve_backend_target(), include_logs=True), indent=2)
 
 
 @mcp.resource("deepseek-ocr://retention-policy")
