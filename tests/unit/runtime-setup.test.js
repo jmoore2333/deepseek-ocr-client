@@ -11,6 +11,8 @@ const { findTarget, getLockPath, loadRuntimeManifest, parseLockPins } = require(
 const {
   estimateSetupNeeds,
   evaluateVerification,
+  failedImportModule,
+  listAppModules,
   markRuntimeForRepair,
   resolveTarget,
   runManagedSetup,
@@ -455,13 +457,71 @@ test('with several GPUs, verification and the backend use the GPU the target was
   assert.equal(single.result.cudaVisibleDevices, null);
 });
 
+const FLASK_MISSING = "Traceback (most recent call last):\n  File \"/app/backend/ocr_server.py\", line 21\nModuleNotFoundError: No module named 'flask'";
+
 test('markRuntimeForRepair makes the next setup rebuild', async (t) => {
   const paths = makePaths(t);
   await setup(paths, { runner: fakeRunner(paths, MLX) });
-  assert.equal(markRuntimeForRepair(paths.setupMarkerPath), true);
+  assert.deepEqual(markRuntimeForRepair(paths.setupMarkerPath, { importText: FLASK_MISSING }), { marked: true, reason: 'marked', module: 'flask' });
+  assert.equal(JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8')).status, 'needs_repair');
   const { result } = await setup(paths, { runner: fakeRunner(paths, MLX) });
   assert.equal(result.action, 'rebuild');
-  assert.equal(markRuntimeForRepair(path.join(paths.root, 'missing.json')), false);
+  assert.equal(markRuntimeForRepair(path.join(paths.root, 'missing.json')).reason, 'no_marker');
+});
+
+test('a backend import failure triggers at most one repair rebuild per lock', async (t) => {
+  const paths = makePaths(t);
+  await setup(paths, { runner: fakeRunner(paths, MLX) });
+  assert.equal(markRuntimeForRepair(paths.setupMarkerPath, { importText: FLASK_MISSING }).marked, true);
+  await setup(paths, { runner: fakeRunner(paths, MLX) });
+  const repaired = JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8'));
+  assert.equal(repaired.status, 'complete');
+  assert.equal(repaired.repaired_lock_hash, lockHash(MLX));
+  // The rebuilt runtime still does not import: no second rebuild on Retry.
+  const again = markRuntimeForRepair(paths.setupMarkerPath, { importText: FLASK_MISSING });
+  assert.deepEqual(again, { marked: false, reason: 'already_repaired', module: 'flask' });
+  assert.equal(JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8')).status, 'complete');
+  const { result } = await setup(paths, { runner: fakeRunner(paths, MLX) });
+  assert.equal(result.action, 'reuse');
+  // An in-place update for the same lock (here: another uv) keeps the record.
+  fs.writeFileSync(paths.setupMarkerPath, JSON.stringify({ ...repaired, uv_version: '0.13.12' }));
+  await setup(paths, { runner: fakeRunner(paths, MLX) });
+  assert.equal(JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8')).repaired_lock_hash, lockHash(MLX));
+  // A new lock (app update) may be repaired once again.
+  const marker = JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8'));
+  fs.writeFileSync(paths.setupMarkerPath, JSON.stringify({ ...marker, lock_hash: 'next-lock' }));
+  assert.equal(markRuntimeForRepair(paths.setupMarkerPath, { importText: FLASK_MISSING }).marked, true);
+});
+
+test('an import failure in the app\'s own modules never marks the runtime for repair', async (t) => {
+  const paths = makePaths(t);
+  await setup(paths, { runner: fakeRunner(paths, MLX) });
+  const appModules = listAppModules(path.join(ROOT, 'backend'));
+  for (const text of [
+    "ModuleNotFoundError: No module named 'backend.ocr_helpers'",
+    "ImportError: cannot import name 'run_server' from 'ocr_server' (/app/backend/ocr_server.py)",
+    "ImportError: cannot import name 'x' from partially initialized module 'mcp_server' (most likely due to a circular import)"
+  ]) {
+    const result = markRuntimeForRepair(paths.setupMarkerPath, { importText: text, appModules });
+    assert.equal(result.reason, 'app_code', text);
+  }
+  assert.equal(JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8')).status, 'complete');
+});
+
+test('failedImportModule and listAppModules', () => {
+  assert.equal(failedImportModule("ModuleNotFoundError: No module named 'mlx_vlm.models.deepseekocr_2'"), 'mlx_vlm');
+  assert.equal(failedImportModule("ImportError: cannot import name 'AutoModel' from 'transformers' (/v/lib/transformers/__init__.py)"), 'transformers');
+  assert.equal(failedImportModule('ImportError: DLL load failed while importing _C: The specified module could not be found.'), '_C');
+  assert.equal(failedImportModule('The OCR backend could not load its Python packages'), null);
+  // The last naming line wins (the final exception of a chained traceback).
+  assert.equal(failedImportModule("No module named 'a'\nduring handling...\nNo module named 'flask'"), 'flask');
+  const names = listAppModules(path.join(ROOT, 'backend'));
+  for (const name of ['backend', 'ocr_server', 'mcp_server']) {
+    assert.ok(names.has(name), name);
+  }
+  assert.equal(names.has('__init__'), true);
+  assert.equal(names.has('flask'), false);
+  assert.deepEqual([...listAppModules(path.join(ROOT, 'no-such-dir'))], ['backend']);
 });
 
 test('a broken venv (interpreter does not start) is rebuilt', async (t) => {

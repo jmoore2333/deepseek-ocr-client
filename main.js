@@ -45,6 +45,7 @@ const { cudaDevicePin, detectHardwareTarget } = require('./lib/gpu-target');
 const { findTarget, getLockPath, listTargets, loadRuntimeManifest } = require('./lib/runtime-manifest');
 const {
   estimateSetupNeeds,
+  listAppModules,
   markRuntimeForRepair,
   runManagedSetup,
   sha256File,
@@ -681,16 +682,32 @@ function getStartupErrorMessage(error) {
 /**
  * The backend could not import its packages from a managed runtime that setup
  * had completed (files removed by antivirus or by hand): make Retry rebuild
- * the runtime from the uv cache instead of relaunching it unchanged.
+ * the runtime from the uv cache instead of relaunching it unchanged. Not for
+ * the app's own modules, and only once per lock (lib/runtime-setup.js), so a
+ * failure a rebuild cannot fix never turns Retry into a rebuild loop.
  */
 function noteRuntimeImportFailure(error) {
   if (error.kind !== 'import' || !backendLaunchSpec || !backendLaunchSpec.managedRuntime) {
     return;
   }
+  const paths = getAppPaths();
   try {
-    if (markRuntimeForRepair(getAppPaths().setupMarkerPath)) {
+    const result = markRuntimeForRepair(paths.setupMarkerPath, {
+      importText: `${error.stderrTail || ''}\n${error.message}`,
+      appModules: listAppModules(path.dirname(paths.backendScript))
+    });
+    if (result.marked) {
       backendLaunchSpec = null;
+      error.hint = 'Choose Retry to repair the Python runtime.';
       logSetup('warn', 'The OCR backend could not load its Python packages; Retry repairs the Python runtime.');
+    } else if (result.reason === 'already_repaired') {
+      error.hint = 'The Python runtime was already rebuilt once for this version and the problem remains. ' +
+        'Export diagnostics and report an issue. To rebuild it anyway, quit DeepSeek OCR, delete ' +
+        `${paths.pythonEnvRoot} and start the app again.`;
+      logSetup('warn', 'The OCR backend still cannot load its Python packages after a repair; not rebuilding again.');
+    } else if (result.reason === 'app_code') {
+      error.hint = `This is a problem in DeepSeek OCR itself (module ${result.module}), not in its Python runtime. ` +
+        'Export diagnostics and report an issue.';
     }
   } catch (markError) {
     logSetup('warn', `Could not mark the Python runtime for repair: ${markError.message}`);
@@ -1268,10 +1285,10 @@ function showStartupError(error) {
     return;
   }
   const detail = [error.message];
+  if (error.hint) {
+    detail.push('', error.hint);
+  }
   if (error.stage === 'setup') {
-    if (error.hint) {
-      detail.push('', error.hint);
-    }
     if (error.stderrTail) {
       detail.push('', 'Last setup output:', error.stderrTail);
     }
