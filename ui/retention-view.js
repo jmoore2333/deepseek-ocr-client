@@ -169,11 +169,43 @@
     return parts.join(' ');
   }
 
+  /**
+   * Notices about startup cleanup for the message area, which both UI modes
+   * show (the retention settings are in Advanced mode only):
+   * [{tone: 'warning'|'info', title, text}]. notices: get-retention-policy's
+   * {startupCleanupNeedsConfirmation, lastStartupCleanup}.
+   */
+  function describeStartupNotices(notices) {
+    const result = [];
+    if (!notices || typeof notices !== 'object') {
+      return result;
+    }
+    if (notices.startupCleanupNeedsConfirmation) {
+      result.push({
+        tone: 'warning',
+        title: 'Cleanup at startup is paused',
+        text: 'It was turned on by an older version of the app or changed outside it, so nothing was deleted at startup. It stays off until you confirm what it deletes under Results Retention (Advanced mode).'
+      });
+    }
+    const report = notices.lastStartupCleanup;
+    const removed = Number(report && report.removedQueueRuns) || 0;
+    const errors = Array.isArray(report && report.errors) ? report.errors.length : 0;
+    if (report && (removed > 0 || errors > 0)) {
+      result.push({
+        tone: 'info',
+        title: 'Cleanup at startup',
+        text: describeCleanupReport(report)
+      });
+    }
+    return result;
+  }
+
   return {
     describeCleanupReport,
     describePreview,
     describeRetentionLimits,
     describeStartupCleanup,
+    describeStartupNotices,
     formatLimit,
     formatRunDate
   };

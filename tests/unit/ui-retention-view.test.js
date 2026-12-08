@@ -8,6 +8,7 @@ const {
   describePreview,
   describeRetentionLimits,
   describeStartupCleanup,
+  describeStartupNotices,
   formatLimit
 } = require('../../ui/retention-view');
 const { summarizeQueueRun } = require('../../ui/queue-summary');
@@ -104,5 +105,38 @@ describe('summarizeQueueRun', () => {
     const summary = summarizeQueueRun({ queue_folder: '/q', completed: 1, failed: 0, total: 1, canceled: true });
     assert.equal(summary.title, 'Queue stopped');
     assert.ok(summary.rows.some((row) => row.label === 'Canceled'));
+  });
+});
+
+describe('describeStartupNotices', () => {
+  it('says nothing when startup cleanup neither waits for confirmation nor deleted anything', () => {
+    assert.deepEqual(describeStartupNotices(null), []);
+    assert.deepEqual(describeStartupNotices({}), []);
+    assert.deepEqual(describeStartupNotices({
+      startupCleanupNeedsConfirmation: false,
+      lastStartupCleanup: { removedQueueRuns: 0, removedQueueBytes: 0, skipped: [], errors: [] }
+    }), []);
+  });
+
+  it('warns that a startup cleanup from an older version is paused and deleted nothing', () => {
+    const [notice, ...rest] = describeStartupNotices({ startupCleanupNeedsConfirmation: true, lastStartupCleanup: null });
+    assert.deepEqual(rest, []);
+    assert.equal(notice.tone, 'warning');
+    assert.match(notice.title, /paused/);
+    assert.match(notice.text, /nothing was deleted at startup/);
+    assert.match(notice.text, /Advanced mode/);
+  });
+
+  it('reports what a confirmed startup cleanup deleted, and failures', () => {
+    const [deleted] = describeStartupNotices({
+      startupCleanupNeedsConfirmation: false,
+      lastStartupCleanup: { removedQueueRuns: 3, removedQueueBytes: 3 * 1024 * 1024, skipped: [], errors: [] }
+    });
+    assert.deepEqual(deleted, { tone: 'info', title: 'Cleanup at startup', text: 'Deleted 3 queue runs (3.0 MB).' });
+
+    const [failed] = describeStartupNotices({
+      lastStartupCleanup: { removedQueueRuns: 0, removedQueueBytes: 0, skipped: [], errors: [{ id: 'queue_1', message: 'EBUSY' }] }
+    });
+    assert.match(failed.text, /1 run could not be deleted/);
   });
 });

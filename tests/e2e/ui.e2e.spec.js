@@ -625,6 +625,21 @@ test.describe('Results retention (D8)', () => {
     ({ electronApp, window } = await launchApp(profile));
 
     expect(runs.filter((name) => !fs.existsSync(path.join(outputsDir, name)))).toEqual([]);
+    // Basic mode (the default) hides the retention panel, so the notice is in the message area.
+    await expect(window.locator('body')).toHaveAttribute('data-ui-mode', 'basic');
+    const notice = window.locator('#message-banner .message-card.warning');
+    await expect(notice).toContainText('Cleanup at startup is paused');
+    await expect(notice).toContainText('nothing was deleted at startup');
+    // It stays while other messages come and go.
+    await window.evaluate(() => {
+      showMessage('first', 'info');
+      showMessage('second', 'success');
+    });
+    await expect(notice).toBeVisible();
+    await notice.getByRole('button', { name: 'Review retention settings' }).click();
+    await expect(window.locator('body')).toHaveAttribute('data-ui-mode', 'advanced');
+    await expect(window.locator('#retention-output-days')).toBeFocused();
+    await expect(notice).toHaveCount(0);
     await useAdvancedMode(window);
     await expect(window.locator('#retention-output-days')).toHaveValue('30');
     await expect(window.locator('#retention-max-runs')).toHaveValue('40');
@@ -671,6 +686,9 @@ test.describe('Results retention (D8)', () => {
     ({ electronApp, window } = await launchApp(profile));
     expect(fs.existsSync(path.join(outputsDir, 'queue_20250101_000000'))).toBe(false);
     expect(fs.existsSync(path.join(outputsDir, 'queue_20261201_000000'))).toBe(true);
+    // Reported in the message area (both modes) and in the retention panel.
+    await expect(window.locator('#message-banner .message-card.info')).toContainText('Cleanup at startup');
+    await expect(window.locator('#message-banner .message-card.info')).toContainText('Deleted 1 queue run');
     await useAdvancedMode(window);
     await expect(window.locator('#retention-status')).toContainText('At startup: Deleted 1 queue run');
   });

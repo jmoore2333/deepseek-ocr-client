@@ -85,6 +85,7 @@ const queueProgressText = document.getElementById('queue-progress-text');
 const queueProgressBar = document.getElementById('queue-progress-bar');
 
 // Retention elements
+const retentionPanel = document.getElementById('retention-panel');
 const retentionOutputDays = document.getElementById('retention-output-days');
 const retentionMaxRuns = document.getElementById('retention-max-runs');
 const retentionOutputDaysHint = document.getElementById('retention-output-days-hint');
@@ -337,7 +338,8 @@ function removeMessage(card) {
 
 function addMessageCard(card, { autoHideMs = 0 } = {}) {
     while (messageBanner.children.length >= MESSAGE_LIMIT) {
-        removeMessage(messageBanner.firstElementChild);
+        // Persistent notices (what startup cleanup did) go last.
+        removeMessage(messageBanner.querySelector('.message-card:not(.is-persistent)') || messageBanner.firstElementChild);
     }
     messageBanner.appendChild(card);
     if (autoHideMs > 0) {
@@ -385,7 +387,7 @@ function showMessage(message, type = 'info') {
     const transient = type === 'success' || type === 'info';
     if (transient) {
         // A new status replaces the previous one instead of stacking up.
-        for (const old of messageBanner.querySelectorAll('.message-card.success, .message-card.info')) {
+        for (const old of messageBanner.querySelectorAll('.message-card.success:not(.is-persistent), .message-card.info:not(.is-persistent)')) {
             removeMessage(old);
         }
     }
@@ -415,6 +417,13 @@ function showError(error, { title = '' } = {}) {
     });
     addMessageCard(card);
     return described;
+}
+
+// A notice that stays until it is dismissed, whatever other messages appear.
+function showNotice(type, { title, summary, actions = [] }) {
+    const card = buildMessageCard(type, { title, summary, actions });
+    card.classList.add('is-persistent');
+    return addMessageCard(card);
 }
 
 class InputError extends Error {}
@@ -1118,9 +1127,29 @@ async function initializeRetentionPolicy() {
             lines.push(`At startup: ${uiRetention.describeCleanupReport(notices.lastStartupCleanup)}`);
         }
         retentionStatus.textContent = lines.join(' ');
+        // The retention panel is Advanced-only; these notices reach Basic mode too.
+        for (const notice of uiRetention.describeStartupNotices(notices)) {
+            showNotice(notice.tone, {
+                title: notice.title,
+                summary: notice.text,
+                actions: [{
+                    label: 'Review retention settings',
+                    run: (card) => {
+                        removeMessage(card);
+                        revealRetentionSettings();
+                    }
+                }]
+            });
+        }
     } catch (error) {
         console.error('Failed to load retention policy:', error);
     }
+}
+
+function revealRetentionSettings() {
+    applyUiMode('advanced');
+    retentionPanel.scrollIntoView({ block: 'nearest' });
+    retentionOutputDays.focus();
 }
 
 let retentionDialogResolve = null;
