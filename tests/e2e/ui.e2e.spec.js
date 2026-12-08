@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
 const { test, expect } = require('@playwright/test');
+const { windowSizeFor } = require('../../lib/window-size');
 const {
   chooseFilesInApp,
   createFixtures,
@@ -161,8 +162,10 @@ test.describe('Renderer UI', () => {
     await expect(window.locator('.queue-item-filename')).toHaveText([markupName]);
 
     await window.locator('#ocr-btn').click();
-    await expect(window.locator('.message-card.error .message-text')).toHaveText(errorText);
-    await expect(window.locator('#results-content .result-error')).toContainText(errorText);
+    // The summary says what to do; the backend's own text stays in view as text.
+    await expect(window.locator('.message-card.error .message-text')).toHaveText(/^OCR failed on this file\./);
+    await expect(window.locator('.message-card.error .message-details pre')).toHaveText(errorText);
+    await expect(window.locator('#results-content .result-error-details')).toHaveText(errorText);
 
     const report = await window.evaluate(() => ({
       injectedImages: document.querySelectorAll('.queue-list img, #selected-file-label img, #message-banner img, #results-content img').length,
@@ -544,6 +547,375 @@ test.describe('Renderer UI', () => {
     await expect(message).toContainText('Skipped 1 file: notes.txt (unsupported type).');
     await expect(message).toContainText('Ignored 2 hidden files.');
     await expect(message).toContainText('1 subfolder was not included.');
+  });
+});
+
+// ---------- 2.1.0: queue items, drops, result notes, loading and setup ----------
+
+// Records what main would open, show or copy, instead of doing it. Returns
+// false if a stub did not take, so a test never touches the real clipboard.
+async function recordShellAndClipboard(electronApp) {
+  return electronApp.evaluate(({ shell, clipboard }) => {
+    global.__uiCalls = { openPath: [], showItemInFolder: [], clipboard: [] };
+    const openPath = async (target) => {
+      global.__uiCalls.openPath.push(target);
+      return '';
+    };
+    const showItemInFolder = (target) => {
+      global.__uiCalls.showItemInFolder.push(target);
+    };
+    const writeText = (text) => {
+      global.__uiCalls.clipboard.push(text);
+    };
+    shell.openPath = openPath;
+    shell.showItemInFolder = showItemInFolder;
+    clipboard.writeText = writeText;
+    return shell.openPath === openPath && shell.showItemInFolder === showItemInFolder && clipboard.writeText === writeText;
+  });
+}
+
+function uiCalls(electronApp) {
+  return electronApp.evaluate(() => global.__uiCalls);
+}
+
+// Playwright cannot drag from the OS: real files come in through a file input
+// and are dropped with a DataTransfer on `selector`.
+async function dropFiles(window, selector, filePaths) {
+  await window.evaluate(() => {
+    if (!document.getElementById('e2e-drop-input')) {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.multiple = true;
+      input.id = 'e2e-drop-input';
+      input.hidden = true;
+      document.body.appendChild(input);
+    }
+  });
+  await window.locator('#e2e-drop-input').setInputFiles(filePaths);
+  await window.evaluate((target) => {
+    const dataTransfer = new DataTransfer();
+    for (const file of document.getElementById('e2e-drop-input').files) {
+      dataTransfer.items.add(file);
+    }
+    const element = document.querySelector(target);
+    element.dispatchEvent(new DragEvent('dragover', { dataTransfer, bubbles: true, cancelable: true }));
+    element.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }));
+  }, selector);
+}
+
+// Sends an event to the window as main does during first-run setup.
+function sendFromMain(electronApp, channel, payload) {
+  return electronApp.evaluate(({ BrowserWindow }, [name, data]) => {
+    BrowserWindow.getAllWindows()[0].webContents.send(name, data);
+  }, [channel, payload]);
+}
+
+const SHOW_LABEL = { darwin: 'Show in Finder', win32: 'Show in Explorer' }[process.platform] || 'Show in Folder';
+const TYPE_LIST = 'JPG, JPEG, PNG, GIF, BMP, WEBP or PDF';
+
+test.describe('Queue items, drops, result notes, loading and setup', () => {
+  let electronApp;
+  let window;
+  let profile;
+  let fixtures;
+  let scratch;
+
+  test.beforeEach(() => {
+    profile = createIsolatedProfile();
+    fixtures = createFixtures();
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'deepseek-ocr-ui-'));
+  });
+
+  test.afterEach(async () => {
+    if (electronApp) {
+      await electronApp.close().catch(() => {});
+      electronApp = null;
+    }
+    removeIsolatedProfile(profile);
+    removeDirQuietly(fixtures.dir);
+    removeDirQuietly(scratch);
+  });
+
+  test('each queue item offers Copy, Open, Show and Retry; main finds the item by id in the backend answer', async () => {
+    const failing = path.join(scratch, 'scan-mock-fail.png');
+    fs.writeFileSync(failing, makePng(8, 8));
+    ({ electronApp, window } = await launchApp(profile));
+    expect(await recordShellAndClipboard(electronApp)).toBe(true);
+
+    await stubOpenDialog(electronApp, [fixtures.imagePath, failing]);
+    await window.locator('#add-files-btn').click();
+    await expect(window.locator('.queue-item')).toHaveCount(2);
+    await expect(window.locator('.queue-item').first().locator('button')).toHaveText(['Remove']);
+
+    await window.locator('#process-queue-btn').click();
+    await expect(window.locator('.queue-summary')).toBeVisible({ timeout: 30000 });
+    const done = window.locator('.queue-item.completed');
+    const failed = window.locator('.queue-item.failed');
+    await expect(done.locator('button')).toHaveText(['Copy', 'Open', SHOW_LABEL]);
+    await expect(failed.locator('button')).toHaveText(['Open', 'Retry']);
+    await expect(done.locator('button').first()).toHaveAttribute('aria-label', 'Copy the text of sample.png');
+
+    const status = await window.evaluate(() => window.appAPI.getQueueStatus());
+    const doneItem = status.data.items.find((item) => item.status === 'completed');
+    const outputsDir = path.join(profile.dataDir, 'outputs');
+    expect(doneItem.output_dir.startsWith(outputsDir + path.sep)).toBe(true);
+    expect(doneItem.result_files).toContain('result.mmd');
+    const itemFolder = fs.realpathSync(doneItem.output_dir);
+
+    await done.locator('button', { hasText: 'Open' }).click();
+    await done.locator('button', { hasText: SHOW_LABEL }).click();
+    await done.locator('button', { hasText: 'Copy' }).click();
+    await expect(window.locator('#message-banner .message-card.success')).toContainText('Copied the text of sample.png.');
+    expect(await uiCalls(electronApp)).toEqual({
+      openPath: [itemFolder],
+      showItemInFolder: [path.join(itemFolder, 'result.mmd')],
+      clipboard: [fs.readFileSync(path.join(itemFolder, 'result.mmd'), 'utf-8')]
+    });
+
+    // Never a path from the renderer, and only items the backend knows.
+    expect(await window.evaluate(() => window.appAPI.openQueueItemFolder('/'))).toEqual({ success: false, error: 'Invalid queue item.' });
+    expect(await window.evaluate(() => window.appAPI.showQueueItemResult(987654))).toMatchObject({ success: false, error_code: 'not_found' });
+    expect(await window.evaluate((id) => window.appAPI.retryQueueItem(id), doneItem.id))
+      .toMatchObject({ success: false, error_code: 'not_retryable', http_status: 409 });
+    expect((await uiCalls(electronApp)).openPath).toHaveLength(1);
+
+    // A result folder removed since: the item says so instead of opening anything.
+    fs.rmSync(doneItem.output_dir, { recursive: true, force: true });
+    await done.locator('button', { hasText: 'Open' }).click();
+    await expect(window.locator('#message-banner .message-card.error').last())
+      .toContainText('The results folder of this item was moved or deleted.');
+    expect((await uiCalls(electronApp)).openPath).toHaveLength(1);
+
+    await failed.locator('button', { hasText: 'Retry' }).click();
+    await expect(window.locator('#message-banner .message-card.success')).toContainText('scan-mock-fail.png will run again.');
+    const retried = window.locator('.queue-item.pending');
+    await expect(retried.locator('.queue-item-filename')).toHaveText('scan-mock-fail.png');
+    await expect(retried.locator('button')).toHaveText(['Remove']);
+    await expect(window.locator('#process-queue-btn')).toBeEnabled();
+  });
+
+  test('files dropped on the queue panel are all added, and other types are named', async () => {
+    const notes = path.join(scratch, 'notes.txt');
+    fs.writeFileSync(notes, 'not an image');
+    ({ electronApp, window } = await launchApp(profile));
+
+    await dropFiles(window, '#queue-list', [fixtures.imagePath, notes, fixtures.pdfPath]);
+    await expect(window.locator('.queue-item-filename')).toHaveText(['sample.png', 'sample.pdf']);
+    const added = window.locator('#message-banner .message-card').last();
+    await expect(added).toContainText('Added 2 files to the queue.');
+    await expect(added).toContainText(`Skipped 1 file that is not ${TYPE_LIST}: notes.txt.`);
+
+    // Only unsupported files: nothing is sent.
+    await dropFiles(window, '#queue-panel', [notes]);
+    await expect(window.locator('#message-banner .message-card.warning').last())
+      .toHaveText(new RegExp(`Skipped 1 file that is not ${TYPE_LIST}: notes\\.txt\\.`));
+    await expect(window.locator('.queue-item')).toHaveCount(2);
+
+    // The input area opens one file and names what it did not open.
+    await dropFiles(window, '#drop-zone', [notes, fixtures.imagePath, fixtures.pdfPath]);
+    await expect(window.locator('#selected-file-label')).toHaveText('sample.png');
+    const note = window.locator('#message-banner .message-card.warning').last();
+    await expect(note).toContainText(`Skipped 1 file that is not ${TYPE_LIST}: notes.txt.`);
+    await expect(note).toContainText('Opened only sample.png. Drop several files on the queue to add them all.');
+    // The same list main's dialogs use.
+    expect(await window.evaluate(() => window.appAPI.getSupportedInputTypes()))
+      .toEqual({ success: true, extensions: ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.pdf'] });
+  });
+
+  test('a result names its cut-off pages, shows every warning as text, and the settings the backend changed', async () => {
+    const responseFile = path.join(scratch, 'ocr-response.json');
+    const markupWarning = '<img src=x onerror=window.__pwned=4> <b>Check</b> page 3.';
+    writeJson(responseFile, { document: { warnings: [markupWarning, 'Second warning.'] } });
+    const pdf = path.join(scratch, 'report-mock-truncated.pdf');
+    fs.copyFileSync(fixtures.pdfPath, pdf);
+    ({ electronApp, window } = await launchApp({ ...profile, env: { MOCK_OCR_RESPONSE_FILE: responseFile } }));
+
+    await useAdvancedMode(window);
+    await window.locator('#image-size').selectOption('1280');
+    await loadInput(electronApp, window, pdf);
+    await expect(window.locator('#result-notes')).toBeHidden();
+    await runOcrAndWait(window);
+
+    const notes = window.locator('#result-notes');
+    await expect(notes).toBeVisible();
+    await expect(notes.locator('.result-note-truncated'))
+      .toHaveText('The text of page 3 may be incomplete: the model stopped at its output limit on that page.');
+    await expect(notes.locator('.result-note-settings'))
+      .toHaveText('The model ran with other settings: Size 1024 (you chose 1280), Crop off (you chose on).');
+    await expect(notes.locator('.result-note-warnings li')).toHaveText([markupWarning, 'Second warning.']);
+    expect(await window.evaluate(() => [
+      document.querySelectorAll('#result-notes img, #result-notes b').length,
+      window.__pwned ?? null
+    ])).toEqual([0, null]);
+
+    // The notes belong to the result: they go with it.
+    await window.locator('#clear-btn').click();
+    await expect(notes).toBeHidden();
+  });
+
+  test('Open Folder on a single result opens the run folder main recorded', async () => {
+    ({ electronApp, window } = await launchApp(profile));
+    expect(await recordShellAndClipboard(electronApp)).toBe(true);
+    await expect(window.locator('#open-result-folder-btn')).toBeHidden();
+
+    await loadInput(electronApp, window, fixtures.imagePath);
+    await runOcrAndWait(window);
+    await window.locator('#open-result-folder-btn').click();
+    await expect.poll(async () => (await uiCalls(electronApp)).openPath.length).toBe(1);
+    const [opened] = (await uiCalls(electronApp)).openPath;
+    expect(path.dirname(opened)).toBe(path.join(profile.dataDir, 'outputs'));
+    expect(path.basename(opened)).toMatch(/^single_\d{8}_\d{6}_\d{3}/);
+
+    // Only a target is accepted; a path is never opened.
+    expect(await window.evaluate(() => window.appAPI.openFolder('single'))).toEqual({ success: true });
+    expect(await window.evaluate(() => window.appAPI.openFolder('/'))).toEqual({ success: true });
+    expect((await uiCalls(electronApp)).openPath).toEqual([opened, opened, path.join(profile.dataDir, 'outputs')]);
+  });
+
+  test('Cancel Load stops a download, and a load error says what to do', async () => {
+    ({ electronApp, window } = await launchApp({ ...profile, env: { MOCK_SLOW_DOWNLOAD: '1' } }));
+    await expect(window.locator('#cancel-load-btn')).toBeHidden();
+
+    await window.locator('#load-model-btn').click();
+    await expect(window.locator('#cancel-load-btn')).toBeVisible();
+    await expect(window.locator('#progress-status'))
+      .toHaveText(/^Loading model \d+%: Downloading the model: [\d.]+ [KMG]?B of [\d.]+ GB \(\d+ of \d+ files\)$/);
+    await window.locator('#cancel-load-btn').click();
+    const notice = window.locator('#message-banner .message-card.warning');
+    await expect(notice).toContainText('Model loading was canceled. Choose Load Model to start it again.');
+    await expect(window.locator('#message-banner .message-card.error')).toHaveCount(0);
+    await expect(window.locator('#cancel-load-btn')).toBeHidden();
+    await expect(window.locator('#load-model-btn')).toHaveText('Load Model');
+    await expect(window.locator('#load-model-btn')).toBeEnabled();
+    await electronApp.close();
+    electronApp = null;
+
+    ({ electronApp, window } = await launchApp({ ...profile, env: { MOCK_LOAD_ERROR_CODE: 'offline_model_missing' } }));
+    await window.locator('#load-model-btn').click();
+    const error = window.locator('#message-banner .message-card.error');
+    await expect(error.locator('.message-title')).toHaveText('The model could not be loaded');
+    await expect(error.locator('.message-text')).toHaveText(
+      "The model isn't downloaded yet and huggingface.co can't be reached. Connect to the internet, then load the model again."
+    );
+    await expect(window.locator('#cancel-load-btn')).toBeHidden();
+    await expect(window.locator('#load-model-btn')).toBeEnabled();
+  });
+
+  test('Cancel Setup shows only while setup runs; afterwards the panel says how to start setup again', async () => {
+    ({ electronApp, window } = await launchApp(profile));
+    await expect(window.locator('#cancel-setup-btn')).toBeHidden();
+    // Setup does not run with the mock backend: main's events are sent by hand,
+    // and cancel-setup only counts its calls.
+    await electronApp.evaluate(({ ipcMain }) => {
+      global.__cancelSetupCalls = 0;
+      ipcMain.removeHandler('cancel-setup');
+      ipcMain.handle('cancel-setup', () => {
+        global.__cancelSetupCalls += 1;
+        return { success: true };
+      });
+    });
+
+    await sendFromMain(electronApp, 'startup-status',
+      { phase: 'setup-install-deps', message: 'Installing the CUDA packages...', progress: 40, state: 'running' });
+    await expect(window.locator('#cancel-setup-btn')).toBeVisible();
+    await window.locator('#cancel-setup-btn').click();
+    await expect(window.locator('#cancel-setup-btn')).toHaveText('Canceling…');
+    await expect(window.locator('#cancel-setup-btn')).toBeDisabled();
+    expect(await electronApp.evaluate(() => global.__cancelSetupCalls)).toBe(1);
+
+    // What main reports once the setup step stopped.
+    const cancelled = 'Setup was cancelled. Choose Retry to start it again.';
+    await sendFromMain(electronApp, 'backend-state', { state: 'error', message: cancelled, code: 'setup_cancelled', hint: '', stderrTail: '' });
+    await sendFromMain(electronApp, 'startup-status', { phase: 'error', message: `Startup failed: ${cancelled}`, progress: 100, state: 'error' });
+    await expect(window.locator('#cancel-setup-btn')).toBeHidden();
+    await expect(window.locator('#startup-message')).toHaveText('Setup was canceled.');
+    await expect(window.locator('#startup-hint')).toHaveText('To start it again, choose Restart OCR engine.');
+    await expect(window.locator('#startup-code')).toBeHidden();
+    await expect(window.locator('#restart-backend-btn')).toBeVisible();
+
+    // Another setup failure shows its code and the hint it carries.
+    const hint = 'If your network inspects HTTPS traffic, make sure its certificate is trusted.';
+    const failure = 'Installing dependencies failed: invalid peer certificate: UnknownIssuer';
+    await sendFromMain(electronApp, 'backend-state', { state: 'error', message: `${failure} ${hint}`, code: 'tls_error', hint, stderrTail: '' });
+    await sendFromMain(electronApp, 'startup-status', { phase: 'error', message: `Startup failed: ${failure}`, progress: 100, state: 'error' });
+    await expect(window.locator('#startup-message')).toHaveText('Setup could not verify a secure connection.');
+    await expect(window.locator('#startup-hint')).toHaveText(hint);
+    await expect(window.locator('#startup-code')).toHaveText('Error code: tls_error');
+    await expect(window.locator('#startup-details-text')).toContainText(failure);
+
+    // Restart OCR engine starts the engine again for real.
+    await window.locator('#restart-backend-btn').click();
+    await expect(window.locator('#startup-panel')).toHaveAttribute('data-state', 'ready', { timeout: 30000 });
+    await expect(window.locator('#server-status')).toHaveText('Connected');
+    await expect(window.locator('#startup-hint')).toBeHidden();
+  });
+
+  test('the window opens at 1440x900 within the screen, stops at 1024x700, and nothing scrolls sideways there', async () => {
+    const longName = path.join(scratch, `${'Quarterly report with a very long file name '.repeat(3).trim()}.png`);
+    fs.writeFileSync(longName, makePng(16, 16));
+    const failing = path.join(scratch, 'scan-mock-fail.png');
+    fs.writeFileSync(failing, makePng(8, 8));
+    ({ electronApp, window } = await launchApp(profile));
+
+    const opened = await electronApp.evaluate(({ BrowserWindow, screen }) => {
+      const browserWindow = BrowserWindow.getAllWindows()[0];
+      return {
+        size: browserWindow.getSize(),
+        minimum: browserWindow.getMinimumSize(),
+        workArea: screen.getPrimaryDisplay().workAreaSize
+      };
+    });
+    const expected = windowSizeFor(opened.workArea);
+    expect(opened.minimum).toEqual([expected.minWidth, expected.minHeight]);
+    expect(opened.size).toEqual([expected.width, expected.height]);
+    if (opened.workArea.width >= 1440 && opened.workArea.height >= 900) {
+      expect(opened.size).toEqual([1440, 900]);
+      expect(opened.minimum).toEqual([1024, 700]);
+    }
+
+    // Fill the panels: queue items with every action, a single result with its notes.
+    await useAdvancedMode(window);
+    await window.locator('#image-size').selectOption('1280');
+    await stubOpenDialog(electronApp, [longName, failing, fixtures.pdfPath]);
+    await window.locator('#add-files-btn').click();
+    await expect(window.locator('.queue-item')).toHaveCount(3);
+    await window.locator('#process-queue-btn').click();
+    await expect(window.locator('.queue-summary')).toBeVisible({ timeout: 30000 });
+    await loadInput(electronApp, window, longName);
+    await runOcrAndWait(window);
+    await expect(window.locator('#result-notes')).toBeVisible();
+
+    // A hidden window still resizes; it cannot go below the minimum.
+    const resized = await electronApp.evaluate(({ BrowserWindow }) => {
+      const browserWindow = BrowserWindow.getAllWindows()[0];
+      browserWindow.setSize(800, 600);
+      return browserWindow.getSize();
+    });
+    expect(resized).toEqual([expected.minWidth, expected.minHeight]);
+    await expect.poll(() => window.evaluate(() => window.innerWidth)).toBeLessThanOrEqual(expected.minWidth);
+
+    const layout = await window.evaluate(() => {
+      const root = document.documentElement;
+      const viewport = root.clientWidth;
+      const cutOff = [...document.querySelectorAll('button')]
+        .filter((button) => button.offsetParent !== null)
+        .filter((button) => {
+          const box = button.getBoundingClientRect();
+          return box.left < -1 || box.right > viewport + 1;
+        })
+        .map((button) => button.id || button.textContent.trim());
+      const queueList = document.getElementById('queue-list');
+      return {
+        viewport,
+        scrollWidth: Math.max(root.scrollWidth, document.body.scrollWidth),
+        queueListOverflow: queueList.scrollWidth - queueList.clientWidth,
+        cutOff
+      };
+    });
+    expect(layout.viewport).toBeGreaterThan(900);
+    expect(layout.scrollWidth).toBeLessThanOrEqual(layout.viewport);
+    expect(layout.queueListOverflow).toBeLessThanOrEqual(0);
+    expect(layout.cutOff).toEqual([]);
   });
 });
 
