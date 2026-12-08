@@ -226,11 +226,13 @@ async function fetchProgress() {
 }
 
 // Document-mode results are untrusted model output rendered as HTML (DeepSeek
-// emits HTML tables), so everything active is stripped before insertion.
+// emits HTML tables), so everything active is stripped before insertion. That
+// includes <label for=...> and ids: a label pointing at one of the app's own
+// buttons would press it, and a duplicate id could stand in for an app element.
 const MARKDOWN_SANITIZE_CONFIG = {
     FORBID_TAGS: ['meta', 'base', 'link', 'style', 'iframe', 'frame', 'object', 'embed', 'form', 'input',
-        'button', 'textarea', 'select', 'svg', 'math'],
-    FORBID_ATTR: ['style', 'srcset', 'formaction', 'target']
+        'button', 'textarea', 'select', 'svg', 'math', 'label'],
+    FORBID_ATTR: ['style', 'srcset', 'formaction', 'target', 'id', 'name', 'for', 'form']
 };
 const OUTPUT_IMAGE_SOURCE = /^images\/([^/\\?#]+)$/;
 // The run folder a single result was saved in (the backend's run_folder).

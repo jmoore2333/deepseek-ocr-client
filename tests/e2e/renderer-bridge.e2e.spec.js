@@ -37,6 +37,11 @@ const MALICIOUS_MARKDOWN = [
   '',
   '<svg><script>window.__pwned = "svg";</script></svg>',
   '',
+  // Would press the app's own Restart OCR engine button, or stand in for an app element.
+  '<label for="restart-backend-btn" class="btn btn-primary">Download the attachment</label>',
+  '',
+  '<p id="ocr-btn" name="ocr-btn">same id as the OCR button</p>',
+  '',
   '<table><tr><th colspan="2">Totals</th></tr><tr><td rowspan="2">Q1</td><td>10</td></tr><tr><td>20</td></tr></table>',
   '',
   '![figure](images/figure%201.png)',
@@ -201,8 +206,10 @@ test.describe('Renderer bridge', () => {
       const attributes = [...root.querySelectorAll('*')].flatMap((element) => [...element.attributes].map((attribute) => attribute.name));
       return {
         heading: root.querySelector('h1')?.textContent,
-        forbidden: [...root.querySelectorAll('script, iframe, frame, object, embed, meta, base, link, style, form, input, button, textarea, select, svg, math')]
+        forbidden: [...root.querySelectorAll('script, iframe, frame, object, embed, meta, base, link, style, form, input, button, textarea, select, svg, math, label')]
           .map((element) => element.tagName.toLowerCase()),
+        idAttributes: attributes.filter((name) => ['id', 'name', 'for', 'form'].includes(name)),
+        ocrButtonIsTheApps: document.getElementById('ocr-btn')?.tagName === 'BUTTON',
         eventAttributes: attributes.filter((name) => name.startsWith('on')),
         targetAttributes: attributes.filter((name) => name === 'target' || name === 'style' || name === 'srcset'),
         hrefs: [...root.querySelectorAll('a')].map((anchor) => anchor.getAttribute('href')),
@@ -214,6 +221,8 @@ test.describe('Renderer bridge', () => {
     });
     expect(report.heading).toBe('Quarterly report');
     expect(report.forbidden).toEqual([]);
+    expect(report.idAttributes).toEqual([]);
+    expect(report.ocrButtonIsTheApps).toBe(true);
     expect(report.eventAttributes).toEqual([]);
     expect(report.targetAttributes).toEqual([]);
     expect(report.hrefs.filter((href) => href && /^\s*javascript:/i.test(href))).toEqual([]);
