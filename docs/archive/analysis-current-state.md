@@ -1,3 +1,10 @@
+> **Archived, superseded.** This is an internal working note from February 2026,
+> kept for history only. It describes the code as it was then and is not
+> maintained: data locations, supported platforms, security behaviour, tests and
+> release steps have all changed since. For current information see the
+> [README](../../README.md), [installation guide](../install.md),
+> [MCP server guide](../mcp-server.md) and [release checklist](../releasing.md).
+
 # Current State Analysis: DeepSeek OCR Client
 
 **Date:** 2026-02-13

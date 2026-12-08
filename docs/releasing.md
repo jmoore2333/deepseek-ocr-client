@@ -1,0 +1,69 @@
+# Release checklist
+
+Releases are built by the **Release** workflow (`.github/workflows/release.yml`)
+from a version tag, in clean GitHub-hosted runners. The workflow never publishes:
+it creates a **draft** release, and a maintainer publishes it by hand after the
+checks below. Do not upload installers built on a personal machine.
+
+## 1. Prepare
+
+- `main` is green in CI (unit, backend, MCP, e2e, build smoke, Linux packages).
+- `package.json` `version` is the new version, and `CHANGELOG.md` has its entry.
+- The uv pin in `scripts/download-uv.sh` and `scripts/download-uv.ps1` is the
+  same version in both files (the build checks the packaged uv against it).
+
+## 2. Tag
+
+```bash
+git switch main && git pull --ff-only
+git tag -a v2.1.0 -m "DeepSeek-OCR-2 Client 2.1.0"
+git push origin v2.1.0
+```
+
+The tag must be `v` + the `package.json` version, or the workflow stops. Never
+move or delete a tag that a published release uses; fix problems in a new
+version instead.
+
+## 3. Let the workflow build
+
+For the tag, the workflow:
+
+1. builds on macOS 15 (arm64 DMG), Windows (x64 NSIS installer) and Ubuntu 24.04
+   (x64 `.deb` and AppImage) with `npm ci`, the pinned uv and
+   `npm run test:dist:host`, which also checks each build: bundled uv version,
+   backend files, no Python bytecode or updater metadata, version and source
+   commit (`gitCommit` in the packaged `package.json`), and on macOS the ad-hoc
+   signature, `LSMinimumSystemVersion` 14.0 and the Gatekeeper verdict
+   ("rejected" is expected for unsigned builds, "damaged" fails the build);
+2. launches each build in an isolated profile, and installs and launches the
+   `.deb`;
+3. creates a draft release with the installers and one `SHA256SUMS.txt`. If a
+   release for the tag already exists, it stops without changing it.
+
+A manual run (**Actions > Release > Run workflow**) does the same builds and
+checks and keeps the installers as workflow artifacts, without a release.
+
+## 4. Check the draft
+
+- Download every installer and `SHA256SUMS.txt`; `sha256sum --check SHA256SUMS.txt`
+  passes.
+- macOS (Apple silicon, macOS 14 or 15): the first launch follows
+  [docs/install.md](install.md): "could not verify" and **Open Anyway**, never
+  "is damaged". Setup completes and a document OCRs.
+- Windows with an NVIDIA GPU: SmartScreen **More info > Run anyway**, install,
+  OCR a document, then uninstall: the data-folder question defaults to **No**.
+- Linux with an NVIDIA GPU: `sudo apt install ./...deb`, launch from the menu,
+  OCR a document.
+
+## 5. Publish
+
+Replace the draft's notes with the release notes (changes, security fixes,
+supported systems, a link to [docs/install.md](install.md)), then publish. Keep
+the generated title and assets.
+
+## Building locally
+
+`bash scripts/build-release.sh` (macOS, Linux) and `scripts\build-release.ps1`
+(Windows) produce the same files in `dist/` for testing. `npm run dist:mac`,
+`dist:win` and `dist:linux` do the build step alone. They keep older releases in
+`dist/`, embed the current commit and never publish.
