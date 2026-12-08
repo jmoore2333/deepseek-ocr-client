@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { describe, it } = require('node:test');
 
-const { extractGroundingText, parseGroundingBoxes } = require('../../ui/grounding');
+const { extractGroundingText, parseGroundingBoxes, selectOcrText } = require('../../ui/grounding');
 
 // Shared shapes with the backend's post-processor fixtures (F33/F34): text
 // containing '<', several boxes for one ref, a malformed block, and layout
@@ -54,5 +54,35 @@ describe('extractGroundingText', () => {
       ['Total < 100 EUR', 'a<b and c>d', 'Two-column line', 'broken', 'title'].join('\n')
     );
     assert.equal(extractGroundingText('plain text without tokens'), '');
+  });
+});
+
+describe('selectOcrText', () => {
+  const tokens = [
+    '<|ref|>Hello line one<|/ref|><|det|>[[10, 20, 300, 40]]<|/det|>',
+    '<|ref|>Second < line<|/ref|><|det|>[[10, 50, 300, 70]]<|/det|>'
+  ].join('\n');
+
+  it("uses the backend's normalized result whenever it has text", () => {
+    assert.equal(selectOcrText('Normalized one\nNormalized two', tokens), 'Normalized one\nNormalized two');
+    assert.equal(selectOcrText('  padded line  ', tokens), '  padded line  ');
+    assert.equal(selectOcrText('No refs at all', null), 'No refs at all');
+  });
+
+  it('falls back to the refs for a blank result (torch result.mmd with every grounded line removed)', () => {
+    for (const blank of ['', '\n', '\n\n \t\n', null, undefined]) {
+      assert.equal(selectOcrText(blank, tokens), 'Hello line one\nSecond < line', JSON.stringify(blank));
+    }
+  });
+
+  it("falls back to the refs for the backend's no-text placeholders", () => {
+    assert.equal(selectOcrText('OCR completed but no text file was generated', tokens), 'Hello line one\nSecond < line');
+    assert.equal(selectOcrText('OCR completed but no text was generated\n', tokens), 'Hello line one\nSecond < line');
+  });
+
+  it('keeps the backend text when the raw tokens have no refs either', () => {
+    assert.equal(selectOcrText('\n', null), '\n');
+    assert.equal(selectOcrText('\n', 'plain tokens'), '\n');
+    assert.equal(selectOcrText('OCR completed but no text was generated', null), 'OCR completed but no text was generated');
   });
 });

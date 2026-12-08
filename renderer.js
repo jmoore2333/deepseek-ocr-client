@@ -1891,8 +1891,9 @@ function showSingleResult(data, run) {
         resultText = textOf(data.result);
         renderDocument(resultText);
     } else if (runPromptType === 'ocr') {
-        // The backend's normalized text is complete; raw tokens only feed the overlay.
-        resultText = textOf(data.result) || (rawTokens ? uiGrounding.extractGroundingText(rawTokens) : '');
+        // The backend's normalized text is complete; raw tokens feed the overlay,
+        // and the text only when the result is blank (torch before F33).
+        resultText = uiGrounding.selectOcrText(textOf(data.result), rawTokens);
         renderPlainText(resultText);
     } else {
         resultText = rawTokens || textOf(data.result);

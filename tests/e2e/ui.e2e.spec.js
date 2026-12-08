@@ -438,6 +438,16 @@ test.describe('Renderer UI', () => {
     expect(await window.locator('#results-content').textContent()).toBe(result);
     await expect(window.locator('.ocr-box-group')).toHaveCount(4);
     await expect(window.locator('.ocr-box-label-text')).toHaveText(['Total < 100 EUR', 'a<b and c>d', 'Two-column line', 'Two-column line']);
+
+    // The torch path (before the backend normalizes it) answers 'ocr' with a
+    // result.mmd whose grounded lines were all removed: only line breaks are
+    // left. The refs' text is shown and copied instead of a blank panel.
+    writeJson(responseFile, { ocr: { result: '\n\n\n', raw_tokens: rawTokens } });
+    await runOcrAndWait(window);
+    const expected = ['Total < 100 EUR', 'a<b and c>d', 'Two-column line'].join('\n');
+    expect(await window.locator('#results-content').textContent()).toBe(expected);
+    expect(await window.evaluate(() => output.resultText)).toBe(expected);
+    await expect(window.locator('.ocr-box-group')).toHaveCount(4);
   });
 
   test('right-to-left results get dir="auto" blocks and plaintext bidi in text modes', async () => {
