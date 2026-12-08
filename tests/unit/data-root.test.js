@@ -325,6 +325,9 @@ describe('migrateLegacyData', () => {
     );
 
     assert.equal(stepFor(record, 'data-root').action, 'created');
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(dataRoot).mode & 0o777, 0o700, 'the data root is owner-only');
+    }
     assert.equal(stepFor(record, 'models').action, 'moved');
     assert.equal(stepFor(record, 'outputs').action, 'moved');
     assert.equal(stepFor(record, 'python_env').action, 'moved');

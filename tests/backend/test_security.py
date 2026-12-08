@@ -23,6 +23,8 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+from PIL import Image
+
 import isolated_backend as env
 from isolated_backend import ocr_server
 
@@ -358,6 +360,22 @@ def _http_get(url, headers):
             return error.code, error.headers, json.loads(error.read())
 
 
+def _http_post_file(url, headers, field, filename, content):
+    """multipart/form-data POST of one file, without any proxy; returns (status, json)."""
+    boundary = 'deepseek-ocr-test-boundary'
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
+            'Content-Type: application/octet-stream\r\n\r\n').encode() + content + f'\r\n--{boundary}--\r\n'.encode()
+    request = urllib.request.Request(url, data=body, method='POST', headers={
+        **headers, 'Content-Type': f'multipart/form-data; boundary={boundary}'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=30) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, json.loads(error.read())
+
+
 def _stop(process):
     if process.poll() is None:
         process.kill()
@@ -378,9 +396,14 @@ class LiveBackendTests(unittest.TestCase):
             'PYTHONUNBUFFERED': '1',
         })
         log_path = work_dir / 'backend.log'
-        with open(log_path, 'wb') as log_file:
-            process = subprocess.Popen([sys.executable, str(BACKEND_SCRIPT)], cwd=str(work_dir),
-                                       env=child_env, stdout=log_file, stderr=subprocess.STDOUT)
+        old_umask = os.umask(0o022) if POSIX else None  # The usual default, inherited by the child.
+        try:
+            with open(log_path, 'wb') as log_file:
+                process = subprocess.Popen([sys.executable, str(BACKEND_SCRIPT)], cwd=str(work_dir),
+                                           env=child_env, stdout=log_file, stderr=subprocess.STDOUT)
+        finally:
+            if POSIX:
+                os.umask(old_umask)
         self.addCleanup(_stop, process)
         return process, log_path
 
@@ -421,6 +444,20 @@ class LiveBackendTests(unittest.TestCase):
         self.assertEqual(_http_get(health_url, {})[0], 401)
         self.assertEqual(_http_get(health_url, {'X-DeepSeek-Token': record['token'],
                                                 'Origin': 'https://evil.example'})[0], 403)
+
+        if POSIX:
+            # The copies of the user's documents are owner-only even under the usual umask 022
+            # (the data folder can be a shared or pre-existing one).
+            image = io.BytesIO()
+            Image.new('RGB', (8, 8), 'white').save(image, 'PNG')
+            status, payload = _http_post_file(record['url'] + '/queue/add', {'X-DeepSeek-Token': record['token']},
+                                              'files', 'scan.png', image.getvalue())
+            self.assertEqual((status, payload.get('added')), (200, 1), payload)
+            session = Path(ocr_server.DATA_DIR) / 'tmp' / f'session-{record["instance"]}'
+            uploads = list(session.glob('uploads/*/*'))
+            self.assertEqual(len(uploads), 1, uploads)
+            for path in (session, uploads[0].parent, uploads[0]):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o077, 0, path)
 
         second, second_log = self.start_backend(root / 'second', port=port)
         self.assertEqual(second.wait(timeout=180), 98)

@@ -2711,6 +2711,11 @@ def run_server():
 
 
 if __name__ == '__main__':
+    if os.name == 'posix':
+        # Everything the backend writes (upload copies, rendered pages, results, the model) is
+        # owner-only, also when the data folder is a shared or pre-existing one. The model
+        # download process inherits this.
+        os.umask(0o077)
     logger.info("Starting DeepSeek OCR Server...")
     logger.info(f"TLS certificates: {TLS_TRUST}")
     logger.info("Model will be automatically downloaded on first use")
