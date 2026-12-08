@@ -1,0 +1,204 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+
+const {
+  SETUP_LOCK_STALE_MS,
+  acquireSetupLock,
+  buildVenvWithSwap,
+  findStandalonePython,
+  readVenvHome,
+  recoverInterruptedSwap,
+  removeLegacyPythonEnv,
+  removeStalePythonInstalls
+} = require('../../lib/python-env');
+
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'python-env-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function write(filePath, content = '') {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content);
+}
+
+function makeFakeVenv(dir, marker) {
+  write(path.join(dir, 'bin', 'python'), marker);
+  write(path.join(dir, 'pyvenv.cfg'), `home = ${dir}\n`);
+}
+
+test('findStandalonePython picks the exact pinned patch, never another patch or the minor link', (t) => {
+  const root = tempDir(t);
+  write(path.join(root, 'cpython-3.11.11-macos-aarch64-none', 'bin', 'python3'));
+  write(path.join(root, 'cpython-3.11.18-macos-aarch64-none', 'bin', 'python3'));
+  write(path.join(root, 'cpython-3.11.20-macos-aarch64-none', 'bin', 'python3'));
+  fs.symlinkSync(path.join(root, 'cpython-3.11.20-macos-aarch64-none'), path.join(root, 'cpython-3.11-macos-aarch64-none'));
+  assert.equal(
+    findStandalonePython(root, '3.11.18', { platform: 'darwin' }),
+    path.join(root, 'cpython-3.11.18-macos-aarch64-none', 'bin', 'python3')
+  );
+  // 3.11.1 must not match 3.11.18's directory.
+  assert.throws(() => findStandalonePython(root, '3.11.1', { platform: 'darwin' }), /Python 3\.11\.1 is not installed/);
+});
+
+test('findStandalonePython finds python.exe on Windows and reports a missing install dir', (t) => {
+  const root = tempDir(t);
+  write(path.join(root, 'cpython-3.11.18-windows-x86_64-none', 'python.exe'));
+  assert.equal(
+    findStandalonePython(root, '3.11.18', { platform: 'win32' }),
+    path.join(root, 'cpython-3.11.18-windows-x86_64-none', 'python.exe')
+  );
+  assert.throws(() => findStandalonePython(path.join(root, 'missing'), '3.11.18'), /Python install directory not found/);
+});
+
+test('buildVenvWithSwap swaps in the new venv only after it verified', async (t) => {
+  const root = tempDir(t);
+  const venv = path.join(root, 'venv');
+  makeFakeVenv(venv, 'old');
+  const report = await buildVenvWithSwap({
+    venvDir: venv,
+    build: async (staging) => makeFakeVenv(staging, 'new'),
+    verify: async (staging) => ({ verified: fs.readFileSync(path.join(staging, 'bin', 'python'), 'utf-8') })
+  });
+  assert.deepEqual(report, { verified: 'new' });
+  assert.equal(fs.readFileSync(path.join(venv, 'bin', 'python'), 'utf-8'), 'new');
+  assert.deepEqual(fs.readdirSync(root), ['venv']);
+});
+
+test('buildVenvWithSwap keeps the old venv when the build or the verification fails', async (t) => {
+  const root = tempDir(t);
+  const venv = path.join(root, 'venv');
+  makeFakeVenv(venv, 'old');
+  await assert.rejects(buildVenvWithSwap({
+    venvDir: venv,
+    build: async (staging) => { makeFakeVenv(staging, 'half'); throw new Error('download failed'); },
+    verify: async () => ({})
+  }), /download failed/);
+  assert.equal(fs.readFileSync(path.join(venv, 'bin', 'python'), 'utf-8'), 'old');
+  await assert.rejects(buildVenvWithSwap({
+    venvDir: venv,
+    build: async (staging) => makeFakeVenv(staging, 'new'),
+    verify: async () => { throw new Error('import torch failed'); }
+  }), /import torch failed/);
+  assert.equal(fs.readFileSync(path.join(venv, 'bin', 'python'), 'utf-8'), 'old');
+  assert.deepEqual(fs.readdirSync(root), ['venv'], 'venv.new is cleaned up');
+});
+
+test('buildVenvWithSwap works without a previous venv and replaces a stale venv.new', async (t) => {
+  const root = tempDir(t);
+  const venv = path.join(root, 'venv');
+  write(path.join(root, 'venv.new', 'leftover'), 'x');
+  await buildVenvWithSwap({
+    venvDir: venv,
+    build: async (staging) => {
+      assert.equal(fs.existsSync(path.join(staging, 'leftover')), false);
+      makeFakeVenv(staging, 'first');
+    },
+    verify: async () => ({})
+  });
+  assert.equal(fs.readFileSync(path.join(venv, 'bin', 'python'), 'utf-8'), 'first');
+});
+
+test('recoverInterruptedSwap restores venv.old when venv is missing, else removes it', (t) => {
+  const root = tempDir(t);
+  const venv = path.join(root, 'venv');
+  assert.equal(recoverInterruptedSwap(venv), 'none');
+  makeFakeVenv(`${venv}.old`, 'old');
+  assert.equal(recoverInterruptedSwap(venv), 'restored');
+  assert.equal(fs.readFileSync(path.join(venv, 'bin', 'python'), 'utf-8'), 'old');
+  makeFakeVenv(`${venv}.old`, 'older');
+  assert.equal(recoverInterruptedSwap(venv), 'removed-backup');
+  assert.equal(fs.existsSync(`${venv}.old`), false);
+  assert.equal(fs.readFileSync(path.join(venv, 'bin', 'python'), 'utf-8'), 'old');
+});
+
+test('removeStalePythonInstalls keeps the pinned version and whatever the venv points at', (t) => {
+  const root = tempDir(t);
+  const pythonDir = path.join(root, 'python');
+  for (const name of ['cpython-3.11.11-macos-aarch64-none', 'cpython-3.11.18-macos-aarch64-none', 'cpython-3.10.16-macos-aarch64-none']) {
+    write(path.join(pythonDir, name, 'bin', 'python3'));
+  }
+  fs.symlinkSync(path.join(pythonDir, 'cpython-3.11.18-macos-aarch64-none'), path.join(pythonDir, 'cpython-3.11-macos-aarch64-none'));
+  write(path.join(pythonDir, '.lock'));
+  const venv = path.join(root, 'venv');
+  write(path.join(venv, 'pyvenv.cfg'), `home = ${path.join(pythonDir, 'cpython-3.10.16-macos-aarch64-none', 'bin')}\nversion_info = 3.10.16\n`);
+  assert.equal(readVenvHome(venv), path.join(pythonDir, 'cpython-3.10.16-macos-aarch64-none', 'bin'));
+  const removed = removeStalePythonInstalls({ pythonInstallDir: pythonDir, keepVersion: '3.11.18', venvDir: venv });
+  assert.deepEqual(removed, ['cpython-3.11.11-macos-aarch64-none']);
+  assert.deepEqual(fs.readdirSync(pythonDir).sort(), [
+    '.lock', 'cpython-3.10.16-macos-aarch64-none', 'cpython-3.11-macos-aarch64-none', 'cpython-3.11.18-macos-aarch64-none'
+  ]);
+});
+
+test('removeLegacyPythonEnv removes only a separate folder of known runtime entries', (t) => {
+  const root = tempDir(t);
+  const dataRoot = path.join(root, 'data');
+  const pythonEnvRoot = path.join(dataRoot, 'python_env');
+  fs.mkdirSync(pythonEnvRoot, { recursive: true });
+  const legacy = path.join(root, 'userData', 'python_env');
+  write(path.join(legacy, 'venv', 'bin', 'python'));
+  write(path.join(legacy, 'python', 'cpython-3.11.11-macos-aarch64-none', 'bin', 'python3'));
+  write(path.join(legacy, '.setup-complete.json'), '{}');
+  assert.deepEqual(removeLegacyPythonEnv({ legacyRoot: legacy, pythonEnvRoot, dataRoot }), { action: 'removed' });
+  assert.equal(fs.existsSync(legacy), false);
+  assert.deepEqual(removeLegacyPythonEnv({ legacyRoot: legacy, pythonEnvRoot, dataRoot }), { action: 'absent' });
+});
+
+test('removeLegacyPythonEnv never touches the data root or unknown content', (t) => {
+  const root = tempDir(t);
+  const dataRoot = path.join(root, 'data');
+  const pythonEnvRoot = path.join(dataRoot, 'python_env');
+  write(path.join(pythonEnvRoot, 'venv', 'bin', 'python'));
+  // Data root customized to the old userData location: the legacy path is the live runtime.
+  assert.equal(removeLegacyPythonEnv({ legacyRoot: pythonEnvRoot, pythonEnvRoot, dataRoot }).action, 'kept');
+  // Legacy folder that contains the data root.
+  const outer = path.join(root, 'outer');
+  write(path.join(outer, 'venv', 'x'));
+  assert.equal(removeLegacyPythonEnv({ legacyRoot: outer, pythonEnvRoot: path.join(outer, 'data', 'python_env'), dataRoot: path.join(outer, 'data') }).action, 'kept');
+  // Unknown entries (user files) keep it.
+  const legacy = path.join(root, 'userData', 'python_env');
+  write(path.join(legacy, 'venv', 'bin', 'python'));
+  write(path.join(legacy, 'my-notes.txt'), 'keep me');
+  const kept = removeLegacyPythonEnv({ legacyRoot: legacy, pythonEnvRoot, dataRoot });
+  assert.equal(kept.action, 'kept');
+  assert.match(kept.reason, /my-notes\.txt/);
+  assert.equal(fs.readFileSync(path.join(legacy, 'my-notes.txt'), 'utf-8'), 'keep me');
+  // A symlink is not followed.
+  const link = path.join(root, 'link-env');
+  fs.symlinkSync(pythonEnvRoot, link);
+  assert.equal(removeLegacyPythonEnv({ legacyRoot: link, pythonEnvRoot, dataRoot }).action, 'kept');
+  assert.ok(fs.existsSync(path.join(pythonEnvRoot, 'venv', 'bin', 'python')));
+});
+
+test('acquireSetupLock is exclusive per live process and taken over from a dead or stale one', (t) => {
+  const root = tempDir(t);
+  const lockPath = path.join(root, '.setup.lock');
+  const first = acquireSetupLock(root);
+  first.refresh();
+  // The same process may re-acquire (e.g. Retry after a failure that skipped release).
+  const again = acquireSetupLock(root);
+  // A different live process (our parent) holds a fresh lock: refused, and
+  // releasing our old handle leaves the other holder's lock alone.
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.ppid }));
+  assert.throws(() => acquireSetupLock(root), (error) => error.code === 'setup_locked' && /Wait for it to finish/.test(error.message));
+  first.release();
+  assert.equal(fs.existsSync(lockPath), true);
+  // The same live pid, but not refreshed for longer than SETUP_LOCK_STALE_MS (a reused pid): taken over.
+  const old = new Date(Date.now() - SETUP_LOCK_STALE_MS - 1000);
+  fs.utimesSync(lockPath, old, old);
+  const stale = acquireSetupLock(root);
+  stale.release();
+  assert.equal(fs.existsSync(lockPath), false);
+  // A dead process holds it: taken over.
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 2 ** 22 + 12345 }));
+  const takeover = acquireSetupLock(root);
+  takeover.release();
+  assert.equal(fs.existsSync(lockPath), false);
+  again.release();
+});

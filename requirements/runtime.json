@@ -18,6 +18,7 @@
       "lock": "locks/mlx-macos-arm64.txt",
       "python_platform": "aarch64-apple-darwin",
       "macosx_deployment_target": "14.0",
+      "download_bytes": 250000000,
       "install_bytes": 1000000000,
       "model_bytes": 4100000000
     },
@@ -35,6 +36,7 @@
       "min_compute_capability": "5.0",
       "max_compute_capability": "10.0",
       "min_driver_version": "527.41",
+      "download_bytes": 2650000000,
       "install_bytes": 5500000000,
       "model_bytes": 6800000000
     },
@@ -52,6 +54,7 @@
       "min_compute_capability": "5.0",
       "max_compute_capability": "10.0",
       "min_driver_version": "525.60.13",
+      "download_bytes": 3200000000,
       "install_bytes": 7000000000,
       "model_bytes": 6800000000
     },
@@ -69,6 +72,7 @@
       "min_compute_capability": "10.0",
       "max_compute_capability": "13.0",
       "min_driver_version": "570.65",
+      "download_bytes": 3400000000,
       "install_bytes": 7000000000,
       "model_bytes": 6800000000
     },
@@ -86,7 +90,8 @@
       "min_compute_capability": "10.0",
       "max_compute_capability": "13.0",
       "min_driver_version": "570.26",
-      "install_bytes": 9000000000,
+      "download_bytes": 5900000000,
+      "install_bytes": 10000000000,
       "model_bytes": 6800000000
     }
   ],
@@ -94,7 +99,10 @@
     {
       "id": "base-universal",
       "description": "Backend and MCP dependencies without a model framework, for every platform. For CI backend tests and MCP-only virtual environments; the app does not install it.",
-      "inputs": ["base.in", "mcp.in"],
+      "inputs": [
+        "base.in",
+        "mcp.in"
+      ],
       "lock": "locks/base-universal.txt"
     }
   ]
