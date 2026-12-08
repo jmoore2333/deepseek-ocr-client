@@ -91,7 +91,14 @@ describe('describeError with an error_code', () => {
 
   it('says what to do for each kind of failure', () => {
     const cases = [
-      [failure('unsupported_file'), 'This file is not a supported image or PDF. Use a JPG, JPEG, PNG, GIF, BMP, WEBP or PDF file.'],
+      [failure('unsupported_file', 'Unsupported file type ".txt". Supported: PDF, PNG, JPEG, GIF, BMP and WebP.'),
+        'This file is not a supported image or PDF. Use a JPG, JPEG, PNG, GIF, BMP, WEBP or PDF file.'],
+      [failure('unsupported_file', 'Unsupported or corrupt image: cannot identify image file'),
+        'This file is not a supported image or PDF. Use a JPG, JPEG, PNG, GIF, BMP, WEBP or PDF file.'],
+      // The backend's specific reason is kept, not replaced by a list of types the file already has.
+      [failure('unsupported_file', 'The file is empty.'), 'The file is empty.'],
+      [failure('unsupported_file', 'The file is a PDF but its name does not end in .pdf.'),
+        'The file is a PDF but its name does not end in .pdf.'],
       [failure('pdf_invalid'), "This PDF can't be read. It may be damaged or password-protected. Remove the password or use another copy."],
       [failure('busy', 'Another job is running', { running_job: 'ocr' }), 'Another OCR run is in progress. Wait for it to finish, then try again.'],
       [failure('busy', 'Cannot clear queue while processing'), 'The queue is running. Wait for it to finish or cancel it, then try again.'],
@@ -143,7 +150,7 @@ describe('describeError with an error_code', () => {
   });
 
   it('names the supported types it is given, and treats unknown codes like plain text', () => {
-    assert.equal(describeError(failure('unsupported_file'), { typesLabel: 'PNG or PDF' }).summary,
+    assert.equal(describeError(failure('unsupported_file', 'Unsupported file type ".txt".'), { typesLabel: 'PNG or PDF' }).summary,
       'This file is not a supported image or PDF. Use a PNG or PDF file.');
     assert.deepEqual(describeError(failure('brand_new_code', 'Something specific happened')), {
       summary: 'Something specific happened', details: '', action: null

@@ -108,8 +108,15 @@
       summary: ({ text }) => withBackendText(text, 'Change the setting, then try again.',
         'A setting is not valid. Check the OCR settings, then try again.')
     },
+    // The backend's own reason when it names one ("The file is empty.", "The file is a PDF but its name
+    // does not end in .pdf."); the supported types for an unknown type or an unreadable image.
     unsupported_file: {
-      summary: ({ typesLabel }) => `This file is not a supported image or PDF. Use a ${typesLabel} file.`
+      summary: ({ text, typesLabel }) => {
+        const line = firstLine(text);
+        return !line || /^unsupported\b/i.test(line)
+          ? `This file is not a supported image or PDF. Use a ${typesLabel} file.`
+          : asSentence(line);
+      }
     },
     pdf_invalid: {
       summary: () => "This PDF can't be read. It may be damaged or password-protected. Remove the password or use another copy."
