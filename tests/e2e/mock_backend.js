@@ -35,6 +35,16 @@
 //   MOCK_SLOW_DOWNLOAD=1                 loading stays in the downloading stage,
 //                                        with byte progress, until it is cancelled
 //   MOCK_TESSERACT_MISSING=1             searchable PDF export has no Tesseract
+//   MOCK_STARTUP_DELAY_MS=<ms>           wait this long before binding (slow start)
+//   MOCK_MODEL_LOAD_HOLD_FILE=<file>     model loading stays at 'loading' while
+//                                        <file> exists (a stuck first load)
+//   MOCK_OCR_RESPONSE_FILE=<file>        JSON object keyed by prompt type; the
+//                                        entry is merged into the /ocr result
+//                                        (its raw_tokens are also streamed)
+//   MOCK_OCR_ERROR_MESSAGE=<text>        /ocr fails (ocr_failed, HTTP 500) with
+//                                        this message
+//   MOCK_REQUEST_LOG_FILE=<file>         append one JSON line per /ocr and
+//                                        /queue/add request with its form fields
 // File names: an upload whose name contains 'mock-fail' fails inference
 // (ocr_failed, or a failed queue item); 'mock-truncated' comes back truncated.
 
@@ -191,6 +201,41 @@ function buildMockRawTokens() {
 function readDocumentMarkdownOverride() {
   const filePath = process.env.MOCK_DOCUMENT_MARKDOWN_FILE;
   return filePath ? fs.readFileSync(filePath, 'utf-8') : null;
+}
+
+function readOcrResponseOverride(promptType) {
+  const filePath = process.env.MOCK_OCR_RESPONSE_FILE;
+  if (!filePath) {
+    return null;
+  }
+  const overrides = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+  const entry = overrides && Object.prototype.hasOwnProperty.call(overrides, promptType) ? overrides[promptType] : null;
+  return entry && typeof entry === 'object' ? entry : null;
+}
+
+function logRequest(route, bodyText) {
+  const filePath = process.env.MOCK_REQUEST_LOG_FILE;
+  if (!filePath) {
+    return;
+  }
+  const record = {
+    route,
+    filenames: parseMultipartFilenames(bodyText),
+    prompt_type: parseMultipartField(bodyText, 'prompt_type', null),
+    base_size: parseMultipartField(bodyText, 'base_size', null),
+    image_size: parseMultipartField(bodyText, 'image_size', null),
+    crop_mode: parseMultipartField(bodyText, 'crop_mode', null),
+    pdf_page_range: parseMultipartField(bodyText, 'pdf_page_range', null)
+  };
+  fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`);
+}
+
+// Waits while markerFile exists (calling onHold every 100 ms) or until stop() is true.
+async function holdWhileMarkerExists(markerFile, onHold, stop = () => false) {
+  while (markerFile && fs.existsSync(markerFile) && !stop()) {
+    onHold();
+    await sleep(100);
+  }
 }
 
 function inputKind(filename) {
@@ -526,6 +571,12 @@ async function runModelLoad() {
   }
   updateProgress('loading', 'loading_weights', 'Loading the model weights...', 85);
   await sleep(120);
+  await holdWhileMarkerExists(process.env.MOCK_MODEL_LOAD_HOLD_FILE, () => {
+    updateProgress('loading', 'loading_weights', 'Loading the model weights...', 85);
+  }, () => loadCancelRequested);
+  if (loadCancelRequested) {
+    throw loadError('cancelled', 'The model load was cancelled.');
+  }
   modelLoaded = true;
   log('INFO', `Model loaded from ${MODEL_CACHE_DIR || 'the default cache'}`);
   updateProgress('loaded', 'complete', 'Model ready!', 100);
@@ -851,6 +902,7 @@ async function handleRequest(req, res) {
     }
     try {
       const bodyText = body.toString('latin1');
+      logRequest('/ocr', bodyText);
       const filename = parseMultipartFilenames(bodyText)[0];
       if (!filename) {
         sendError(res, 400, 'no_file', 'No file provided');
@@ -871,7 +923,8 @@ async function handleRequest(req, res) {
         sendModelError(res, error);
         return;
       }
-      const rawTokens = buildMockRawTokens();
+      const override = readOcrResponseOverride(options.prompt_type);
+      const rawTokens = override && typeof override.raw_tokens === 'string' ? override.raw_tokens : buildMockRawTokens();
       const isPdf = inputKind(filename) === 'pdf';
       const pageImagePath = isPdf && OUTPUT_DIR ? path.join(OUTPUT_DIR, 'pdf_pages', 'page_1.png') : '';
       log('INFO', `OCR request for ${filename} (prompt ${options.prompt_type})`);
@@ -881,12 +934,13 @@ async function handleRequest(req, res) {
         await sleep(70);
       }
       printTokenStream(rawTokens);
-      if (filename.includes('mock-fail')) {
+      if (filename.includes('mock-fail') || process.env.MOCK_OCR_ERROR_MESSAGE) {
         log('ERROR', `OCR failed for ${filename}`);
-        sendError(res, 500, 'ocr_failed', 'Simulated inference failure (mock)');
+        sendError(res, 500, 'ocr_failed', process.env.MOCK_OCR_ERROR_MESSAGE || 'Simulated inference failure (mock)');
         return;
       }
-      const result = mockOcrResult(filename, options);
+      // The override is part of the result, so the files on disk match the response.
+      const result = { ...mockOcrResult(filename, options), ...(override || {}) };
       result.result_files = OUTPUT_DIR ? writeResultFiles(OUTPUT_DIR, options.prompt_type, result) : [];
       log('INFO', `OCR finished for ${filename}`);
       sendJson(res, {
@@ -910,6 +964,7 @@ async function handleRequest(req, res) {
   if (req.method === 'POST' && pathname === '/queue/add') {
     const body = await readBody(req);
     const bodyText = body.toString('latin1');
+    logRequest('/queue/add', bodyText);
     const filenames = parseMultipartFilenames(bodyText);
     if (!filenames.length) {
       sendError(res, 400, 'no_file', 'No files provided');
@@ -1231,11 +1286,13 @@ server.on('error', (error) => {
   }
   log('ERROR', `Server error: ${error.message}`);
 });
-server.listen({ port: REQUESTED_PORT, host: HOST, exclusive: true }, () => {
-  boundPort = server.address().port;
-  writeDiscoveryFile();
-  log('INFO', `Mock backend listening on http://${HOST}:${boundPort}`);
-});
+setTimeout(() => {
+  server.listen({ port: REQUESTED_PORT, host: HOST, exclusive: true }, () => {
+    boundPort = server.address().port;
+    writeDiscoveryFile();
+    log('INFO', `Mock backend listening on http://${HOST}:${boundPort}`);
+  });
+}, Math.max(0, Number(process.env.MOCK_STARTUP_DELAY_MS) || 0));
 
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

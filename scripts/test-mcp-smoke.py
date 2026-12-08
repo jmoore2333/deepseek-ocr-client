@@ -680,26 +680,45 @@ def check_retention(client, outputs_dir, external_target, policy_file):
     step("retention policy rules")
     expect_error(client, "retention_policy_update", {"cleanup_on_startup": True}, "only be turned on in the app")
     check(not policy_file.exists(), "a refused update writes nothing")
-    policy_file.write_text(
-        json.dumps({
-            "outputRetentionDays": 30,
-            "maxQueueRuns": 5,
-            "downloadCacheRetentionDays": 7,
-            "cleanupOnStartup": True,
-            "futureKey": "kept",
-        }),
-        encoding="utf-8",
-    )
-    before = policy_file.read_text(encoding="utf-8")
-    expect_error(client, "retention_policy_update", {"max_queue_runs": 2}, "stricter limit")
-    check(policy_file.read_text(encoding="utf-8") == before, "a stricter limit is refused while startup cleanup is on")
-    ok(client, "retention_policy_update", {"max_queue_runs": 0})
-    saved = json.loads(policy_file.read_text(encoding="utf-8"))
-    check(saved["maxQueueRuns"] == 0 and saved["cleanupOnStartup"] is True, "loosening a limit keeps startup cleanup")
+    def saved_policy():
+        return json.loads(policy_file.read_text(encoding="utf-8"))
+
+    def policy_resource():
+        return json.loads(client.request("resources/read", {"uri": "deepseek-ocr://retention-policy"})["contents"][0]["text"])
+
+    # A 2.0.x file asked for startup cleanup without the 2.1 confirmation: it stays off until the user confirms it in the app.
+    legacy = {"outputRetentionDays": 30, "maxQueueRuns": 5, "downloadCacheRetentionDays": 7, "cleanupOnStartup": True,
+              "futureKey": "kept"}
+    policy_file.write_text(json.dumps(legacy), encoding="utf-8")
+    shown = policy_resource()
+    check(shown["policy"]["cleanupOnStartup"] is False and shown["startup_cleanup_needs_confirmation"] is True,
+          "an unconfirmed 2.0.x startup cleanup is reported as needing confirmation, not as on")
+    ok(client, "retention_policy_update", {"max_queue_runs": 2})
+    saved = saved_policy()
+    check(saved["maxQueueRuns"] == 2 and saved["schemaVersion"] == 2 and saved["cleanupOnStartup"] is False,
+          "new limits leave an unconfirmed startup cleanup off")
     check(saved["futureKey"] == "kept" and saved["downloadCacheRetentionDays"] == 7, "unknown keys are kept")
-    ok(client, "retention_policy_update", {"output_retention_days": 1, "cleanup_on_startup": False})
-    saved = json.loads(policy_file.read_text(encoding="utf-8"))
-    check(saved["outputRetentionDays"] == 1 and saved["cleanupOnStartup"] is False, "startup cleanup can be turned off")
+
+    # Startup cleanup the user confirmed in the app for exactly these limits.
+    confirmed = {"schemaVersion": 2, "outputRetentionDays": 30, "maxQueueRuns": 5, "cleanupOnStartup": True,
+                 "startupCleanupConfirmedAt": "2026-12-01T10:00:00.000Z",
+                 "startupCleanupConfirmedFor": {"outputRetentionDays": 30, "maxQueueRuns": 5}, "futureKey": "kept"}
+    policy_file.write_text(json.dumps(confirmed), encoding="utf-8")
+    before = policy_file.read_text(encoding="utf-8")
+    for limits in ({"max_queue_runs": 2}, {"max_queue_runs": 0}, {"output_retention_days": 60}):
+        expect_error(client, "retention_policy_update", limits, "confirmed for the current limits")
+    check(policy_file.read_text(encoding="utf-8") == before, "other limits are refused while confirmed startup cleanup is on")
+    ok(client, "retention_policy_update", {"max_queue_runs": 5})
+    saved = saved_policy()
+    check(saved["cleanupOnStartup"] is True and saved["startupCleanupConfirmedAt"] == confirmed["startupCleanupConfirmedAt"],
+          "the confirmed limits keep startup cleanup and its confirmation")
+    ok(client, "retention_policy_update", {"output_retention_days": 1, "max_queue_runs": 0, "cleanup_on_startup": False})
+    saved = saved_policy()
+    check(
+        saved["outputRetentionDays"] == 1 and saved["maxQueueRuns"] == 0 and saved["cleanupOnStartup"] is False
+        and saved["startupCleanupConfirmedFor"] is None,
+        "startup cleanup can be turned off together with new limits",
+    )
     expect_error(client, "retention_policy_update", {"max_queue_runs": 1001}, "1000")
     resource = client.request("resources/read", {"uri": "deepseek-ocr://retention-policy"})
     check(json.loads(resource["contents"][0]["text"])["policy"]["outputRetentionDays"] == 1, "the resource shows the policy")

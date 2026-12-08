@@ -50,14 +50,18 @@ let input = '';
 process.stdin.on('data', (chunk) => { input += chunk; });
 process.stdin.on('end', () => {
   const cases = JSON.parse(input);
-  const normalized = cases.normalize.map((policy) => retention.normalizeRetentionPolicy(policy));
-  const removed = cases.apply.map(({ dir, policy, nowMs }) => {
-    const before = fs.readdirSync(dir).sort();
-    retention.applyRetentionPolicy(dir, policy, { nowMs });
-    const after = new Set(fs.readdirSync(dir));
-    return before.filter((name) => !after.has(name));
-  });
-  process.stdout.write(JSON.stringify({ normalized, removed }));
+  const normalized = cases.normalize.map((policy) => retention.readRetentionPolicy(policy));
+  const selected = cases.apply.map(({ dir, policy, nowMs }) =>
+    retention.previewRetentionCleanup(dir, policy, { nowMs }).runs.map((run) => run.id));
+  const updates = (cases.update || []).map(({ stored, request }) =>
+    retention.prepareRetentionPolicyUpdate(stored, request, { now: new Date('2026-12-08T12:00:00.000Z') }));
+  // Nothing may be deleted by a preview.
+  for (const { dir, before } of cases.apply) {
+    if (JSON.stringify(fs.readdirSync(dir).sort()) !== JSON.stringify(before)) {
+      throw new Error(`previewRetentionCleanup changed ${dir}`);
+    }
+  }
+  process.stdout.write(JSON.stringify({ normalized, selected, updates }));
 });
 """
 
@@ -122,7 +126,14 @@ class RetentionParityTests(NodeTestCase):
             (run / "file_001" / "result.mmd").write_text("x" * (index + 1), encoding="utf-8")
             stamp = now - age_days * DAY - index  # distinct mtimes, so the order is unambiguous
             os.utime(run, (stamp, stamp))
+        # Same time: the run limit keeps the first by name, in both.
+        for name in ("queue_tie_b", "queue_tie_a"):
+            (folder / name).mkdir()
+            tie = now - 2 * DAY
+            os.utime(folder / name, (tie, tie))
         old = now - 500 * DAY
+        (folder / "queue_").mkdir()  # not a run: the prefix alone
+        os.utime(folder / "queue_", (old, old))
         (folder / "other_old_dir").mkdir()
         os.utime(folder / "other_old_dir", (old, old))
         (folder / "queue_note.txt").write_text("a file", encoding="utf-8")
@@ -134,18 +145,84 @@ class RetentionParityTests(NodeTestCase):
         except (OSError, NotImplementedError):
             pass
 
-    def test_normalize_matches_lib_retention(self):
+    CONFIRMED_AT = "2026-12-01T10:00:00.000Z"
+
+    def stored_policies(self) -> list:
+        """Odd values, 2.0.x files and schema-2 files with and without a matching confirmation."""
         policies = [None, [], "x", {}]
         for value in ODD_VALUES:
             policies.append({"outputRetentionDays": value, "maxQueueRuns": value, "downloadCacheRetentionDays": value,
                              "cleanupOnStartup": value})
-        js = run_node(RETENTION_SCRIPT, RETENTION_JS, {"normalize": policies, "apply": []})["normalized"]
-        python = [server.normalize_retention_policy(json.loads(json.dumps(policy))) for policy in policies]
-        for policy, expected, actual in zip(policies, js, python):
-            with self.subTest(policy=policy):
-                self.assertEqual(actual, expected)
+        limits = {"outputRetentionDays": 30, "maxQueueRuns": 5}
+        confirmed = {"schemaVersion": 2, **limits, "cleanupOnStartup": True,
+                     "startupCleanupConfirmedAt": self.CONFIRMED_AT, "startupCleanupConfirmedFor": dict(limits)}
+        policies += [
+            {**limits, "cleanupOnStartup": True},  # 2.0.x: asked for startup cleanup, never confirmed
+            {**limits, "cleanupOnStartup": True, "downloadCacheRetentionDays": 7, "futureKey": 1},
+            confirmed,
+            {**confirmed, "schemaVersion": "2"},
+            {**confirmed, "schemaVersion": 3},
+            {**confirmed, "schemaVersion": 1},
+            {**confirmed, "schemaVersion": None},
+            {**confirmed, "cleanupOnStartup": "true"},
+            {**confirmed, "cleanupOnStartup": 1},
+            {**confirmed, "maxQueueRuns": 6},
+            {**confirmed, "maxQueueRuns": "5"},
+            {**confirmed, "maxQueueRuns": 5.7},
+            {**confirmed, "startupCleanupConfirmedFor": {"outputRetentionDays": 30, "maxQueueRuns": "5"}},
+            {**confirmed, "startupCleanupConfirmedFor": {"outputRetentionDays": 30, "maxQueueRuns": True}},
+            {**confirmed, "startupCleanupConfirmedFor": {"outputRetentionDays": 30.0, "maxQueueRuns": 5.0}},
+            {**confirmed, "startupCleanupConfirmedFor": {"outputRetentionDays": 30}},
+            {**confirmed, "startupCleanupConfirmedFor": [30, 5]},
+            {**confirmed, "startupCleanupConfirmedFor": None},
+            {**confirmed, "startupCleanupConfirmedAt": None},
+            {**confirmed, "startupCleanupConfirmedAt": 1764583200000},
+            {**confirmed, "startupCleanupConfirmedAt": "not a date"},
+            {**confirmed, "startupCleanupConfirmedAt": ""},
+            {**confirmed, "startupCleanupConfirmedAt": "2026-12-01"},
+            {**confirmed, "startupCleanupConfirmedAt": "2026-12-01T10:00:00+02:00"},
+            {**confirmed, "startupCleanupConfirmedAt": "2026-12-01T10:00:00.000Z" + " " * 60},
+            {**confirmed, "outputRetentionDays": 0, "maxQueueRuns": 0,
+             "startupCleanupConfirmedFor": {"outputRetentionDays": 0, "maxQueueRuns": 0}},
+        ]
+        return policies
 
-    def test_selected_runs_match_apply_retention_policy(self):
+    def test_normalize_matches_lib_retention(self):
+        policies = self.stored_policies()
+        js = run_node(RETENTION_SCRIPT, RETENTION_JS, {"normalize": policies, "apply": []})["normalized"]
+        for policy, expected in zip(policies, js):
+            stored = json.loads(json.dumps(policy))
+            actual, needs_confirmation = server.retention_policy_state(stored)
+            with self.subTest(policy=policy):
+                self.assertEqual(actual, expected["policy"])
+                self.assertEqual(server.normalize_retention_policy(stored), expected["policy"])
+                self.assertEqual(needs_confirmation, expected["startupCleanupNeedsConfirmation"])
+        self.assertTrue(any(item["policy"]["cleanupOnStartup"] for item in js), "some case must be confirmed")
+
+    def test_policy_update_matches_lib_retention(self):
+        """The MCP server never sends confirmStartupCleanup: only the app asks the user."""
+        requests = [{}, {"cleanupOnStartup": True}, {"cleanupOnStartup": False}]
+        for limits in ({"outputRetentionDays": 30}, {"maxQueueRuns": 5}, {"maxQueueRuns": 2}, {"maxQueueRuns": 0},
+                       {"outputRetentionDays": 30, "maxQueueRuns": 5}, {"outputRetentionDays": "9x"}):
+            requests += [dict(limits), {**limits, "cleanupOnStartup": True}, {**limits, "cleanupOnStartup": False}]
+        cases = [{"stored": stored, "request": request} for stored in self.stored_policies() for request in requests]
+        js = run_node(RETENTION_SCRIPT, RETENTION_JS, {"normalize": [], "apply": [], "update": cases})["updates"]
+        for case, expected in zip(cases, js):
+            policy, error = server.prepare_retention_policy_update(
+                json.loads(json.dumps(case["stored"])), json.loads(json.dumps(case["request"]))
+            )
+            with self.subTest(**case):
+                if expected["ok"]:
+                    self.assertIsNone(error)
+                    self.assertEqual(policy, expected["policy"])
+                else:
+                    self.assertIsNone(policy)
+                    self.assertEqual(error, expected["error"])
+        self.assertTrue(any(not item["ok"] for item in js) and any(
+            item["ok"] and item["policy"]["cleanupOnStartup"] for item in js
+        ), "the cases must cover a refusal and a kept confirmation")
+
+    def test_selected_runs_match_preview_retention_cleanup(self):
         now = time.time()
         policies = [
             {"outputRetentionDays": 0, "maxQueueRuns": 0},
@@ -164,15 +241,16 @@ class RetentionParityTests(NodeTestCase):
             js_dir, py_dir = self.root / f"js{index}", self.root / f"py{index}"
             self.build_outputs(js_dir, now)
             self.build_outputs(py_dir, now)
-            cases.append({"dir": str(js_dir), "policy": policy, "nowMs": now * 1000})
+            cases.append({"dir": str(js_dir), "policy": policy, "nowMs": now * 1000,
+                          "before": sorted(os.listdir(js_dir))})
             runs = server.list_queue_runs(py_dir)
             selected = server.select_expired_runs(runs, server.normalize_retention_policy(policy), now)
             expected_python.append(sorted(run.name for run in selected))
-        removed = run_node(RETENTION_SCRIPT, RETENTION_JS, {"normalize": [], "apply": cases})["removed"]
-        for policy, js_removed, python_selected in zip(policies, removed, expected_python):
+        selected_js = run_node(RETENTION_SCRIPT, RETENTION_JS, {"normalize": [], "apply": cases})["selected"]
+        for policy, js_selected, python_selected in zip(policies, selected_js, expected_python):
             with self.subTest(policy=policy):
-                self.assertEqual(python_selected, sorted(js_removed))
-        self.assertTrue(any(removed), "some policy must remove something, or the test proves nothing")
+                self.assertEqual(python_selected, sorted(js_selected))
+        self.assertTrue(any(selected_js), "some policy must select something, or the test proves nothing")
 
 
 class PrivacyParityTests(NodeTestCase):

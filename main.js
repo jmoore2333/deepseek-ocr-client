@@ -14,11 +14,16 @@ const {
   resolveDataRoot
 } = require('./lib/data-root');
 const {
-  DEFAULT_RETENTION_POLICY,
-  applyRetentionPolicy,
+  applyConfirmedCleanup,
   getDirectorySize,
-  normalizeRetentionPolicy
+  normalizeRetentionCriteria,
+  prepareRetentionPolicyUpdate,
+  previewRetentionCleanup,
+  readRetentionPolicy,
+  runStartupCleanup
 } = require('./lib/retention');
+const { classifyFolderEntries } = require('./lib/folder-inputs');
+const { describeStartupFailure } = require('./ui/errors');
 const {
   BIND_ERROR_EXIT_CODE,
   buildBackendEnv,
@@ -367,26 +372,44 @@ function getRetentionPolicyPath() {
   return path.join(app.getPath('userData'), RETENTION_POLICY_FILE);
 }
 
+// What the last startup cleanup removed this session (shown in the UI), or null.
+let lastStartupCleanupReport = null;
+
+// The effective policy (cleanupOnStartup only when confirmed for its limits)
+// and whether a stored startup cleanup still waits for that confirmation.
+function loadRetentionPolicyState() {
+  return readRetentionPolicy(readJsonFile(getRetentionPolicyPath()));
+}
+
 function loadRetentionPolicy() {
-  const existing = readJsonFile(getRetentionPolicyPath());
-  if (!existing) {
-    return { ...DEFAULT_RETENTION_POLICY };
+  return loadRetentionPolicyState().policy;
+}
+
+// request: {outputRetentionDays, maxQueueRuns, cleanupOnStartup, confirmStartupCleanup}
+function saveRetentionPolicy(request) {
+  const update = prepareRetentionPolicyUpdate(readJsonFile(getRetentionPolicyPath()), request);
+  if (!update.ok) {
+    const error = new Error(update.error);
+    error.code = update.errorCode;
+    throw error;
   }
-  return normalizeRetentionPolicy(existing);
+  writeJsonFile(getRetentionPolicyPath(), update.policy);
+  appendMainLog('info', 'retention', `Saved retention policy: ${JSON.stringify(update.policy)}`);
+  return update.policy;
 }
 
-function saveRetentionPolicy(policy) {
-  const normalized = normalizeRetentionPolicy(policy);
-  writeJsonFile(getRetentionPolicyPath(), normalized);
-  return normalized;
+// Limits from the request, or the saved policy's where the request has none.
+function resolveRetentionCriteria(request) {
+  return normalizeRetentionCriteria(request, loadRetentionPolicy());
 }
 
-function runRetentionCleanup(paths, policy) {
+// Deletes only the confirmed run ids that still match the criteria.
+function runRetentionCleanup(paths, criteria, runIds) {
   const report = {
-    ...applyRetentionPolicy(paths.outputsDir, policy),
+    ...applyConfirmedCleanup(paths.outputsDir, criteria, runIds),
     scannedAt: formatLocalTimestamp()
   };
-  appendMainLog('info', 'retention', `Applied retention policy: ${JSON.stringify(report)}`);
+  appendMainLog('info', 'retention', `Retention cleanup: ${JSON.stringify(report)}`);
   return report;
 }
 
@@ -956,13 +979,25 @@ function getBackendClient() {
   return client;
 }
 
+// Startup cleanup runs only for a policy the user confirmed for its current
+// limits in this version's UI; a 2.0.x policy never deletes anything here.
 function runStartupRetention(paths) {
   try {
-    const retentionPolicy = loadRetentionPolicy();
-    if (retentionPolicy.cleanupOnStartup) {
-      setStartupStatus('cleanup', 'Applying cache retention policy...', 8);
-      const cleanupReport = runRetentionCleanup(paths, retentionPolicy);
-      console.log(`[cleanup] Removed ${cleanupReport.removedQueueRuns} queue runs`);
+    const stored = readJsonFile(getRetentionPolicyPath());
+    const { policy, startupCleanupNeedsConfirmation } = readRetentionPolicy(stored);
+    if (startupCleanupNeedsConfirmation) {
+      appendMainLog('info', 'retention', 'Startup cleanup is off until it is confirmed again in the app (saved by an older version or changed elsewhere).');
+      return;
+    }
+    if (!policy.cleanupOnStartup) {
+      return;
+    }
+    setStartupStatus('cleanup', 'Applying the confirmed results retention policy...', 8);
+    const result = runStartupCleanup(paths.outputsDir, stored);
+    if (result.ran) {
+      lastStartupCleanupReport = { ...result.report, scannedAt: formatLocalTimestamp() };
+      appendMainLog('info', 'retention', `Startup cleanup: ${JSON.stringify(lastStartupCleanupReport)}`);
+      console.log(`[cleanup] Removed ${result.report.removedQueueRuns} queue runs`);
     }
   } catch (error) {
     appendMainLog('warn', 'retention', `Retention cleanup failed: ${error.message}`);
@@ -1370,11 +1405,28 @@ function confirmCloseWhileBusy(browserWindow) {
   });
 }
 
+// At most maxChars of text: the head, an ellipsis line, and the tail.
+function capDialogText(text, maxChars) {
+  const value = String(text || '');
+  if (value.length <= maxChars) {
+    return value;
+  }
+  const head = Math.floor(maxChars * 0.4);
+  const tail = maxChars - head;
+  return `${value.slice(0, head)}\n…\n${value.slice(-tail)}`;
+}
+
+// The dialog stays small: the full log is in the window's Details and in Export Diagnostics.
 function showStartupError(error) {
   if (error.code === 'setup_cancelled') {
     return;
   }
-  const detail = [error.message];
+  // The same one-line summary as the window's startup panel, then the raw text.
+  const described = describeStartupFailure(error.message);
+  const detail = [described.summary];
+  if (described.details) {
+    detail.push('', 'Details:', capDialogText(described.details, 600));
+  }
   if (error.hint) {
     detail.push('', error.hint);
   }
@@ -1383,9 +1435,9 @@ function showStartupError(error) {
       detail.push('', 'Last setup output:', error.stderrTail);
     }
   } else if (error.stderrTail) {
-    detail.push('', 'Last backend output:', error.stderrTail);
+    detail.push('', 'Last backend output:', capDialogText(error.stderrTail, 400));
   }
-  detail.push('', 'The app will remain open so you can review setup status.');
+  detail.push('', 'The app will remain open: the window shows the details, and Export Diagnostics saves the full log.');
   const options = {
     type: 'error',
     title: 'Startup Error',
@@ -1758,13 +1810,13 @@ handleIpc('list-folder-inputs', async (event, folderPath) => {
       return { success: false, error: 'Folder does not exist' };
     }
     const entries = fs.readdirSync(folderPath, { withFileTypes: true });
-    const files = entries
-      .filter((entry) => entry.isFile())
-      .map((entry) => entry.name)
-      .filter((name) => Object.prototype.hasOwnProperty.call(INPUT_MIME_TYPES, path.extname(name).toLowerCase()))
-      .sort((a, b) => a.localeCompare(b))
-      .map((name) => path.join(folderPath, name));
-    return { success: true, filePaths: files };
+    const { files, skipped, skippedFolders } = classifyFolderEntries(entries, Object.keys(INPUT_MIME_TYPES));
+    return {
+      success: true,
+      filePaths: files.map((name) => path.join(folderPath, name)),
+      skipped,
+      skippedFolders
+    };
   } catch (error) {
     return { success: false, error: error.message };
   }
@@ -2059,26 +2111,55 @@ handleIpc('get-searchable-pdf-capabilities', async () => {
 
 handleIpc('get-retention-policy', async () => {
   try {
-    return { success: true, data: loadRetentionPolicy() };
+    const { policy, startupCleanupNeedsConfirmation } = loadRetentionPolicyState();
+    return {
+      success: true,
+      data: policy,
+      notices: {
+        startupCleanupNeedsConfirmation,
+        lastStartupCleanup: lastStartupCleanupReport,
+        outputsDir: getAppPaths().outputsDir
+      }
+    };
   } catch (error) {
     return { success: false, error: error.message };
   }
 });
 
-handleIpc('update-retention-policy', async (event, policy) => {
+handleIpc('update-retention-policy', async (event, request) => {
   try {
-    const savedPolicy = saveRetentionPolicy(policy || {});
+    const savedPolicy = saveRetentionPolicy(request || {});
     return { success: true, data: savedPolicy };
   } catch (error) {
+    return { success: false, error: error.message, errorCode: error.code || null };
+  }
+});
+
+// Read-only: the exact runs a cleanup with these limits (default: the saved
+// policy's) would delete now. Nothing is deleted.
+handleIpc('preview-retention-cleanup', async (event, request) => {
+  try {
+    const paths = getAppPaths();
+    return { success: true, data: previewRetentionCleanup(paths.outputsDir, resolveRetentionCriteria(request)) };
+  } catch (error) {
     return { success: false, error: error.message };
   }
 });
 
-handleIpc('apply-retention-cleanup', async () => {
+// request: {runIds, outputRetentionDays, maxQueueRuns}. Deletes only the run
+// ids the user confirmed from a preview that still match the limits.
+handleIpc('apply-retention-cleanup', async (event, request) => {
   try {
+    const runIds = request && Array.isArray(request.runIds) ? request.runIds : null;
+    if (!runIds) {
+      return {
+        success: false,
+        errorCode: 'confirmation_required',
+        error: 'Nothing was deleted: confirm the list of runs to delete first.'
+      };
+    }
     const paths = getAppPaths();
-    const policy = loadRetentionPolicy();
-    const report = runRetentionCleanup(paths, policy);
+    const report = runRetentionCleanup(paths, resolveRetentionCriteria(request), runIds);
     report.chromiumCacheCleared = await clearChromiumHttpCache('retention cleanup');
     return { success: true, data: report };
   } catch (error) {

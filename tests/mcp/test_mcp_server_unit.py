@@ -277,13 +277,21 @@ class RetentionPolicyTests(TempDirTestCase):
         )
         self.assertEqual(
             policy,
-            {"outputRetentionDays": 12, "maxQueueRuns": 1000, "downloadCacheRetentionDays": 0, "cleanupOnStartup": False},
+            {"schemaVersion": 2, "outputRetentionDays": 12, "maxQueueRuns": 1000, "cleanupOnStartup": False,
+             "startupCleanupConfirmedAt": None, "startupCleanupConfirmedFor": None},
         )
         cases = [(True, 0), ("abc", 0), (None, 0), (7.9, 7), (" 30 ", 30), ("+3", 3), ("٣", 0), (99999, 3650), (float("nan"), 0)]
         for value, expected in cases:
             with self.subTest(value=value):
                 self.assertEqual(server.normalize_retention_policy({"outputRetentionDays": value})["outputRetentionDays"], expected)
-        self.assertTrue(server.normalize_retention_policy({"cleanupOnStartup": True})["cleanupOnStartup"])
+        # A 2.0.x file asked for startup cleanup; 2.1 runs it only once the user confirmed it for these limits.
+        self.assertEqual(server.retention_policy_state({"cleanupOnStartup": True}), (server.DEFAULT_RETENTION_POLICY, True))
+        confirmed = {"schemaVersion": 2, "outputRetentionDays": 30, "maxQueueRuns": 0, "cleanupOnStartup": True,
+                     "startupCleanupConfirmedAt": "2026-12-01T10:00:00.000Z",
+                     "startupCleanupConfirmedFor": {"outputRetentionDays": 30, "maxQueueRuns": 0}}
+        self.assertEqual(server.retention_policy_state(confirmed), (confirmed, False))
+        moved = {**confirmed, "outputRetentionDays": 7}
+        self.assertEqual(server.retention_policy_state(moved)[0]["cleanupOnStartup"], False)
 
     def test_expired_runs_follow_days_and_count_limits(self):
         now = 1_000 * DAY
@@ -299,12 +307,26 @@ class RetentionPolicyTests(TempDirTestCase):
         self.assertEqual(expired(7, 3), ["queue_10", "queue_40"])
         self.assertEqual(expired(5, 0), ["queue_10", "queue_40"], "exactly the age limit is kept, like lib/retention.js")
 
-    def test_policy_tightens(self):
-        policy = lambda days, runs: {"outputRetentionDays": days, "maxQueueRuns": runs}  # noqa: E731
-        self.assertTrue(server.policy_tightens(policy(0, 0), policy(30, 0)))
-        self.assertTrue(server.policy_tightens(policy(30, 10), policy(30, 5)))
-        self.assertFalse(server.policy_tightens(policy(30, 10), policy(0, 10)))
-        self.assertFalse(server.policy_tightens(policy(30, 10), policy(60, 20)))
+    def test_policy_update_keeps_startup_cleanup_only_for_the_confirmed_limits(self):
+        confirmed = {"schemaVersion": 2, "outputRetentionDays": 30, "maxQueueRuns": 5, "cleanupOnStartup": True,
+                     "startupCleanupConfirmedAt": "2026-12-01T10:00:00.000Z",
+                     "startupCleanupConfirmedFor": {"outputRetentionDays": 30, "maxQueueRuns": 5}}
+        kept, error = server.prepare_retention_policy_update(confirmed, {"maxQueueRuns": 5, "cleanupOnStartup": True})
+        self.assertIsNone(error)
+        self.assertEqual(kept, confirmed)
+        for limits in ({"maxQueueRuns": 2}, {"maxQueueRuns": 0}, {"outputRetentionDays": 60}):
+            with self.subTest(limits=limits):
+                self.assertEqual(
+                    server.prepare_retention_policy_update(confirmed, {**limits, "cleanupOnStartup": True})[0], None
+                )
+                off, error = server.prepare_retention_policy_update(confirmed, limits)
+                self.assertIsNone(error)
+                self.assertEqual(
+                    (off["cleanupOnStartup"], off["startupCleanupConfirmedAt"], off["startupCleanupConfirmedFor"]),
+                    (False, None, None),
+                )
+        legacy, error = server.prepare_retention_policy_update({"cleanupOnStartup": True}, {"cleanupOnStartup": True})
+        self.assertEqual((legacy, error is not None), (None, True), "an unconfirmed request is never turned on")
 
     def test_write_keeps_unknown_keys_and_leaves_no_temp_file(self):
         path = self.root / "retention-policy.json"

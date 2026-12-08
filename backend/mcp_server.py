@@ -96,16 +96,22 @@ MAX_FILES_LIMIT = 10000
 DEFAULT_BASE_SIZE = 1024
 DEFAULT_IMAGE_SIZE = 768
 
-# Retention policy, identical to lib/retention.js: 0 means unlimited.
+# Retention policy, identical to lib/retention.js (schema 2): 0 means unlimited.
+# Startup cleanup counts only when the user confirmed it in the app for exactly
+# the current limits, so any other change of the limits switches it off.
 MAX_RETENTION_DAYS = 3650
 MAX_QUEUE_RUNS = 1000
+RETENTION_POLICY_SCHEMA_VERSION = 2
 DAY_SECONDS = 24 * 60 * 60
 DEFAULT_RETENTION_POLICY = {
+    "schemaVersion": RETENTION_POLICY_SCHEMA_VERSION,
     "outputRetentionDays": 0,
     "maxQueueRuns": 0,
-    "downloadCacheRetentionDays": 0,
     "cleanupOnStartup": False,
+    "startupCleanupConfirmedAt": None,
+    "startupCleanupConfirmedFor": None,
 }
+_JS_MAX_SAFE_INTEGER = 2**53 - 1
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=5.0, read=60.0, write=60.0, pool=5.0)
 UPLOAD_TIMEOUT = httpx.Timeout(connect=5.0, read=120.0, write=600.0, pool=5.0)
@@ -1084,7 +1090,12 @@ def _js_string(value) -> str:
 
 
 def _clamp_int(value, fallback: int, low: int, high: int) -> int:
-    """lib/retention.js clampInteger: Number.parseInt(value, 10), fallback unless finite, then clamp."""
+    """lib/retention.js clampInteger: Math.trunc for a number, else Number.parseInt(value, 10);
+    the fallback unless finite, then clamped."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, float) and not math.isfinite(value):
+            return fallback
+        return max(low, min(high, math.trunc(value)))
     match = _JS_LEADING_INT.match(_js_string(value))
     if not match:
         return fallback
@@ -1096,26 +1107,105 @@ def _clamp_int(value, fallback: int, low: int, high: int) -> int:
     return max(low, min(high, number))
 
 
-def normalize_retention_policy(raw) -> dict:
-    """The app's normalizeRetentionPolicy (lib/retention.js) in Python."""
-    source = raw if isinstance(raw, dict) else {}
+def normalize_retention_criteria(source, fallback=None) -> dict:
+    """lib/retention.js normalizeRetentionCriteria: the two limits a cleanup selects by."""
+    source = source if isinstance(source, dict) else {}
+    base = fallback if isinstance(fallback, dict) else DEFAULT_RETENTION_POLICY
     return {
         "outputRetentionDays": _clamp_int(
-            source.get("outputRetentionDays"), DEFAULT_RETENTION_POLICY["outputRetentionDays"], 0, MAX_RETENTION_DAYS
-        ),
-        "maxQueueRuns": _clamp_int(
-            source.get("maxQueueRuns"), DEFAULT_RETENTION_POLICY["maxQueueRuns"], 0, MAX_QUEUE_RUNS
-        ),
-        "downloadCacheRetentionDays": _clamp_int(
-            source.get("downloadCacheRetentionDays"),
-            DEFAULT_RETENTION_POLICY["downloadCacheRetentionDays"],
+            source.get("outputRetentionDays"),
+            _clamp_int(base.get("outputRetentionDays"), 0, 0, MAX_RETENTION_DAYS),
             0,
             MAX_RETENTION_DAYS,
         ),
-        "cleanupOnStartup": source.get("cleanupOnStartup")
-        if isinstance(source.get("cleanupOnStartup"), bool)
-        else DEFAULT_RETENTION_POLICY["cleanupOnStartup"],
+        "maxQueueRuns": _clamp_int(
+            source.get("maxQueueRuns"), _clamp_int(base.get("maxQueueRuns"), 0, 0, MAX_QUEUE_RUNS), 0, MAX_QUEUE_RUNS
+        ),
     }
+
+
+def _is_valid_timestamp(value) -> bool:
+    """An ISO 8601 time (what the app's toISOString() writes); lib/retention.js uses Date.parse.
+
+    For hand-edited values the two can disagree; either way the MCP server then
+    keeps startup cleanup off or refuses the change, never deletes more.
+    """
+    if not isinstance(value, str) or len(value) > 64:
+        return False
+    try:
+        datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return False
+    return True
+
+
+def _same_js_number(value, expected: int) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == expected
+
+
+def is_startup_cleanup_confirmed(stored) -> bool:
+    """lib/retention.js isStartupCleanupConfirmed: schema 2, confirmed for exactly the current limits."""
+    if not isinstance(stored, dict) or stored.get("cleanupOnStartup") is not True:
+        return False
+    if _clamp_int(stored.get("schemaVersion"), 0, 0, _JS_MAX_SAFE_INTEGER) < RETENTION_POLICY_SCHEMA_VERSION:
+        return False
+    confirmed = stored.get("startupCleanupConfirmedFor")
+    if not _is_valid_timestamp(stored.get("startupCleanupConfirmedAt")) or not isinstance(confirmed, dict):
+        return False
+    current = normalize_retention_criteria(stored)
+    return all(_same_js_number(confirmed.get(key), current[key]) for key in ("outputRetentionDays", "maxQueueRuns"))
+
+
+def retention_policy_state(stored) -> tuple[dict, bool]:
+    """lib/retention.js readRetentionPolicy: (effective policy, startup cleanup needs confirmation)."""
+    criteria = normalize_retention_criteria(stored)
+    confirmed = is_startup_cleanup_confirmed(stored)
+    policy = {
+        "schemaVersion": RETENTION_POLICY_SCHEMA_VERSION,
+        **criteria,
+        "cleanupOnStartup": confirmed,
+        "startupCleanupConfirmedAt": stored["startupCleanupConfirmedAt"] if confirmed else None,
+        "startupCleanupConfirmedFor": dict(criteria) if confirmed else None,
+    }
+    needs_confirmation = isinstance(stored, dict) and stored.get("cleanupOnStartup") is True and not confirmed
+    return policy, needs_confirmation
+
+
+def normalize_retention_policy(raw) -> dict:
+    """The app's normalizeRetentionPolicy (lib/retention.js) in Python."""
+    return retention_policy_state(raw)[0]
+
+
+def prepare_retention_policy_update(stored, request) -> tuple[dict | None, str | None]:
+    """lib/retention.js prepareRetentionPolicyUpdate without confirmStartupCleanup (only the app asks for it).
+
+    Returns (policy to store, None), or (None, error) when the request keeps
+    startup cleanup on with limits it was not confirmed for.
+    """
+    source = request if isinstance(request, dict) else {}
+    previous = retention_policy_state(stored)[0]
+    criteria = normalize_retention_criteria(source, previous)
+    policy = {
+        "schemaVersion": RETENTION_POLICY_SCHEMA_VERSION,
+        **criteria,
+        "cleanupOnStartup": False,
+        "startupCleanupConfirmedAt": None,
+        "startupCleanupConfirmedFor": None,
+    }
+    if source.get("cleanupOnStartup") is not True:
+        return policy, None
+    if (
+        previous["cleanupOnStartup"]
+        and previous["outputRetentionDays"] == criteria["outputRetentionDays"]
+        and previous["maxQueueRuns"] == criteria["maxQueueRuns"]
+    ):
+        policy.update(
+            cleanupOnStartup=True,
+            startupCleanupConfirmedAt=previous["startupCleanupConfirmedAt"],
+            startupCleanupConfirmedFor=dict(criteria),
+        )
+        return policy, None
+    return None, "Startup cleanup must be confirmed for these limits before it can be turned on."
 
 
 def retention_policy_path(environ=None) -> Path:
@@ -1128,17 +1218,6 @@ def read_retention_policy(path: Path) -> tuple[dict, dict]:
     if raw is None:
         return {}, dict(DEFAULT_RETENTION_POLICY)
     return raw, normalize_retention_policy(raw)
-
-
-def _limit(value: int) -> float:
-    return math.inf if value == 0 else value
-
-
-def policy_tightens(old: dict, new: dict) -> bool:
-    """True when new would remove more runs than old (0 means unlimited)."""
-    return _limit(new["outputRetentionDays"]) < _limit(old["outputRetentionDays"]) or _limit(
-        new["maxQueueRuns"]
-    ) < _limit(old["maxQueueRuns"])
 
 
 def write_retention_policy(path: Path, raw: dict, policy: dict) -> None:
@@ -1175,7 +1254,8 @@ def list_queue_runs(outputs_dir: Path) -> list[RunFolder]:
     except OSError:
         return []
     for entry in entries:
-        if not entry.name.startswith(QUEUE_RUN_PREFIX):
+        # lib/retention.js isQueueRunId: 'queue_' plus at least one character.
+        if not entry.name.startswith(QUEUE_RUN_PREFIX) or len(entry.name) <= len(QUEUE_RUN_PREFIX):
             continue
         try:
             info = entry.stat(follow_symlinks=False)
@@ -1184,12 +1264,14 @@ def list_queue_runs(outputs_dir: Path) -> list[RunFolder]:
         if _is_link_or_junction(info) or not stat.S_ISDIR(info.st_mode):
             continue
         runs.append(RunFolder(entry.name, Path(entry.path), info.st_mtime, info.st_mtime_ns))
+    # Newest first, equal times by name, like lib/retention.js listQueueRuns.
+    runs.sort(key=lambda run: run.name)
     runs.sort(key=lambda run: run.mtime, reverse=True)
     return runs
 
 
 def select_expired_runs(runs: list[RunFolder], policy: dict, now: float) -> list[RunFolder]:
-    """The runs lib/retention.js applyRetentionPolicy would remove; runs must be newest first."""
+    """The runs lib/retention.js previewRetentionCleanup selects; runs must be newest first."""
     expired = []
     days, max_runs = policy["outputRetentionDays"], policy["maxQueueRuns"]
     for index, run in enumerate(runs):
@@ -2416,7 +2498,8 @@ async def retention_policy_update(
 
     Nothing is deleted by this tool. Startup cleanup can be turned off here but
     turned on only in the app, where the user sees what it would delete. While
-    startup cleanup is on, stricter limits are refused.
+    startup cleanup is on, other limits are refused unless the same call turns
+    it off (the app confirms startup cleanup for exact limits).
     """
     if cleanup_on_startup is True:
         raise ToolError(
@@ -2425,18 +2508,17 @@ async def retention_policy_update(
         )
     path = retention_policy_path()
     raw, current = read_retention_policy(path)
-    updated = dict(current)
+    request: dict[str, Any] = {"cleanupOnStartup": current["cleanupOnStartup"] and cleanup_on_startup is not False}
     if output_retention_days is not None:
-        updated["outputRetentionDays"] = output_retention_days
+        request["outputRetentionDays"] = output_retention_days
     if max_queue_runs is not None:
-        updated["maxQueueRuns"] = max_queue_runs
-    if cleanup_on_startup is False:
-        updated["cleanupOnStartup"] = False
-    updated = normalize_retention_policy(updated)
-    if updated["cleanupOnStartup"] and policy_tightens(current, updated):
+        request["maxQueueRuns"] = max_queue_runs
+    updated, error = prepare_retention_policy_update(raw, request)
+    if updated is None:
         raise ToolError(
-            "Startup cleanup is on in the app, so a stricter limit would delete more results at the next start "
-            "without showing them. Change the limits in the app, or pass cleanup_on_startup=false as well."
+            "Startup cleanup is on in the app and was confirmed for the current limits; other limits would need "
+            "the user's confirmation in the app, which shows what each start deletes. Change the limits in the "
+            f"app, or pass cleanup_on_startup=false as well. ({error})"
         )
     await anyio.to_thread.run_sync(write_retention_policy, path, raw, updated)
     return {
@@ -2444,8 +2526,8 @@ async def retention_policy_update(
         "policy": updated,
         "policy_file": str(path),
         "message": "Saved. Nothing was deleted; the limits only define what retention_cleanup_preview proposes "
-        "(and what startup cleanup removes if the user turned it on in the app). An open Settings panel shows "
-        "the new values after it is reopened.",
+        "(and what startup cleanup removes if the user turned it on in the app for these limits). An open "
+        "Settings panel shows the new values after it is reopened.",
     }
 
 
@@ -2522,8 +2604,15 @@ async def get_diagnostics() -> str:
 async def get_retention_policy() -> str:
     """The app's retention policy (0 = unlimited) and where it is stored."""
     path = retention_policy_path()
-    _, policy = read_retention_policy(path)
-    return json.dumps({"policy": policy, "policy_file": str(path), "exists": path.is_file()}, indent=2)
+    raw, policy = read_retention_policy(path)
+    report = {
+        "policy": policy,
+        # A 2.0.x policy asked for startup cleanup without the 2.1 confirmation: the app asks again, deletes nothing.
+        "startup_cleanup_needs_confirmation": retention_policy_state(raw)[1],
+        "policy_file": str(path),
+        "exists": path.is_file(),
+    }
+    return json.dumps(report, indent=2)
 
 
 @mcp.resource("deepseek-ocr://preflight")

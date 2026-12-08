@@ -329,6 +329,21 @@ describe('createIpcGuard calls', () => {
     assert.equal((await harness.call('open-external', { href: 'https://example.com/' })).success, false);
   });
 
+  it('accepts cleanup requests of limits and run ids only', async () => {
+    const harness = createHarness();
+    for (const channel of ['preview-retention-cleanup', 'apply-retention-cleanup']) {
+      const calls = harness.register(channel);
+      for (const request of [undefined, null, {}, { outputRetentionDays: 30 }, { runIds: ['queue_20261208_101500_123'] }]) {
+        assert.equal((await harness.call(channel, request)).success, true, `${channel} ${JSON.stringify(request)}`);
+      }
+      for (const request of ['queue_1', ['queue_1'], { runIds: 'queue_1' }, { runIds: [7] }, { runIds: [''] },
+        { runIds: ['x'.repeat(256)] }, { runIds: Array(10001).fill('queue_1') }]) {
+        assert.equal((await harness.call(channel, request)).success, false, `${channel} ${JSON.stringify(request).slice(0, 60)}`);
+      }
+      assert.equal(calls.length, 5, `${channel} handler ran only for accepted requests`);
+    }
+  });
+
   it('ignores the open-folder argument', async () => {
     const harness = createHarness();
     const calls = harness.register('open-folder');

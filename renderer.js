@@ -1,4 +1,11 @@
 const api = window.appAPI;
+// Shared helpers from ui/*.js (loaded before this script).
+const uiFormat = window.OcrUi.format;
+const uiErrors = window.OcrUi.errors;
+const uiGrounding = window.OcrUi.grounding;
+const uiControls = window.OcrUi.controls;
+const uiRetention = window.OcrUi.retention;
+const uiQueueSummary = window.OcrUi.queueSummary;
 
 // DOM Elements
 const dropZone = document.getElementById('drop-zone');
@@ -25,6 +32,7 @@ const diagnosticsBtn = document.getElementById('diagnostics-btn');
 const preflightPanel = document.getElementById('preflight-panel');
 const preflightSummary = document.getElementById('preflight-summary');
 const preflightDetails = document.getElementById('preflight-details');
+const preflightCloseBtn = document.getElementById('preflight-close-btn');
 const messageBanner = document.getElementById('message-banner');
 const uiModeBasicBtn = document.getElementById('ui-mode-basic-btn');
 const uiModeAdvancedBtn = document.getElementById('ui-mode-advanced-btn');
@@ -44,6 +52,12 @@ const startupPhase = document.getElementById('startup-phase');
 const startupMessage = document.getElementById('startup-message');
 const startupPercent = document.getElementById('startup-percent');
 const startupProgressBar = document.getElementById('startup-progress-bar');
+const startupDetails = document.getElementById('startup-details');
+const startupDetailsText = document.getElementById('startup-details-text');
+const startupActions = document.getElementById('startup-actions');
+const restartBackendBtn = document.getElementById('restart-backend-btn');
+const copyStartupDetailsBtn = document.getElementById('copy-startup-details-btn');
+const startupDiagnosticsBtn = document.getElementById('startup-diagnostics-btn');
 
 // Form elements
 const promptType = document.getElementById('prompt-type');
@@ -51,6 +65,9 @@ const baseSize = document.getElementById('base-size');
 const imageSize = document.getElementById('image-size');
 const cropMode = document.getElementById('crop-mode');
 const pdfPageRange = document.getElementById('pdf-page-range');
+const pdfPageRangeHint = document.getElementById('pdf-page-range-hint');
+const customSettingsChip = document.getElementById('custom-settings-chip');
+const resetSettingsBtn = document.getElementById('reset-settings-btn');
 
 // Queue elements
 const queueCount = document.getElementById('queue-count');
@@ -66,13 +83,27 @@ const openOutputBtn = document.getElementById('open-output-btn');
 const queueList = document.getElementById('queue-list');
 const queueProgressText = document.getElementById('queue-progress-text');
 const queueProgressBar = document.getElementById('queue-progress-bar');
+
+// Retention elements
+const retentionPanel = document.getElementById('retention-panel');
 const retentionOutputDays = document.getElementById('retention-output-days');
 const retentionMaxRuns = document.getElementById('retention-max-runs');
-const retentionCacheDays = document.getElementById('retention-cache-days');
+const retentionOutputDaysHint = document.getElementById('retention-output-days-hint');
+const retentionMaxRunsHint = document.getElementById('retention-max-runs-hint');
 const retentionCleanupStartup = document.getElementById('retention-cleanup-startup');
+const retentionSummary = document.getElementById('retention-summary');
 const saveRetentionBtn = document.getElementById('save-retention-btn');
 const runCleanupBtn = document.getElementById('run-cleanup-btn');
 const retentionStatus = document.getElementById('retention-status');
+const retentionDialog = document.getElementById('retention-dialog');
+const retentionDialogTitle = document.getElementById('retention-dialog-title');
+const retentionDialogIntro = document.getElementById('retention-dialog-intro');
+const retentionDialogList = document.getElementById('retention-dialog-list');
+const retentionDialogRows = document.getElementById('retention-dialog-rows');
+const retentionDialogTotal = document.getElementById('retention-dialog-total');
+const retentionDialogNote = document.getElementById('retention-dialog-note');
+const retentionDialogCancel = document.getElementById('retention-dialog-cancel');
+const retentionDialogConfirm = document.getElementById('retention-dialog-confirm');
 
 // Constants
 const DEEPSEEK_COORD_MAX = 999;
@@ -88,15 +119,14 @@ const STARTUP_PHASE_LABELS = {
     'setup-install-deps': 'Installing dependencies',
     'setup-verify': 'Verifying environment',
     'setup-complete': 'Setup complete',
-    cleanup: 'Cleaning cache',
+    cleanup: 'Cleaning up results',
     'backend-init': 'Preparing backend',
     'dev-env': 'Using development environment',
     'backend-launch': 'Launching backend',
+    'backend-exited': 'OCR engine stopped',
     ready: 'Ready',
     error: 'Startup error'
 };
-
-const KNOWN_TYPES = ['title', 'sub_title', 'text', 'table', 'image', 'image_caption', 'figure', 'caption', 'formula', 'list'];
 
 const TYPE_COLORS = {
     'title': '#8B5CF6',
@@ -111,38 +141,59 @@ const TYPE_COLORS = {
     'list': '#6366F1'
 };
 
-// State
+// What Basic mode always sends, and what Reset restores in Advanced mode.
+// Image size 768 with crop on keeps the torch path within the model's tile size.
+const DEFAULT_OCR_SETTINGS = Object.freeze({
+    baseSize: '1024',
+    imageSize: '768',
+    cropMode: true,
+    pdfPageRange: ''
+});
+const QUEUE_STATUSES = ['pending', 'processing', 'completed', 'failed'];
+const UI_MODE_STORAGE_KEY = 'deepseek-ocr-ui-mode';
+const LABEL_FONT = '500 12px system-ui, -apple-system, "Segoe UI", sans-serif';
+const LABEL_PADDING = 4;
+const LABEL_HEIGHT = 18;
+const MESSAGE_LIMIT = 4;
+const SKIPPED_NAMES_SHOWN = 5;
+
+// Backend, model, OCR and queue state; every control is rendered from it.
+const appState = {
+    backend: { state: 'starting', message: '', code: null, stderrTail: '' },
+    startup: null,
+    health: null,
+    modelLoadInFlight: false,
+    ocrState: 'idle',
+    queue: { active: false, paused: false, pending: 0, total: 0, canRetryFailed: false },
+    queueRunInFlight: false
+};
+
+// The selected input, and the output the inspector shows: {source: 'single'|'queue',
+// runId, inputPath, promptType, resultText, rawTokens, isPdf, pageLabels}.
 let currentImagePath = null;
-let currentResultText = null;
-let currentRawTokens = null;
-let currentPromptType = null;
-let currentOcrPageLabels = null;
-let currentOcrIsPdf = false;
-let isProcessing = false;
+let output = null;
+let runCounter = 0;
+let modelLoadPromise = null;
 let lastBoxCount = 0;
 
 // Queue state
 let queueItems = [];
-let isQueueProcessing = false;
 let currentQueueFolder = null;
 let lastProcessedFileId = null;
 let lastQueuePreviewImagePath = null;
 let startupHideTimer = null;
-let uiMode = 'advanced';
-const progressUpdateTimes = new WeakMap();
-let messageHideTimer = null;
+let uiMode = 'basic';
+let retentionPolicyState = null;
+let retentionOutputsDir = '';
+const progressBarStates = new WeakMap();
 
 // Path helpers for POSIX and Windows paths alike (the renderer has no Node 'path').
 function getBaseName(filePath) {
-    const trimmed = String(filePath || '').replace(/[\\/]+$/, '');
-    return trimmed.slice(Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')) + 1);
+    return uiFormat.getBaseName(filePath);
 }
 
-// Lower-cased extension including the dot; '' for dotfiles such as '.env'.
 function getExtension(filePath) {
-    const name = getBaseName(filePath);
-    const dot = name.lastIndexOf('.');
-    return dot > 0 && name !== '..' ? name.slice(dot).toLowerCase() : '';
+    return uiFormat.getExtension(filePath);
 }
 
 function isPdfPath(filePath) {
@@ -166,6 +217,9 @@ const MARKDOWN_SANITIZE_CONFIG = {
     FORBID_ATTR: ['style', 'srcset', 'formaction', 'target']
 };
 const OUTPUT_IMAGE_SOURCE = /^images\/([^/\\?#]+)$/;
+// Block elements whose direction follows their own text (Arabic, Hebrew, mixed).
+const DIRECTIONAL_BLOCKS = 'p, h1, h2, h3, h4, h5, h6, li, pre, dt, dd, th, td, caption';
+const DIRECTIONAL_CONTAINERS = 'ul, ol, blockquote, table, dl';
 
 // images/<name> -> the backend's output image through the ocr-backend: scheme.
 function toOutputImageUrl(source, cacheBuster) {
@@ -199,6 +253,14 @@ function renderMarkdownInto(container, markdownText) {
             image.remove();
         }
     }
+    for (const block of template.content.querySelectorAll(DIRECTIONAL_BLOCKS)) {
+        block.setAttribute('dir', 'auto');
+    }
+    // dir="auto" on a list, quote or table ignores children with their own dir,
+    // so containers take the direction of their first letter instead.
+    for (const block of template.content.querySelectorAll(DIRECTIONAL_CONTAINERS)) {
+        block.setAttribute('dir', uiFormat.detectTextDirection(block.textContent) || 'auto');
+    }
     container.replaceChildren(template.content);
 }
 
@@ -223,53 +285,361 @@ function clampPercent(value) {
     return Math.max(0, Math.min(100, Math.round(numeric)));
 }
 
+// At most one width change per 80 ms, and the latest value always lands.
 function setProgressBarWidth(barEl, percent) {
     if (!barEl) return;
-    const next = clampPercent(percent);
-    const now = performance.now();
-    const lastUpdate = progressUpdateTimes.get(barEl) || 0;
-    if (now - lastUpdate < 80) {
+    const state = progressBarStates.get(barEl) || { lastAt: 0, timer: null, pending: 0 };
+    progressBarStates.set(barEl, state);
+    state.pending = clampPercent(percent);
+    const wait = 80 - (performance.now() - state.lastAt);
+    if (wait <= 0) {
+        if (state.timer) {
+            clearTimeout(state.timer);
+            state.timer = null;
+        }
+        state.lastAt = performance.now();
+        barEl.style.width = `${state.pending}%`;
         return;
     }
-    progressUpdateTimes.set(barEl, now);
-    barEl.style.width = `${next}%`;
+    if (!state.timer) {
+        state.timer = setTimeout(() => {
+            state.timer = null;
+            state.lastAt = performance.now();
+            barEl.style.width = `${state.pending}%`;
+        }, wait);
+    }
 }
 
 function formatBytes(bytes) {
-    const numeric = Number(bytes);
-    if (!Number.isFinite(numeric) || numeric < 0) {
-        return 'Unknown';
-    }
-    if (numeric === 0) {
-        return '0 B';
-    }
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    let value = numeric;
-    let unitIndex = 0;
-    while (value >= 1024 && unitIndex < units.length - 1) {
-        value /= 1024;
-        unitIndex += 1;
-    }
-    return `${value.toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
+    return uiFormat.formatBytes(bytes);
 }
 
-function sanitizePageRangeInput(value) {
-    const text = (value || '').trim();
-    if (!text) {
-        return '';
+function createElement(tag, { className, text, attrs } = {}) {
+    const element = document.createElement(tag);
+    if (className) {
+        element.className = className;
     }
-    if (!/^[0-9,\-\s]+$/.test(text)) {
-        throw new Error('PDF page range can only include digits, commas, spaces, and hyphens');
+    if (text !== undefined && text !== null) {
+        element.textContent = String(text);
     }
-    return text;
+    for (const [name, value] of Object.entries(attrs || {})) {
+        element.setAttribute(name, value);
+    }
+    return element;
 }
 
+// ============= Messages =============
+
+function removeMessage(card) {
+    if (card && card.parentNode) {
+        card.remove();
+    }
+}
+
+function addMessageCard(card, { autoHideMs = 0 } = {}) {
+    while (messageBanner.children.length >= MESSAGE_LIMIT) {
+        // Persistent notices (what startup cleanup did) go last.
+        removeMessage(messageBanner.querySelector('.message-card:not(.is-persistent)') || messageBanner.firstElementChild);
+    }
+    messageBanner.appendChild(card);
+    if (autoHideMs > 0) {
+        setTimeout(() => removeMessage(card), autoHideMs);
+    }
+    return card;
+}
+
+function buildMessageCard(type, { title, summary, details, actions = [] }) {
+    const card = createElement('div', { className: `message-card ${type}` });
+    if (type === 'error') {
+        card.setAttribute('role', 'alert');
+    }
+    const body = createElement('div', { className: 'message-body' });
+    if (title) {
+        body.appendChild(createElement('strong', { className: 'message-title', text: title }));
+    }
+    body.appendChild(createElement('span', { className: 'message-text', text: summary, attrs: { dir: 'auto' } }));
+    if (details) {
+        const detailsEl = createElement('details', { className: 'message-details' });
+        detailsEl.appendChild(createElement('summary', { text: 'Details' }));
+        detailsEl.appendChild(createElement('pre', { text: details, attrs: { dir: 'auto' } }));
+        body.appendChild(detailsEl);
+    }
+    card.appendChild(body);
+    const actionRow = createElement('div', { className: 'message-actions' });
+    for (const action of actions) {
+        const button = createElement('button', { className: 'btn btn-small', text: action.label });
+        button.addEventListener('click', () => action.run(card));
+        actionRow.appendChild(button);
+    }
+    const close = createElement('button', { className: 'message-close', text: '×', attrs: { 'aria-label': 'Dismiss message' } });
+    close.addEventListener('click', () => removeMessage(card));
+    actionRow.appendChild(close);
+    card.appendChild(actionRow);
+    return card;
+}
+
+// Success and info messages fade after a while; warnings and errors stay until closed.
+function showMessage(message, type = 'info') {
+    if (type === 'error') {
+        showError(message);
+        return;
+    }
+    const transient = type === 'success' || type === 'info';
+    if (transient) {
+        // A new status replaces the previous one instead of stacking up.
+        for (const old of messageBanner.querySelectorAll('.message-card.success:not(.is-persistent), .message-card.info:not(.is-persistent)')) {
+            removeMessage(old);
+        }
+    }
+    const card = buildMessageCard(type, { summary: String(message ?? '') });
+    addMessageCard(card, { autoHideMs: transient ? 6000 : 0 });
+}
+
+// A readable error with the original text as details and, for an engine that
+// is not running, a Restart action.
+function showError(error, { title = '' } = {}) {
+    const described = uiErrors.describeError(error);
+    const actions = [];
+    if (described.action === uiErrors.RESTART_BACKEND) {
+        actions.push({
+            label: 'Restart OCR engine',
+            run: (card) => {
+                removeMessage(card);
+                restartEngine();
+            }
+        });
+    }
+    const card = buildMessageCard('error', {
+        title,
+        summary: described.summary,
+        details: described.details,
+        actions
+    });
+    addMessageCard(card);
+    return described;
+}
+
+// A notice that stays until it is dismissed, whatever other messages appear.
+function showNotice(type, { title, summary, actions = [] }) {
+    const card = buildMessageCard(type, { title, summary, actions });
+    card.classList.add('is-persistent');
+    return addMessageCard(card);
+}
+
+class InputError extends Error {}
+
+// ============= State rendering =============
+
+function setBadge(element, { text, tone }) {
+    const className = `status-value ${tone || 'neutral'}`;
+    if (element.textContent !== text) {
+        element.textContent = text;
+    }
+    if (element.className !== className) {
+        element.className = className;
+    }
+}
+
+function applyControl(element, controlState) {
+    if (!element) {
+        return;
+    }
+    element.disabled = controlState.disabled;
+    if (controlState.title) {
+        element.title = controlState.title;
+    } else {
+        element.removeAttribute('title');
+    }
+    if (controlState.visible !== undefined) {
+        element.hidden = !controlState.visible;
+    }
+}
+
+function renderControls() {
+    const controls = uiControls.computeControlState({
+        backendState: appState.backend.state,
+        health: appState.health,
+        modelLoadInFlight: appState.modelLoadInFlight,
+        ocrState: appState.ocrState,
+        queue: appState.queue,
+        queueRunInFlight: appState.queueRunInFlight,
+        hasInput: Boolean(currentImagePath)
+    });
+
+    let server = controls.server;
+    const startup = appState.startup;
+    if (appState.backend.state === 'starting' && startup && startup.state === 'running') {
+        server = { text: `Starting: ${formatStartupPhase(startup.phase)}`, tone: 'neutral' };
+    }
+    setBadge(serverStatus, server);
+    setBadge(modelStatus, controls.model);
+    if (!controls.backendReady || !(appState.health && appState.health.reachable)) {
+        setBadge(gpuStatus, { text: 'Unknown', tone: 'neutral' });
+    }
+
+    applyControl(loadModelBtn, controls.loadModel);
+    if (loadModelBtn.textContent !== controls.loadModel.label) {
+        loadModelBtn.textContent = controls.loadModel.label;
+    }
+    loadModelBtn.classList.toggle('btn-loaded', controls.loadModel.loaded);
+
+    applyControl(ocrBtn, controls.ocr);
+    ocrBtnText.textContent = controls.ocr.label;
+    ocrBtn.setAttribute('aria-busy', appState.ocrState === 'idle' ? 'false' : 'true');
+
+    applyControl(selectBtn, controls.selectInput);
+    applyControl(clearBtn, controls.clearInput);
+    dropZone.classList.toggle('is-disabled', controls.selectInput.disabled);
+
+    applyControl(addFilesBtn, controls.addFiles);
+    applyControl(addFolderBtn, controls.addFolder);
+    applyControl(processQueueBtn, controls.processQueue);
+    processQueueBtn.textContent = controls.processQueue.label;
+    applyControl(pauseQueueBtn, controls.pauseQueue);
+    applyControl(resumeQueueBtn, controls.resumeQueue);
+    applyControl(cancelQueueBtn, controls.cancelQueue);
+    applyControl(retryFailedBtn, controls.retryFailed);
+    applyControl(clearQueueBtn, controls.clearQueue);
+    applyControl(downloadSearchablePdfBtn, controls.backendActions);
+
+    const engineDown = appState.backend.state === 'exited' || appState.backend.state === 'error';
+    const restarting = appState.backend.state === 'restarting';
+    const startupFailed = Boolean(appState.startup && appState.startup.state === 'error');
+    startupActions.hidden = !(engineDown || restarting || startupFailed);
+    restartBackendBtn.disabled = restarting;
+    restartBackendBtn.textContent = restarting ? 'Restarting…' : 'Restart OCR engine';
+}
+
+function setOcrState(nextState) {
+    appState.ocrState = nextState;
+    renderControls();
+}
+
+function showProgress(text) {
+    progressInline.style.display = 'flex';
+    progressStatus.textContent = text;
+}
+
+function hideProgress() {
+    if (appState.ocrState === 'idle' && !appState.queueRunInFlight && !appState.modelLoadInFlight) {
+        progressInline.style.display = 'none';
+        progressStatus.textContent = '';
+    }
+}
+
+// ============= Backend and model status =============
+
+async function refreshStatus() {
+    if (appState.backend.state !== 'ready') {
+        appState.health = null;
+        renderControls();
+        return;
+    }
+    try {
+        const result = await api.checkServerStatus();
+        if (result.success && result.data) {
+            appState.health = {
+                reachable: true,
+                modelLoaded: Boolean(result.data.model_loaded),
+                loadingInProgress: Boolean(result.data.loading_in_progress)
+            };
+            renderGpuStatus(result.data);
+        } else {
+            appState.health = { reachable: false, modelLoaded: false, loadingInProgress: false };
+        }
+    } catch (error) {
+        appState.health = { reachable: false, modelLoaded: false, loadingInProgress: false };
+    }
+    renderControls();
+}
+
+function renderGpuStatus(data) {
+    const modelLoaded = Boolean(data.model_loaded);
+    const preferredDevice = String(data.preferred_device || data.device_state || 'cpu').toLowerCase();
+    const activeDevice = String(data.device_state || 'cpu').toLowerCase();
+    const runtimeBackend = String(data.runtime_backend || '').toLowerCase();
+    const effectiveDevice = modelLoaded ? activeDevice : preferredDevice;
+    const hasGpuReady = effectiveDevice === 'cuda' || effectiveDevice === 'mps' || runtimeBackend === 'mlx';
+
+    if (modelLoaded && activeDevice === 'cpu' && (preferredDevice === 'cuda' || preferredDevice === 'mps')) {
+        setBadge(gpuStatus, { text: 'CPU (fallback)', tone: 'warning' });
+    } else if (effectiveDevice === 'cuda') {
+        setBadge(gpuStatus, { text: modelLoaded ? 'CUDA Active' : 'CUDA Ready', tone: 'success' });
+    } else if (effectiveDevice === 'mps') {
+        const label = runtimeBackend === 'mlx' ? 'Apple MLX' : 'Apple MPS';
+        setBadge(gpuStatus, { text: `${label} ${modelLoaded ? 'Active' : 'Ready'}`, tone: 'success' });
+    } else {
+        setBadge(gpuStatus, { text: hasGpuReady ? 'Available' : 'CPU Only', tone: hasGpuReady ? 'success' : 'warning' });
+    }
+}
+
+function applyBackendState(payload) {
+    if (!payload || typeof payload !== 'object') {
+        return;
+    }
+    const previous = appState.backend.state;
+    appState.backend = {
+        state: payload.state || 'starting',
+        message: payload.message || '',
+        code: payload.code ?? null,
+        stderrTail: payload.stderrTail || ''
+    };
+    if (appState.backend.state !== 'ready') {
+        appState.health = null;
+    }
+    renderControls();
+    if (appState.startup) {
+        renderStartupStatus(appState.startup);
+    }
+    if (appState.backend.state === 'ready' && previous !== 'ready') {
+        refreshStatus();
+        updateQueueDisplay();
+    }
+}
+
+async function initializeBackendState() {
+    api.onBackendState(applyBackendState);
+    try {
+        applyBackendState(await api.getBackendState());
+    } catch (error) {
+        console.error('Failed to get backend state:', error);
+    }
+}
+
+async function restartEngine() {
+    if (appState.backend.state === 'restarting') {
+        return;
+    }
+    restartBackendBtn.disabled = true;
+    restartBackendBtn.textContent = 'Restarting…';
+    try {
+        const result = await api.restartBackend();
+        if (!result.success) {
+            showError(result.error, { title: 'The OCR engine could not restart' });
+        } else {
+            showMessage('The OCR engine is running again.', 'success');
+        }
+        if (result.data) {
+            applyBackendState(result.data);
+        }
+    } catch (error) {
+        showError(error, { title: 'The OCR engine could not restart' });
+    } finally {
+        renderControls();
+        await refreshStatus();
+    }
+}
+
+// Polls /progress until the model is loaded, fails or the time is up.
 async function waitForModelLoadCompletion(timeoutMs = 1200000, pollMs = 500) {
     const startedAt = Date.now();
     let lastPercent = 0;
     let loopCount = 0;
 
     while (Date.now() - startedAt < timeoutMs) {
+        if (appState.backend.state !== 'ready') {
+            throw new Error('The OCR backend is not running.');
+        }
         loopCount += 1;
         try {
             const data = await fetchProgress();
@@ -277,13 +647,10 @@ async function waitForModelLoadCompletion(timeoutMs = 1200000, pollMs = 500) {
             if (data.status === 'loading') {
                 lastPercent = Math.max(lastPercent, clampPercent(data.progress_percent));
                 const stageText = data.message || data.stage || 'Preparing model...';
-                progressStatus.textContent = `Loading ${lastPercent}% - ${stageText}`;
+                showProgress(`Loading model ${lastPercent}% - ${stageText}`);
             } else if (data.status === 'loaded') {
-                progressStatus.textContent = 'Model loaded successfully!';
                 return data;
             } else if (data.status === 'error') {
-                const message = data.message ? `Error loading model: ${data.message}` : 'Error loading model';
-                progressStatus.textContent = message;
                 return data;
             }
         } catch (error) {
@@ -295,7 +662,6 @@ async function waitForModelLoadCompletion(timeoutMs = 1200000, pollMs = 500) {
             try {
                 const statusResult = await api.checkServerStatus();
                 if (statusResult.success && statusResult.data?.model_loaded) {
-                    progressStatus.textContent = 'Model loaded successfully!';
                     return { status: 'loaded', message: 'Model loaded (health endpoint confirmed)' };
                 }
             } catch (error) {
@@ -309,56 +675,85 @@ async function waitForModelLoadCompletion(timeoutMs = 1200000, pollMs = 500) {
     return { status: 'timeout', message: 'Timed out waiting for model loading progress' };
 }
 
-async function ensureModelLoadedForRun() {
+// One model load at a time: Load Model, Run OCR and Process Queue share it.
+function startModelLoad() {
+    if (modelLoadPromise) {
+        return modelLoadPromise;
+    }
+    appState.modelLoadInFlight = true;
+    renderControls();
+    showProgress('Loading model…');
+    const markLoaded = () => {
+        // Keeps the badge and the button on 'Loaded' until the next health check.
+        if (appState.health && appState.health.reachable) {
+            appState.health = { ...appState.health, modelLoaded: true, loadingInProgress: false };
+        }
+    };
+    modelLoadPromise = (async () => {
+        const loadResult = await api.loadModel();
+        if (!loadResult.success) {
+            throw new Error(loadResult.error || 'The model could not start loading.');
+        }
+        const finalProgress = await waitForModelLoadCompletion(1200000, 600);
+        if (finalProgress.status === 'loaded') {
+            markLoaded();
+            return;
+        }
+        if (finalProgress.status === 'error') {
+            throw new Error(finalProgress.message || 'Model loading failed');
+        }
+        const finalStatus = await api.checkServerStatus().catch(() => null);
+        if (finalStatus && finalStatus.success && finalStatus.data?.model_loaded) {
+            markLoaded();
+            return;
+        }
+        throw new Error('Model loading timed out. Check diagnostics and try again.');
+    })().finally(() => {
+        modelLoadPromise = null;
+        appState.modelLoadInFlight = false;
+        renderControls();
+        refreshStatus();
+    });
+    return modelLoadPromise;
+}
+
+// Resolves once the model is loaded, loading it (or joining a load) first.
+async function ensureModelLoaded(onWait) {
     const statusResult = await api.checkServerStatus();
     if (!statusResult.success) {
-        throw new Error(`Backend unavailable: ${statusResult.error || 'Unable to reach backend service'}`);
+        throw new Error(statusResult.error || 'The OCR backend is not running.');
     }
-
     if (statusResult.data?.model_loaded) {
         return;
     }
-
-    progressInline.style.display = 'flex';
-    progressStatus.textContent = 'Model not loaded. Starting automatic load...';
-
-    const loadResult = await api.loadModel();
-    if (!loadResult.success) {
-        throw new Error(`Failed to start model loading: ${loadResult.error || 'Unknown error'}`);
+    if (onWait) {
+        onWait();
     }
-
-    const finalProgress = await waitForModelLoadCompletion(1200000, 600);
-    if (finalProgress.status === 'loaded') {
-        progressStatus.textContent = 'Model loaded. Starting OCR...';
-        return;
-    }
-
-    if (finalProgress.status === 'error') {
-        throw new Error(finalProgress.message || 'Model loading failed');
-    }
-
-    // If progress polling timed out, do one final readiness check.
-    try {
-        const finalStatus = await api.checkServerStatus();
-        if (finalStatus.success && finalStatus.data?.model_loaded) {
-            progressStatus.textContent = 'Model loaded. Starting OCR...';
-            return;
-        }
-    } catch (error) {
-        // Fall through to timeout error.
-    }
-
-    throw new Error('Model loading timed out. Please check diagnostics/logs and retry.');
+    await startModelLoad();
 }
+
+async function loadModel() {
+    try {
+        await startModelLoad();
+        showMessage('Model loaded.', 'success');
+    } catch (error) {
+        showError(error, { title: 'The model could not be loaded' });
+    } finally {
+        hideProgress();
+    }
+}
+
+// ============= Startup =============
 
 window.addEventListener('DOMContentLoaded', () => {
     initializeUiMode();
-    initializeRetentionPolicy();
-    initializeStartupStatus();
-    checkServerStatus();
     setupEventListeners();
+    renderControls();
+    initializeBackendState();
+    initializeStartupStatus();
+    initializeRetentionPolicy();
     updateQueueDisplay();
-    setInterval(checkServerStatus, 5000);
+    setInterval(refreshStatus, 5000);
 });
 
 function formatStartupPhase(phase) {
@@ -378,10 +773,10 @@ function renderStartupStatus(status) {
     if (!startupPanel || !status) {
         return;
     }
+    appState.startup = status;
 
     const state = status.state || 'running';
-    const numericProgress = Number.isFinite(Number(status.progress)) ? Number(status.progress) : 0;
-    const progress = Math.max(0, Math.min(100, Math.round(numericProgress)));
+    const progress = clampPercent(status.progress);
 
     if (startupHideTimer) {
         clearTimeout(startupHideTimer);
@@ -391,9 +786,30 @@ function renderStartupStatus(status) {
     startupPanel.style.display = 'block';
     startupPanel.setAttribute('data-state', state);
     startupPhase.textContent = formatStartupPhase(status.phase);
-    startupMessage.textContent = status.message || 'Preparing application...';
     startupPercent.textContent = `${progress}%`;
     setProgressBarWidth(startupProgressBar, progress);
+
+    let summary = status.message || 'Preparing application...';
+    let details = '';
+    if (state === 'error') {
+        const described = uiErrors.describeStartupFailure(status.message);
+        summary = described.summary;
+        details = described.details;
+        const tail = appState.backend.stderrTail;
+        if (tail && !details.includes(tail)) {
+            details = [details, 'Last backend output:', tail].filter(Boolean).join('\n');
+        }
+    }
+    if (startupMessage.textContent !== summary) {
+        startupMessage.textContent = summary;
+    }
+    startupDetails.hidden = !details;
+    startupDetailsText.textContent = details;
+    copyStartupDetailsBtn.hidden = !details;
+    if (!details) {
+        startupDetails.open = false;
+    }
+    renderControls();
 
     if (state === 'ready') {
         startupHideTimer = setTimeout(() => {
@@ -415,6 +831,19 @@ async function initializeStartupStatus() {
     }
 }
 
+async function copyText(text, button, doneLabel = 'Copied!') {
+    try {
+        await navigator.clipboard.writeText(text);
+        const original = button.textContent;
+        button.textContent = doneLabel;
+        setTimeout(() => {
+            button.textContent = original;
+        }, 1500);
+    } catch (error) {
+        showError(error, { title: 'Could not copy to the clipboard' });
+    }
+}
+
 function setupEventListeners() {
     // Image selection
     selectBtn.addEventListener('click', (e) => {
@@ -425,6 +854,18 @@ function setupEventListeners() {
     viewBoxesBtn.addEventListener('click', viewBoxesImage);
     viewTokensBtn.addEventListener('click', viewRawTokens);
     imagePreview.addEventListener('click', viewOriginalImage);
+    imagePreview.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            viewOriginalImage();
+        }
+    });
+    imagePreview.addEventListener('error', () => {
+        if (imagePreview.getAttribute('src')) {
+            imagePreview.style.display = 'none';
+            selectedFileLabel.textContent = `${getBaseName(currentImagePath)} (no preview available)`;
+        }
+    });
 
     // Make entire drop zone clickable
     dropZone.addEventListener('click', selectImage);
@@ -475,12 +916,39 @@ function setupEventListeners() {
     downloadZipBtn.addEventListener('click', downloadZip);
     downloadSearchablePdfBtn.addEventListener('click', downloadSearchablePdf);
 
-    // Lightbox
+    // Lightbox: a modal <dialog> (Escape closes it and focus returns).
     lightboxClose.addEventListener('click', closeLightbox);
     lightbox.addEventListener('click', (e) => {
         if (e.target === lightbox) {
             closeLightbox();
         }
+    });
+    lightbox.addEventListener('close', restoreFocusAfterDialog);
+
+    // Settings
+    pdfPageRange.addEventListener('input', () => {
+        validatePageRangeField();
+        updateCustomSettingsChip();
+    });
+    pdfPageRange.addEventListener('blur', () => {
+        const parsed = validatePageRangeField();
+        if (!parsed.error && pdfPageRange.value !== parsed.value) {
+            pdfPageRange.value = parsed.value;
+            validatePageRangeField();
+        }
+    });
+    for (const control of [baseSize, imageSize, cropMode]) {
+        control.addEventListener('change', updateCustomSettingsChip);
+    }
+    resetSettingsBtn.addEventListener('click', resetAdvancedSettings);
+
+    // Startup panel
+    restartBackendBtn.addEventListener('click', restartEngine);
+    copyStartupDetailsBtn.addEventListener('click', () => copyText(startupDetailsText.textContent, copyStartupDetailsBtn));
+    startupDiagnosticsBtn.addEventListener('click', () => exportDiagnosticsBundle(startupDiagnosticsBtn));
+    preflightCloseBtn.addEventListener('click', () => {
+        preflightPanel.style.display = 'none';
+        preflightBtn.focus();
     });
 
     // Queue operations
@@ -494,80 +962,442 @@ function setupEventListeners() {
     clearQueueBtn.addEventListener('click', clearQueue);
     openOutputBtn.addEventListener('click', openOutputFolder);
     preflightBtn.addEventListener('click', runPreflightCheck);
-    diagnosticsBtn.addEventListener('click', exportDiagnosticsBundle);
+    diagnosticsBtn.addEventListener('click', () => exportDiagnosticsBundle(diagnosticsBtn));
     uiModeBasicBtn.addEventListener('click', () => applyUiMode('basic'));
     uiModeAdvancedBtn.addEventListener('click', () => applyUiMode('advanced'));
+
+    // Retention
     saveRetentionBtn.addEventListener('click', saveRetentionPolicy);
     runCleanupBtn.addEventListener('click', runRetentionCleanup);
-}
-
-function applyUiMode(nextMode) {
-    uiMode = nextMode === 'basic' ? 'basic' : 'advanced';
-    document.body.setAttribute('data-ui-mode', uiMode);
-    uiModeBasicBtn.classList.toggle('active', uiMode === 'basic');
-    uiModeAdvancedBtn.classList.toggle('active', uiMode === 'advanced');
-    localStorage.setItem('deepseek-ocr-ui-mode', uiMode);
-
-    if (uiMode === 'basic') {
-        viewBoxesBtn.style.display = 'none';
-        viewTokensBtn.style.display = 'none';
-    } else if (currentRawTokens) {
-        viewTokensBtn.style.display = 'inline-block';
-        viewBoxesBtn.style.display = 'inline-block';
+    retentionCleanupStartup.addEventListener('change', onStartupCleanupToggle);
+    for (const input of [retentionOutputDays, retentionMaxRuns]) {
+        input.addEventListener('input', renderRetentionHints);
     }
 }
 
+// ============= Modes and settings =============
+
+function applyUiMode(nextMode) {
+    uiMode = nextMode === 'advanced' ? 'advanced' : 'basic';
+    document.body.setAttribute('data-ui-mode', uiMode);
+    uiModeBasicBtn.classList.toggle('active', uiMode === 'basic');
+    uiModeAdvancedBtn.classList.toggle('active', uiMode === 'advanced');
+    uiModeBasicBtn.setAttribute('aria-pressed', String(uiMode === 'basic'));
+    uiModeAdvancedBtn.setAttribute('aria-pressed', String(uiMode === 'advanced'));
+    localStorage.setItem(UI_MODE_STORAGE_KEY, uiMode);
+    updateCustomSettingsChip();
+    updateResultActions();
+}
+
+// New installs start in Basic; a mode chosen earlier is kept.
 function initializeUiMode() {
-    const storedMode = localStorage.getItem('deepseek-ocr-ui-mode');
-    applyUiMode(storedMode || 'advanced');
+    applyUiMode(localStorage.getItem(UI_MODE_STORAGE_KEY) || 'basic');
+    validatePageRangeField();
+}
+
+function validatePageRangeField() {
+    const parsed = uiFormat.normalizePageRange(pdfPageRange.value);
+    pdfPageRange.setAttribute('aria-invalid', parsed.error ? 'true' : 'false');
+    pdfPageRangeHint.classList.toggle('is-error', Boolean(parsed.error));
+    if (parsed.error) {
+        pdfPageRangeHint.textContent = parsed.error;
+    } else if (parsed.value) {
+        pdfPageRangeHint.textContent = `Pages ${parsed.value} of each PDF. Set before Add Files.`;
+    } else {
+        pdfPageRangeHint.textContent = 'PDFs only. Set before Add Files.';
+    }
+    return parsed;
+}
+
+function hasCustomSettings() {
+    return baseSize.value !== DEFAULT_OCR_SETTINGS.baseSize
+        || imageSize.value !== DEFAULT_OCR_SETTINGS.imageSize
+        || cropMode.checked !== DEFAULT_OCR_SETTINGS.cropMode
+        || pdfPageRange.value.trim() !== DEFAULT_OCR_SETTINGS.pdfPageRange;
+}
+
+function updateCustomSettingsChip() {
+    customSettingsChip.hidden = uiMode !== 'advanced' || !hasCustomSettings();
+}
+
+function resetAdvancedSettings() {
+    baseSize.value = DEFAULT_OCR_SETTINGS.baseSize;
+    imageSize.value = DEFAULT_OCR_SETTINGS.imageSize;
+    cropMode.checked = DEFAULT_OCR_SETTINGS.cropMode;
+    pdfPageRange.value = DEFAULT_OCR_SETTINGS.pdfPageRange;
+    validatePageRangeField();
+    updateCustomSettingsChip();
+    promptType.focus();
+}
+
+/**
+ * The settings for a run. Basic mode always sends the defaults (all pages);
+ * Advanced sends the visible controls. The page range is checked (and
+ * normalized, e.g. full-width digits) only when PDFs are involved.
+ */
+function collectOcrSettings({ includesPdf }) {
+    const type = promptType.value;
+    if (uiMode !== 'advanced') {
+        return {
+            promptType: type,
+            baseSize: Number(DEFAULT_OCR_SETTINGS.baseSize),
+            imageSize: Number(DEFAULT_OCR_SETTINGS.imageSize),
+            cropMode: DEFAULT_OCR_SETTINGS.cropMode,
+            pdfPageRange: ''
+        };
+    }
+    let pageRange = '';
+    if (includesPdf) {
+        const parsed = validatePageRangeField();
+        if (parsed.error) {
+            throw new InputError(`PDF Pages: ${parsed.error}`);
+        }
+        pageRange = parsed.value;
+    }
+    return {
+        promptType: type,
+        baseSize: parseInt(baseSize.value, 10),
+        imageSize: parseInt(imageSize.value, 10),
+        cropMode: cropMode.checked,
+        pdfPageRange: pageRange
+    };
+}
+
+function reportInputError(error) {
+    if (error instanceof InputError) {
+        showMessage(error.message, 'warning');
+        pdfPageRange.focus();
+        return true;
+    }
+    return false;
+}
+
+// ============= Retention =============
+
+function parseLimit(input, max) {
+    const text = String(input.value ?? '').trim();
+    if (!/^\d+$/.test(text) || Number(text) > max) {
+        return { error: `Enter a whole number from 0 (Unlimited) to ${max}.` };
+    }
+    return { value: Number(text) };
+}
+
+// The limits on screen, or {error}.
+function readRetentionInputs() {
+    const days = parseLimit(retentionOutputDays, 3650);
+    const runs = parseLimit(retentionMaxRuns, 1000);
+    retentionOutputDays.setAttribute('aria-invalid', days.error ? 'true' : 'false');
+    retentionMaxRuns.setAttribute('aria-invalid', runs.error ? 'true' : 'false');
+    if (days.error || runs.error) {
+        return { error: days.error || runs.error };
+    }
+    return { outputRetentionDays: days.value, maxQueueRuns: runs.value };
+}
+
+function renderRetentionHints() {
+    const days = parseLimit(retentionOutputDays, 3650);
+    const runs = parseLimit(retentionMaxRuns, 1000);
+    retentionOutputDaysHint.textContent = days.error ? days.error : (days.value === 0 ? '0 = Unlimited' : uiRetention.formatLimit(days.value, 'day'));
+    retentionMaxRunsHint.textContent = runs.error ? runs.error : (runs.value === 0 ? '0 = Unlimited' : uiRetention.formatLimit(runs.value, 'run'));
+    if (!days.error && !runs.error) {
+        retentionSummary.textContent = uiRetention.describeRetentionLimits({
+            outputRetentionDays: days.value,
+            maxQueueRuns: runs.value
+        });
+    }
+}
+
+function applyRetentionPolicy(policy) {
+    retentionPolicyState = policy || {};
+    retentionOutputDays.value = String(retentionPolicyState.outputRetentionDays ?? 0);
+    retentionMaxRuns.value = String(retentionPolicyState.maxQueueRuns ?? 0);
+    retentionCleanupStartup.checked = Boolean(retentionPolicyState.cleanupOnStartup);
+    renderRetentionHints();
 }
 
 async function initializeRetentionPolicy() {
     try {
         const result = await api.getRetentionPolicy();
         if (!result.success) {
+            retentionStatus.textContent = `Couldn't read the retention policy: ${uiErrors.describeError(result.error).summary}`;
             return;
         }
-        const policy = result.data || {};
-        retentionOutputDays.value = String(policy.outputRetentionDays ?? 30);
-        retentionMaxRuns.value = String(policy.maxQueueRuns ?? 40);
-        retentionCacheDays.value = String(policy.downloadCacheRetentionDays ?? 30);
-        retentionCleanupStartup.checked = Boolean(policy.cleanupOnStartup);
+        applyRetentionPolicy(result.data);
+        const notices = result.notices || {};
+        retentionOutputsDir = notices.outputsDir || '';
+        const lines = [];
+        if (notices.startupCleanupNeedsConfirmation) {
+            lines.push('Cleanup at startup is off until you turn it on again and confirm what it deletes. Your earlier limits are filled in below.');
+        }
+        if (notices.lastStartupCleanup && notices.lastStartupCleanup.removedQueueRuns > 0) {
+            lines.push(`At startup: ${uiRetention.describeCleanupReport(notices.lastStartupCleanup)}`);
+        }
+        retentionStatus.textContent = lines.join(' ');
+        // The retention panel is Advanced-only; these notices reach Basic mode too.
+        for (const notice of uiRetention.describeStartupNotices(notices)) {
+            showNotice(notice.tone, {
+                title: notice.title,
+                summary: notice.text,
+                actions: [{
+                    label: 'Review retention settings',
+                    run: (card) => {
+                        removeMessage(card);
+                        revealRetentionSettings();
+                    }
+                }]
+            });
+        }
     } catch (error) {
         console.error('Failed to load retention policy:', error);
     }
 }
 
-function collectRetentionPolicyInput() {
-    return {
-        outputRetentionDays: parseInt(retentionOutputDays.value, 10),
-        maxQueueRuns: parseInt(retentionMaxRuns.value, 10),
-        downloadCacheRetentionDays: parseInt(retentionCacheDays.value, 10),
-        cleanupOnStartup: retentionCleanupStartup.checked
-    };
+function revealRetentionSettings() {
+    applyUiMode('advanced');
+    retentionPanel.scrollIntoView({ block: 'nearest' });
+    retentionOutputDays.focus();
 }
 
-async function saveRetentionPolicy() {
-    retentionStatus.textContent = 'Saving...';
-    const result = await api.updateRetentionPolicy(collectRetentionPolicyInput());
-    if (result.success) {
-        retentionStatus.textContent = 'Policy saved';
-    } else {
-        retentionStatus.textContent = `Save failed: ${result.error}`;
-    }
+// One retention action at a time: a second click while a preview or a
+// confirmation is pending would otherwise replace (and cancel) its dialog.
+// The buttons stay enabled so keyboard focus can return to them.
+let retentionBusy = false;
+
+function setRetentionBusy(busy) {
+    retentionBusy = busy;
+    retentionPanel.setAttribute('aria-busy', String(busy));
 }
 
-async function runRetentionCleanup() {
-    retentionStatus.textContent = 'Running cleanup...';
-    const result = await api.applyRetentionCleanup();
-    if (!result.success) {
-        retentionStatus.textContent = `Cleanup failed: ${result.error}`;
+async function withRetentionLock(task) {
+    if (retentionBusy) {
         return;
     }
-
-    const report = result.data || {};
-    retentionStatus.textContent = `Removed ${report.removedQueueRuns || 0} queue runs, ${report.removedCacheFiles || 0} cache files`;
+    setRetentionBusy(true);
+    try {
+        await task();
+    } finally {
+        setRetentionBusy(false);
+    }
 }
+
+let retentionDialogResolve = null;
+
+function finishRetentionDialog(confirmed) {
+    const resolve = retentionDialogResolve;
+    retentionDialogResolve = null;
+    if (retentionDialog.open) {
+        retentionDialog.close();
+    }
+    if (resolve) {
+        resolve(confirmed);
+    }
+}
+
+retentionDialogConfirm.addEventListener('click', () => finishRetentionDialog(true));
+retentionDialogCancel.addEventListener('click', () => finishRetentionDialog(false));
+retentionDialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    finishRetentionDialog(false);
+});
+retentionDialog.addEventListener('close', () => {
+    // The close event of a dialog that confirmWithDialog replaced arrives after
+    // the new one opened; it must not cancel the new one.
+    if (retentionDialog.open) {
+        return;
+    }
+    finishRetentionDialog(false);
+    restoreFocusAfterDialog();
+});
+
+// A modal confirmation; resolves true only when the confirm button is pressed.
+// Cancel has the focus, so Enter or Escape never deletes anything.
+function confirmWithDialog({ title, intro, rows = [], total = '', note = '', confirmLabel = '', cancelLabel = 'Cancel' }) {
+    if (retentionDialogResolve) {
+        finishRetentionDialog(false);
+    }
+    retentionDialogTitle.textContent = title;
+    retentionDialogIntro.textContent = intro;
+    retentionDialogRows.replaceChildren(...rows.map((row) => {
+        const tr = document.createElement('tr');
+        tr.dataset.runId = row.id;
+        for (const value of [row.id, row.date, row.size, row.reason]) {
+            tr.appendChild(createElement('td', { text: value }));
+        }
+        return tr;
+    }));
+    retentionDialogList.hidden = rows.length === 0;
+    retentionDialogTotal.textContent = total;
+    retentionDialogTotal.hidden = !total;
+    retentionDialogNote.textContent = note;
+    retentionDialogNote.hidden = !note;
+    retentionDialogConfirm.textContent = confirmLabel;
+    retentionDialogConfirm.hidden = !confirmLabel;
+    retentionDialogCancel.textContent = cancelLabel;
+    return new Promise((resolve) => {
+        retentionDialogResolve = resolve;
+        openModal(retentionDialog);
+        retentionDialogCancel.focus();
+    });
+}
+
+async function previewCleanup(criteria) {
+    const preview = await api.previewRetentionCleanup(criteria);
+    if (!preview.success) {
+        throw new Error(preview.error || 'The cleanup preview failed.');
+    }
+    if (preview.data && preview.data.outputsDir) {
+        retentionOutputsDir = preview.data.outputsDir;
+    }
+    return preview.data;
+}
+
+// Asks before cleanup at startup is turned on for these limits.
+async function confirmStartupCleanup(criteria) {
+    const preview = await previewCleanup(criteria);
+    const text = uiRetention.describeStartupCleanup(criteria, retentionOutputsDir, preview);
+    if (!text.allowed) {
+        await confirmWithDialog({ title: text.heading, intro: text.body, cancelLabel: 'Close' });
+        return false;
+    }
+    return confirmWithDialog({
+        title: text.heading,
+        intro: text.body,
+        note: text.now,
+        confirmLabel: 'Turn on cleanup at startup'
+    });
+}
+
+function sameLimits(a, b) {
+    return Boolean(a && b)
+        && Number(a.outputRetentionDays) === Number(b.outputRetentionDays)
+        && Number(a.maxQueueRuns) === Number(b.maxQueueRuns);
+}
+
+async function savePolicyRequest(request) {
+    const result = await api.updateRetentionPolicy(request);
+    if (!result.success) {
+        retentionStatus.textContent = `Not saved: ${uiErrors.describeError(result.error).summary}`;
+        return false;
+    }
+    applyRetentionPolicy(result.data);
+    return true;
+}
+
+function onStartupCleanupToggle() {
+    if (retentionBusy) {
+        // Another retention action is pending: undo this click.
+        retentionCleanupStartup.checked = !retentionCleanupStartup.checked;
+        return Promise.resolve();
+    }
+    return withRetentionLock(toggleStartupCleanup);
+}
+
+async function toggleStartupCleanup() {
+    const criteria = readRetentionInputs();
+    if (criteria.error) {
+        retentionCleanupStartup.checked = Boolean(retentionPolicyState && retentionPolicyState.cleanupOnStartup);
+        retentionStatus.textContent = criteria.error;
+        return;
+    }
+    if (!retentionCleanupStartup.checked) {
+        if (await savePolicyRequest({ ...criteria, cleanupOnStartup: false })) {
+            retentionStatus.textContent = 'Cleanup at startup is off. Nothing is deleted when the app starts.';
+        }
+        return;
+    }
+    // Stays off until the user confirms what each launch would delete.
+    retentionCleanupStartup.checked = false;
+    try {
+        if (!(await confirmStartupCleanup(criteria))) {
+            retentionStatus.textContent = 'Cleanup at startup stays off.';
+            return;
+        }
+        if (await savePolicyRequest({ ...criteria, cleanupOnStartup: true, confirmStartupCleanup: true })) {
+            retentionStatus.textContent = `Cleanup at startup is on. ${uiRetention.describeRetentionLimits(criteria)}`;
+        }
+    } catch (error) {
+        retentionStatus.textContent = `Not saved: ${uiErrors.describeError(error).summary}`;
+    }
+}
+
+function saveRetentionPolicy() {
+    return withRetentionLock(saveRetentionPolicyNow);
+}
+
+async function saveRetentionPolicyNow() {
+    const criteria = readRetentionInputs();
+    if (criteria.error) {
+        retentionStatus.textContent = criteria.error;
+        return;
+    }
+    const request = { ...criteria, cleanupOnStartup: retentionCleanupStartup.checked };
+    try {
+        // New limits change what each launch deletes, so they are confirmed again.
+        if (request.cleanupOnStartup && !sameLimits(criteria, retentionPolicyState)) {
+            if (!(await confirmStartupCleanup(criteria))) {
+                retentionStatus.textContent = 'Nothing was saved.';
+                return;
+            }
+            request.confirmStartupCleanup = true;
+        }
+        retentionStatus.textContent = 'Saving…';
+        if (await savePolicyRequest(request)) {
+            retentionStatus.textContent = `Policy saved. ${uiRetention.describeRetentionLimits(criteria)}`;
+        }
+    } catch (error) {
+        retentionStatus.textContent = `Not saved: ${uiErrors.describeError(error).summary}`;
+    }
+}
+
+// Lists the runs the on-screen limits select and deletes exactly those, after confirmation.
+function runRetentionCleanup() {
+    return withRetentionLock(runRetentionCleanupNow);
+}
+
+async function runRetentionCleanupNow() {
+    const criteria = readRetentionInputs();
+    if (criteria.error) {
+        retentionStatus.textContent = criteria.error;
+        return;
+    }
+    retentionStatus.textContent = 'Listing the runs these limits select…';
+    try {
+        const preview = await previewCleanup(criteria);
+        const view = uiRetention.describePreview(preview);
+        if (view.empty) {
+            retentionStatus.textContent = view.intro;
+            await confirmWithDialog({ title: view.heading, intro: view.intro, cancelLabel: 'Close' });
+            return;
+        }
+        retentionStatus.textContent = 'Waiting for you to confirm the list…';
+        const confirmed = await confirmWithDialog({
+            title: view.heading,
+            intro: view.intro,
+            rows: view.rows,
+            total: view.total,
+            confirmLabel: view.confirmLabel
+        });
+        if (!confirmed) {
+            retentionStatus.textContent = 'Nothing was deleted.';
+            return;
+        }
+        retentionStatus.textContent = 'Deleting the listed runs…';
+        const result = await api.applyRetentionCleanup({
+            runIds: preview.runs.map((run) => run.id),
+            outputRetentionDays: preview.criteria.outputRetentionDays,
+            maxQueueRuns: preview.criteria.maxQueueRuns
+        });
+        if (!result.success) {
+            retentionStatus.textContent = `Cleanup failed: ${uiErrors.describeError(result.error).summary}`;
+            return;
+        }
+        retentionStatus.textContent = uiRetention.describeCleanupReport(result.data);
+    } catch (error) {
+        retentionStatus.textContent = `Cleanup failed: ${uiErrors.describeError(error).summary}`;
+    }
+}
+
+// ============= Preflight and diagnostics =============
 
 async function runPreflightCheck() {
     preflightSummary.textContent = 'Checking...';
@@ -577,7 +1407,7 @@ async function runPreflightCheck() {
     const result = await api.runPreflightCheck();
     if (!result.success) {
         preflightSummary.textContent = 'Failed';
-        preflightDetails.textContent = result.error || 'Preflight check failed';
+        preflightDetails.textContent = uiErrors.describeError(result.error || 'Preflight check failed').summary;
         return;
     }
 
@@ -597,386 +1427,314 @@ async function runPreflightCheck() {
     ].join('\n');
 }
 
-async function exportDiagnosticsBundle() {
-    diagnosticsBtn.disabled = true;
-    const original = diagnosticsBtn.textContent;
-    diagnosticsBtn.textContent = 'Exporting...';
+async function exportDiagnosticsBundle(button = diagnosticsBtn) {
+    button.disabled = true;
+    const original = button.textContent;
+    button.textContent = 'Exporting...';
     try {
         const result = await api.exportDiagnostics();
         if (result.success) {
-            diagnosticsBtn.textContent = 'Diagnostics Saved';
+            button.textContent = 'Diagnostics Saved';
             showMessage(`Diagnostics exported: ${result.filePath}`, 'success');
-        } else if (result.canceled) {
-            diagnosticsBtn.textContent = original;
-        } else {
-            diagnosticsBtn.textContent = original;
-            showMessage(`Diagnostics export failed: ${result.error}`, 'error');
+        } else if (!result.canceled) {
+            showError(result.error, { title: 'Diagnostics export failed' });
         }
     } catch (error) {
-        diagnosticsBtn.textContent = original;
-        showMessage(`Diagnostics export failed: ${error.message}`, 'error');
+        showError(error, { title: 'Diagnostics export failed' });
     } finally {
         setTimeout(() => {
-            diagnosticsBtn.textContent = original;
-            diagnosticsBtn.disabled = false;
+            button.textContent = original;
+            button.disabled = false;
         }, 1200);
     }
 }
 
-async function checkServerStatus() {
-    try {
-        const result = await api.checkServerStatus();
-
-        if (result.success) {
-            serverStatus.textContent = 'Connected';
-            serverStatus.className = 'status-value success';
-
-            const modelLoaded = result.data.model_loaded;
-            modelStatus.textContent = modelLoaded ? 'Loaded' : 'Not loaded';
-            modelStatus.className = `status-value ${modelLoaded ? 'success' : 'warning'}`;
-
-            const preferredDevice = String(result.data.preferred_device || result.data.device_state || 'cpu').toLowerCase();
-            const activeDevice = String(result.data.device_state || 'cpu').toLowerCase();
-            const runtimeBackend = String(result.data.runtime_backend || '').toLowerCase();
-            const effectiveDevice = modelLoaded ? activeDevice : preferredDevice;
-            const hasGpuReady = effectiveDevice === 'cuda' || effectiveDevice === 'mps' || runtimeBackend === 'mlx';
-
-            if (modelLoaded && activeDevice === 'cpu' && (preferredDevice === 'cuda' || preferredDevice === 'mps')) {
-                gpuStatus.textContent = 'CPU (fallback)';
-                gpuStatus.className = 'status-value warning';
-            } else if (effectiveDevice === 'cuda') {
-                gpuStatus.textContent = modelLoaded ? 'CUDA Active' : 'CUDA Ready';
-                gpuStatus.className = 'status-value success';
-            } else if (effectiveDevice === 'mps') {
-                gpuStatus.textContent = runtimeBackend === 'mlx'
-                    ? (modelLoaded ? 'Apple MLX Active' : 'Apple MLX Ready')
-                    : (modelLoaded ? 'Apple MPS Active' : 'Apple MPS Ready');
-                gpuStatus.className = 'status-value success';
-            } else {
-                gpuStatus.textContent = hasGpuReady ? 'Available' : 'CPU Only';
-                gpuStatus.className = `status-value ${hasGpuReady ? 'success' : 'warning'}`;
-            }
-
-            // Update load model button state (but don't change if currently processing)
-            if (!isProcessing) {
-                if (modelLoaded) {
-                    loadModelBtn.disabled = true;
-                    loadModelBtn.textContent = 'Model Loaded ✓';
-                    loadModelBtn.classList.add('btn-loaded');
-                } else {
-                    loadModelBtn.disabled = false;
-                    loadModelBtn.textContent = 'Load Model';
-                    loadModelBtn.classList.remove('btn-loaded');
-                }
-            }
-
-            // Update OCR button state - allow run with a selected input; model can auto-load on run.
-            if (!isProcessing) {
-                if (currentImagePath) {
-                    ocrBtn.disabled = false;
-                } else {
-                    ocrBtn.disabled = true;
-                }
-            }
-        } else {
-            serverStatus.textContent = 'Disconnected';
-            serverStatus.className = 'status-value error';
-            modelStatus.textContent = 'Unknown';
-            modelStatus.className = 'status-value';
-            gpuStatus.textContent = 'Unknown';
-            gpuStatus.className = 'status-value';
-
-            // Disable OCR if server disconnected
-            ocrBtn.disabled = true;
-        }
-    } catch (error) {
-        console.error('Status check error:', error);
-    }
-}
+// ============= Input =============
 
 async function selectImage() {
+    if (appState.ocrState !== 'idle') {
+        return;
+    }
     const result = await api.selectImage();
 
     if (result.success) {
-        loadImage(result.filePath);
+        await loadImage(result.filePath);
     }
 }
 
+function setPlaceholder(text) {
+    resultsContent.classList.remove('is-plain', 'is-document');
+    resultsContent.removeAttribute('lang');
+    resultsContent.replaceChildren(createElement('p', { className: 'placeholder-text', text, attrs: { dir: 'auto' } }));
+}
+
+function clearOverlay() {
+    ocrBoxesOverlay.replaceChildren();
+    ocrBoxesOverlay.removeAttribute('viewBox');
+    lastBoxCount = 0;
+}
+
+function clearStage() {
+    ocrPreviewImage.removeAttribute('src');
+    ocrPreviewImage.style.display = 'none';
+    clearOverlay();
+}
+
+// Forget the inspector's output: its actions disappear with it.
+function clearOutput() {
+    output = null;
+    updateResultActions();
+}
+
+function updateResultActions() {
+    const single = output && output.source === 'single' ? output : null;
+    const show = (button, visible) => {
+        button.style.display = visible ? 'inline-block' : 'none';
+    };
+    show(copyBtn, Boolean(single && single.resultText));
+    show(downloadZipBtn, Boolean(single && single.promptType === 'document' && single.resultText));
+    show(downloadSearchablePdfBtn, Boolean(single && single.isPdf && isPdfPath(single.inputPath)));
+    const advanced = uiMode === 'advanced';
+    show(viewTokensBtn, Boolean(single && single.rawTokens && advanced));
+    show(viewBoxesBtn, Boolean(single && single.rawTokens && advanced && !isPdfPath(single.inputPath)));
+}
+
 async function loadImage(filePath) {
+    if (appState.ocrState !== 'idle') {
+        showMessage('Wait for the current OCR run to finish before choosing another file.', 'warning');
+        return;
+    }
+    if (!filePath) {
+        return;
+    }
     currentImagePath = filePath;
     dropZone.classList.remove('is-drag-over');
     const isPdf = isPdfPath(filePath);
     const fileName = getBaseName(filePath);
 
     if (isPdf) {
-        imagePreview.src = '';
+        imagePreview.removeAttribute('src');
         imagePreview.style.display = 'none';
-        if (selectedFileLabel) {
-            selectedFileLabel.textContent = `PDF: ${fileName}`;
-            selectedFileLabel.style.display = 'block';
-        }
+        selectedFileLabel.textContent = `PDF: ${fileName}`;
     } else {
-        imagePreview.src = filePath;
-        imagePreview.style.display = 'block';
-        if (selectedFileLabel) {
-            selectedFileLabel.textContent = fileName;
-            selectedFileLabel.style.display = 'block';
+        const fileUrl = uiFormat.toFileUrl(filePath);
+        if (fileUrl) {
+            imagePreview.src = fileUrl;
+            imagePreview.style.display = 'block';
+        } else {
+            imagePreview.removeAttribute('src');
+            imagePreview.style.display = 'none';
         }
+        imagePreview.alt = `${fileName}. Activate to view full size.`;
+        selectedFileLabel.textContent = fileName;
     }
+    selectedFileLabel.title = filePath;
+    selectedFileLabel.style.display = 'block';
 
     dropZone.style.display = 'none';
     previewSection.style.display = 'block';
 
-    // Clear previous results
-    ocrPreviewImage.removeAttribute('src');
-    ocrPreviewImage.style.display = 'none';
-    resultsContent.innerHTML = '';
-    progressInline.style.display = 'none';
-    copyBtn.style.display = 'none';
-    downloadZipBtn.style.display = 'none';
-    downloadSearchablePdfBtn.style.display = 'none';
-    viewBoxesBtn.style.display = 'none';
-    viewTokensBtn.style.display = 'none';
-    currentOcrPageLabels = null;
-    currentOcrIsPdf = false;
+    // A new input invalidates the previous single result; a running queue keeps its view.
+    if (!appState.queueRunInFlight) {
+        clearOutput();
+        clearStage();
+        setPlaceholder('Run OCR to read this file.');
+    }
 
-    // Clear overlay boxes
-    ocrBoxesOverlay.innerHTML = '';
-    ocrBoxesOverlay.removeAttribute('viewBox');
-    lastBoxCount = 0;
-
-    // Check server status to update OCR button state
-    await checkServerStatus();
+    renderControls();
+    await refreshStatus();
 }
 
 function clearImage() {
+    if (appState.ocrState !== 'idle') {
+        return;
+    }
     currentImagePath = null;
     dropZone.classList.remove('is-drag-over');
-    currentResultText = null;
-    currentRawTokens = null;
-    currentPromptType = null;
-    currentOcrPageLabels = null;
-    currentOcrIsPdf = false;
-    imagePreview.src = '';
+    imagePreview.removeAttribute('src');
     imagePreview.style.display = 'block';
-    if (selectedFileLabel) {
-        selectedFileLabel.textContent = '';
-        selectedFileLabel.style.display = 'none';
-    }
+    selectedFileLabel.textContent = '';
+    selectedFileLabel.removeAttribute('title');
+    selectedFileLabel.style.display = 'none';
 
     dropZone.style.display = 'block';
     previewSection.style.display = 'none';
-    ocrBtn.disabled = true;
-    viewBoxesBtn.style.display = 'none';
-    viewTokensBtn.style.display = 'none';
 
-    // Clear results and progress
-    ocrPreviewImage.removeAttribute('src');
-    ocrPreviewImage.style.display = 'none';
-    resultsContent.innerHTML = '';
-    progressInline.style.display = 'none';
-    copyBtn.style.display = 'none';
-    downloadZipBtn.style.display = 'none';
-    downloadSearchablePdfBtn.style.display = 'none';
-
-    // Clear overlay boxes
-    ocrBoxesOverlay.innerHTML = '';
-    ocrBoxesOverlay.removeAttribute('viewBox');
-    lastBoxCount = 0;
+    if (!appState.queueRunInFlight) {
+        clearOutput();
+        clearStage();
+        setPlaceholder('OCR results will appear here.');
+        hideProgress();
+    }
+    renderControls();
 }
 
-function openLightbox(imageSrc) {
+// ============= Lightbox =============
+
+let focusBeforeDialog = null;
+
+function openModal(dialog) {
+    if (dialog.open) {
+        return;
+    }
+    focusBeforeDialog = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialog.showModal();
+}
+
+function restoreFocusAfterDialog() {
+    const target = focusBeforeDialog;
+    focusBeforeDialog = null;
+    if (target && target.isConnected && !lightbox.open && !retentionDialog.open) {
+        target.focus();
+    }
+}
+
+function openLightbox(imageSrc, altText = 'Full size image') {
     lightboxImage.src = imageSrc;
-    lightboxImage.style.display = 'block';
-    lightboxText.style.display = 'none';
-    lightbox.style.display = 'block';
+    lightboxImage.alt = altText;
+    lightboxImage.hidden = false;
+    lightboxText.hidden = true;
+    lightboxText.textContent = '';
+    openModal(lightbox);
+    lightboxClose.focus();
 }
 
 function openLightboxWithText(text) {
     lightboxText.textContent = text;
-    lightboxText.style.display = 'block';
-    lightboxImage.style.display = 'none';
-    lightbox.style.display = 'block';
+    const lang = uiFormat.detectCjkLanguage(text);
+    if (lang) {
+        lightboxText.setAttribute('lang', lang);
+    } else {
+        lightboxText.removeAttribute('lang');
+    }
+    lightboxText.hidden = false;
+    lightboxImage.hidden = true;
+    lightboxImage.removeAttribute('src');
+    openModal(lightbox);
+    lightboxText.focus();
 }
 
 function closeLightbox() {
-    lightbox.style.display = 'none';
-}
-
-function viewOriginalImage() {
-    if (currentImagePath) {
-        if (isPdfPath(currentImagePath)) {
-            showMessage('Original preview is not available for PDF files', 'warning');
-            return;
-        }
-        openLightbox(currentImagePath);
+    if (lightbox.open) {
+        lightbox.close();
     }
 }
 
-async function viewBoxesImage() {
-    if (!currentImagePath) return;
+function viewOriginalImage() {
+    if (!currentImagePath) {
+        return;
+    }
     if (isPdfPath(currentImagePath)) {
+        showMessage('Original preview is not available for PDF files', 'warning');
+        return;
+    }
+    const fileUrl = uiFormat.toFileUrl(currentImagePath);
+    if (fileUrl) {
+        openLightbox(fileUrl, getBaseName(currentImagePath));
+    }
+}
+
+function loadImageElement(url) {
+    return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error('The image could not be loaded.'));
+        img.src = url;
+    });
+}
+
+function hexToRgba(hex, alpha) {
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function boxLabelText(box) {
+    return box.isType ? box.type : uiFormat.truncateGraphemes(box.content, 30);
+}
+
+async function viewBoxesImage() {
+    const run = output && output.source === 'single' ? output : null;
+    if (!run || !run.inputPath) return;
+    if (isPdfPath(run.inputPath)) {
         showMessage('Boxes image view is only available for image files', 'warning');
         return;
     }
 
-    // Create a canvas to render the image with boxes
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-
-    // Load the original image
-    const img = new Image();
-    img.src = currentImagePath;
-
-    await new Promise((resolve, reject) => {
-        img.onload = resolve;
-        img.onerror = reject;
-    });
-
-    // Set canvas size to match image
-    canvas.width = img.width;
-    canvas.height = img.height;
-
-    // Draw the original image
-    ctx.drawImage(img, 0, 0);
-
-    // Parse boxes from current raw tokens
-    if (currentRawTokens) {
-        const boxes = parseBoxesFromTokens(currentRawTokens, true); // OCR is complete when viewing boxes
-
-        // Helper to convert hex to rgba
-        const hexToRgba = (hex, alpha) => {
-            const r = parseInt(hex.slice(1, 3), 16);
-            const g = parseInt(hex.slice(3, 5), 16);
-            const b = parseInt(hex.slice(5, 7), 16);
-            return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-        };
-
-        // Draw each box
-        boxes.forEach((box) => {
-            const x1 = (box.x1 / DEEPSEEK_COORD_MAX) * img.width;
-            const y1 = (box.y1 / DEEPSEEK_COORD_MAX) * img.height;
-            const x2 = (box.x2 / DEEPSEEK_COORD_MAX) * img.width;
-            const y2 = (box.y2 / DEEPSEEK_COORD_MAX) * img.height;
-
-            const color = TYPE_COLORS[box.type] || '#FF1493';
-            const isUnknownType = !TYPE_COLORS[box.type];
-
-            // Draw semi-transparent fill
-            ctx.fillStyle = isUnknownType ? 'rgba(0, 255, 0, 0.3)' : hexToRgba(color, 0.1);
-            ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-
-            // Draw border
-            ctx.strokeStyle = color;
-            ctx.lineWidth = isUnknownType ? 3 : 2;
-            ctx.globalAlpha = 0.9;
-            ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-            ctx.globalAlpha = 1.0;
-
-            // Draw label
-            const labelPadding = 4;
-            const labelHeight = 18;
-            const displayText = box.isType ? box.type : (box.content.length > 30 ? box.content.substring(0, 30) + '...' : box.content);
-            ctx.font = isUnknownType ? 'bold 12px system-ui' : '500 12px system-ui';
-            const labelWidth = ctx.measureText(displayText).width + labelPadding * 2;
-            const labelY = Math.max(0, y1 - labelHeight);
-
-            // Label background
-            ctx.fillStyle = color;
-            ctx.globalAlpha = 0.95;
-            ctx.fillRect(x1, labelY, labelWidth, labelHeight);
-            ctx.globalAlpha = 1.0;
-
-            // Label text
-            ctx.fillStyle = isUnknownType ? '#00FF00' : 'white';
-            ctx.fillText(displayText, x1 + labelPadding, labelY + 13);
+    let img;
+    try {
+        img = await loadImageElement(uiFormat.toFileUrl(run.inputPath));
+    } catch (error) {
+        showError(`Couldn't open ${getBaseName(run.inputPath)} to draw the boxes. It may have been moved, renamed or deleted.`, {
+            title: 'View Boxes Image'
         });
+        return;
     }
 
-    // Convert canvas to image and show in lightbox
-    const imageUrl = canvas.toDataURL('image/png');
-    openLightbox(imageUrl);
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    canvas.width = img.naturalWidth || img.width;
+    canvas.height = img.naturalHeight || img.height;
+    ctx.drawImage(img, 0, 0);
+
+    const boxes = run.rawTokens
+        ? uiGrounding.parseGroundingBoxes(run.rawTokens, { promptType: run.promptType, isOcrComplete: true })
+        : [];
+    boxes.forEach((box) => {
+        const x1 = (box.x1 / DEEPSEEK_COORD_MAX) * canvas.width;
+        const y1 = (box.y1 / DEEPSEEK_COORD_MAX) * canvas.height;
+        const x2 = (box.x2 / DEEPSEEK_COORD_MAX) * canvas.width;
+        const y2 = (box.y2 / DEEPSEEK_COORD_MAX) * canvas.height;
+
+        const color = TYPE_COLORS[box.type] || '#FF1493';
+        const isUnknownType = !TYPE_COLORS[box.type];
+
+        ctx.fillStyle = isUnknownType ? 'rgba(0, 255, 0, 0.3)' : hexToRgba(color, 0.1);
+        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isUnknownType ? 3 : 2;
+        ctx.globalAlpha = 0.9;
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+        ctx.globalAlpha = 1.0;
+
+        const displayText = boxLabelText(box);
+        ctx.font = LABEL_FONT;
+        const labelWidth = ctx.measureText(displayText).width + LABEL_PADDING * 2;
+        const labelY = Math.max(0, y1 - LABEL_HEIGHT);
+
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.95;
+        ctx.fillRect(x1, labelY, labelWidth, LABEL_HEIGHT);
+        ctx.globalAlpha = 1.0;
+
+        ctx.fillStyle = isUnknownType ? '#00FF00' : 'white';
+        ctx.fillText(displayText, x1 + LABEL_PADDING, labelY + 13);
+    });
+
+    openLightbox(canvas.toDataURL('image/png'), `${getBaseName(run.inputPath)} with detected boxes`);
 }
 
 function viewRawTokens() {
-    if (currentRawTokens) {
-        openLightboxWithText(currentRawTokens);
+    if (output && output.rawTokens) {
+        openLightboxWithText(output.rawTokens);
     }
 }
 
-function parseBoxesFromTokens(tokenText, isOcrComplete = false) {
-    // Extract all bounding boxes from token format: <|ref|>CONTENT<|/ref|><|det|>[[x1, y1, x2, y2]]<|/det|>
-    const boxes = [];
-    const refDetRegex = /<\|ref\|>([^<]+)<\|\/ref\|><\|det\|>\[\[([^\]]+)\]\]<\|\/det\|>/g;
-    let match;
-    const matches = [];
+// ============= Overlay =============
 
-    // First, collect all matches with their positions
-    while ((match = refDetRegex.exec(tokenText)) !== null) {
-        matches.push({
-            content: match[1].trim(),
-            coords: match[2],
-            matchStart: match.index,
-            matchEnd: match.index + match[0].length
-        });
+let measureCanvasContext = null;
+
+function measureLabelWidth(text) {
+    if (!measureCanvasContext) {
+        measureCanvasContext = document.createElement('canvas').getContext('2d');
     }
-
-    // Now process each match and determine if it's complete
-    for (let i = 0; i < matches.length; i++) {
-        try {
-            const matchData = matches[i];
-            const content = matchData.content;
-
-            // Parse the coordinate string "x1,\ny1,\nx2,\ny2" or "x1, y1, x2, y2"
-            const coords = matchData.coords.split(',').map(s => parseFloat(s.trim())).filter(n => !isNaN(n));
-            if (coords.length === 4) {
-                // Determine if this is a type label or actual text content
-                const isType = KNOWN_TYPES.includes(content);
-
-                // Extract the actual text content that comes after this box (for Document mode)
-                let textContent = '';
-                let isComplete = false;
-
-                if (i < matches.length - 1) {
-                    // Not the last box - extract content between this box and the next
-                    textContent = tokenText.substring(matchData.matchEnd, matches[i + 1].matchStart).trim();
-                    isComplete = textContent.length > 0;
-                } else {
-                    // Last box - extract everything after it
-                    textContent = tokenText.substring(matchData.matchEnd).trim();
-                    isComplete = isOcrComplete && textContent.length > 0;
-                }
-
-                boxes.push({
-                    content: content,
-                    textContent: textContent,  // The actual text to copy in Document mode
-                    isType: isType,
-                    type: isType ? content : 'text',  // Use 'text' as default type for OCR content
-                    x1: coords[0],
-                    y1: coords[1],
-                    x2: coords[2],
-                    y2: coords[3],
-                    isComplete: isComplete  // Add completion status for Document mode
-                });
-            }
-        } catch (e) {
-            console.error('Error parsing box coordinates:', e);
-        }
-    }
-
-    return boxes;
+    measureCanvasContext.font = LABEL_FONT;
+    return measureCanvasContext.measureText(text).width;
 }
 
-function extractTextFromTokens(tokenText) {
-    // Extract just the text content (non-type labels) from tokens
-    const boxes = parseBoxesFromTokens(tokenText);
-    const textPieces = boxes
-        .filter(box => !box.isType)  // Only non-type content
-        .map(box => box.content);
-    return textPieces.join('\n');  // Join with newlines for readability
-}
-
-function renderBoxes(boxes, imageWidth, imageHeight, promptType) {
+function renderBoxes(boxes, imageWidth, imageHeight, runPromptType) {
     if (!imageWidth || !imageHeight || boxes.length === 0) {
         return;
     }
@@ -988,7 +1746,7 @@ function renderBoxes(boxes, imageWidth, imageHeight, promptType) {
     }
 
     // OCR Text and Document modes have interactive boxes
-    const isInteractive = promptType === 'ocr' || promptType === 'document';
+    const isInteractive = runPromptType === 'ocr' || runPromptType === 'document';
 
     // Only add new boxes that haven't been rendered yet
     const newBoxes = boxes.slice(lastBoxCount);
@@ -1001,82 +1759,71 @@ function renderBoxes(boxes, imageWidth, imageHeight, promptType) {
         const scaledY2 = (box.y2 / DEEPSEEK_COORD_MAX) * imageHeight;
 
         // Get color for this box type - use bright pink/green if unknown
-        const color = TYPE_COLORS[box.type] || '#FF1493';  // Hot pink for unknown types
+        const color = TYPE_COLORS[box.type] || '#FF1493';
         const isUnknownType = !TYPE_COLORS[box.type];
 
-        // Create group for box and label
         const group = document.createElementNS('http://www.w3.org/2000/svg', 'g');
         group.setAttribute('class', 'ocr-box-group');
-        group.style.cursor = box.isType ? 'default' : 'pointer';
 
-        // Create semi-transparent fill rectangle
         const fillRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
         fillRect.setAttribute('x', scaledX1);
         fillRect.setAttribute('y', scaledY1);
-        fillRect.setAttribute('width', scaledX2 - scaledX1);
-        fillRect.setAttribute('height', scaledY2 - scaledY1);
-        fillRect.setAttribute('fill', isUnknownType ? '#00FF00' : color);  // Lime green for unknown
+        fillRect.setAttribute('width', Math.max(0, scaledX2 - scaledX1));
+        fillRect.setAttribute('height', Math.max(0, scaledY2 - scaledY1));
+        fillRect.setAttribute('fill', isUnknownType ? '#00FF00' : color);
         fillRect.setAttribute('opacity', isUnknownType ? '0.3' : '0.1');
         fillRect.setAttribute('class', 'ocr-box-fill');
 
-        // Create border rectangle
         const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
         rect.setAttribute('x', scaledX1);
         rect.setAttribute('y', scaledY1);
-        rect.setAttribute('width', scaledX2 - scaledX1);
-        rect.setAttribute('height', scaledY2 - scaledY1);
+        rect.setAttribute('width', Math.max(0, scaledX2 - scaledX1));
+        rect.setAttribute('height', Math.max(0, scaledY2 - scaledY1));
         rect.setAttribute('fill', 'none');
-        rect.setAttribute('stroke', color);  // Hot pink border for unknown
+        rect.setAttribute('stroke', color);
         rect.setAttribute('stroke-width', isUnknownType ? '3' : '2');
         rect.setAttribute('opacity', '0.9');
         rect.setAttribute('class', 'ocr-box-border');
 
-        // Create label background
-        const labelBg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        const labelPadding = 4;
-        const labelHeight = 18;
-        const displayText = box.isType ? box.type : (box.content.length > 30 ? box.content.substring(0, 30) + '...' : box.content);
-        const labelWidth = displayText.length * 7 + labelPadding * 2;
+        const displayText = boxLabelText(box);
+        const labelY = Math.max(0, scaledY1 - LABEL_HEIGHT);
 
+        const labelBg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
         labelBg.setAttribute('x', scaledX1);
-        labelBg.setAttribute('y', Math.max(0, scaledY1 - labelHeight));
-        labelBg.setAttribute('width', labelWidth);
-        labelBg.setAttribute('height', labelHeight);
-        labelBg.setAttribute('fill', color);  // Hot pink background for unknown types
+        labelBg.setAttribute('y', labelY);
+        labelBg.setAttribute('height', LABEL_HEIGHT);
+        labelBg.setAttribute('fill', color);
         labelBg.setAttribute('opacity', '0.95');
         labelBg.setAttribute('class', 'ocr-box-label-bg');
 
-        // Create label text
         const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        label.setAttribute('x', scaledX1 + labelPadding);
-        label.setAttribute('y', Math.max(0, scaledY1 - labelHeight) + 13);
-        label.setAttribute('fill', isUnknownType ? '#00FF00' : 'white');  // Lime green text for unknown
+        label.setAttribute('x', scaledX1 + LABEL_PADDING);
+        label.setAttribute('y', labelY + 13);
+        label.setAttribute('fill', isUnknownType ? '#00FF00' : 'white');
         label.setAttribute('font-size', '12');
-        label.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
+        label.setAttribute('font-family', 'system-ui, -apple-system, "Segoe UI", sans-serif');
         label.setAttribute('font-weight', isUnknownType ? '700' : '500');
         label.setAttribute('class', 'ocr-box-label-text');
+        const labelLang = uiFormat.detectCjkLanguage(displayText);
+        if (labelLang) {
+            label.setAttribute('lang', labelLang);
+        }
         label.textContent = displayText;
 
-        // Add hover and click interactions
-        // OCR mode: text content boxes (not type labels) are clickable
-        // Document mode: type label boxes with complete text content are clickable
+        // OCR mode: text boxes copy their text; Document mode: type boxes copy the following text.
         let isClickable = false;
-        let copyText = '';
+        let copyContent = '';
 
-        if (promptType === 'ocr') {
-            // OCR mode: clickable if not a type label
+        if (runPromptType === 'ocr') {
             isClickable = !box.isType && isInteractive;
-            copyText = box.content;
-        } else if (promptType === 'document') {
-            // Document mode: clickable if it's a type label with complete text content
-            isClickable = box.isType && box.isComplete && box.textContent && isInteractive;
-            copyText = box.textContent;
+            copyContent = box.content;
+        } else if (runPromptType === 'document') {
+            isClickable = Boolean(box.isType && box.isComplete && box.textContent && isInteractive);
+            copyContent = box.textContent;
         }
 
         if (isClickable) {
-            // Enable pointer events
-            group.style.pointerEvents = 'all';
-            group.style.cursor = 'pointer';
+            group.classList.add('is-clickable');
 
             group.addEventListener('mouseenter', (e) => {
                 fillRect.setAttribute('opacity', '0.3');
@@ -1095,13 +1842,11 @@ function renderBoxes(boxes, imageWidth, imageHeight, promptType) {
             group.addEventListener('click', async (e) => {
                 e.stopPropagation();
                 try {
-                    await navigator.clipboard.writeText(copyText);
-                    // Visual feedback - flash the label
+                    await navigator.clipboard.writeText(copyContent);
                     const originalBg = labelBg.getAttribute('fill');
                     const originalText = label.textContent;
-                    labelBg.setAttribute('fill', '#10B981');  // Green
+                    labelBg.setAttribute('fill', '#10B981');
                     label.textContent = '✓ Copied!';
-                    console.log('Copied text:', copyText);
                     setTimeout(() => {
                         labelBg.setAttribute('fill', originalBg);
                         label.textContent = originalText;
@@ -1111,146 +1856,200 @@ function renderBoxes(boxes, imageWidth, imageHeight, promptType) {
                 }
             });
 
-            // Add title for tooltip
             const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-            const previewText = copyText.length > 50 ? copyText.substring(0, 50) + '...' : copyText;
-            title.textContent = `Click to copy: ${previewText}`;
+            title.textContent = `Click to copy: ${uiFormat.truncateGraphemes(copyContent, 50)}`;
             group.appendChild(title);
-        } else if (box.isType && promptType === 'document' && !box.isComplete) {
-            // Document mode incomplete boxes - show as non-clickable but with visual feedback
-            group.style.pointerEvents = 'none';
-            group.style.cursor = 'default';
-            group.style.opacity = '0.6';  // Dimmed to show it's not ready yet
-        } else {
-            // Non-interactive boxes
-            group.style.pointerEvents = 'none';
+        } else if (box.isType && runPromptType === 'document' && !box.isComplete) {
+            group.classList.add('is-pending');
         }
-
-        // Add animation for new boxes
-        group.style.animation = 'fadeIn 0.3s ease-in';
 
         group.appendChild(fillRect);
         group.appendChild(rect);
         group.appendChild(labelBg);
         group.appendChild(label);
-
         ocrBoxesOverlay.appendChild(group);
+
+        // Size the label background from the rendered text (CJK and emoji are wide).
+        let textWidth = 0;
+        try {
+            textWidth = label.getComputedTextLength();
+        } catch (error) {
+            textWidth = 0;
+        }
+        textWidth = Math.max(textWidth, measureLabelWidth(displayText));
+        labelBg.setAttribute('width', Math.ceil(textWidth + LABEL_PADDING * 2));
     });
 
-    // Update the count of rendered boxes
     lastBoxCount = boxes.length;
 }
 
-async function loadModel() {
-    if (isProcessing) return;
-
-    try {
-        isProcessing = true;
-        loadModelBtn.disabled = true;
-        loadModelBtn.textContent = 'Loading Model...';
-
-        // Show inline progress indicator
-        progressInline.style.display = 'flex';
-        progressStatus.textContent = 'Loading model...';
-
-        // Trigger model loading
-        const result = await api.loadModel();
-        if (!result.success) {
-            progressInline.style.display = 'none';
-            showMessage(`Failed to load model: ${result.error}`, 'error');
-            await checkServerStatus();
-            return;
-        }
-
-        // Wait for completion with a single polling loop (reduces duplicate requests).
-        const finalProgress = await waitForModelLoadCompletion();
-
-        // Hide progress indicator
-        progressInline.style.display = 'none';
-
-        if (finalProgress.status === 'loaded') {
-            showMessage('Model loaded successfully!', 'success');
-        } else if (finalProgress.status === 'error') {
-            showMessage(`Model loading failed: ${finalProgress.message || 'Unknown error'}`, 'error');
-        } else if (finalProgress.status === 'timeout') {
-            showMessage('Model loading is taking longer than expected. Check logs and try again.', 'warning');
+function waitForPreviewImage(src, timeoutMs) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const finalize = () => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            const width = ocrPreviewImage.naturalWidth;
+            const height = ocrPreviewImage.naturalHeight;
+            if (width > 0 && height > 0) {
+                ocrPreviewImage.style.display = 'block';
+            }
+            resolve({ width, height });
+        };
+        ocrPreviewImage.style.display = 'none';
+        ocrPreviewImage.onload = finalize;
+        ocrPreviewImage.onerror = finalize;
+        if (src) {
+            ocrPreviewImage.src = src;
         } else {
-            showMessage('Model loading state is unknown. Please check server status.', 'warning');
+            ocrPreviewImage.removeAttribute('src');
+            finalize();
         }
-        await checkServerStatus();
-    } catch (error) {
-        progressInline.style.display = 'none';
-        showMessage(`Error: ${error.message}`, 'error');
-        await checkServerStatus(); // Update button state even on error
-    } finally {
-        isProcessing = false;
-        // Don't reset button state here - let checkServerStatus() handle it
+        setTimeout(finalize, timeoutMs);
+    });
+}
+
+// ============= Results =============
+
+function setResultLanguage(element, text) {
+    const lang = uiFormat.detectCjkLanguage(text);
+    if (lang) {
+        element.setAttribute('lang', lang);
+    } else {
+        element.removeAttribute('lang');
     }
 }
 
-async function performOCR() {
-    if (!currentImagePath || isProcessing) return;
+// Plain text in the results panel; each line takes the direction of its own text.
+function renderPlainText(text) {
+    resultsContent.classList.remove('is-document');
+    resultsContent.classList.add('is-plain');
+    resultsContent.textContent = text;
+    setResultLanguage(resultsContent, text);
+}
 
+function renderDocument(markdownText) {
+    resultsContent.classList.remove('is-plain');
+    resultsContent.classList.add('is-document');
+    renderMarkdownInto(resultsContent, markdownText);
+    setResultLanguage(resultsContent, markdownText);
+}
+
+// What the text panel shows while a run streams tokens.
+function renderLiveText(tokenText, runPromptType) {
+    if (runPromptType === 'ocr') {
+        const lines = uiGrounding.extractGroundingText(tokenText);
+        if (lines) {
+            renderPlainText(lines);
+        }
+    } else {
+        renderPlainText(tokenText);
+    }
+}
+
+function textOf(value) {
+    if (typeof value === 'string') {
+        return value;
+    }
+    if (value === null || value === undefined) {
+        return '';
+    }
+    return typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
+}
+
+function showSingleResult(data, run) {
+    const runPromptType = data.prompt_type || run.promptType;
+    const rawTokens = typeof data.raw_tokens === 'string' && data.raw_tokens ? data.raw_tokens : null;
+    let resultText;
+    if (runPromptType === 'document') {
+        resultText = textOf(data.result);
+        renderDocument(resultText);
+    } else if (runPromptType === 'ocr') {
+        // The backend's normalized text is complete; raw tokens feed the overlay,
+        // and the text only when the result is blank (torch before F33).
+        resultText = uiGrounding.selectOcrText(textOf(data.result), rawTokens);
+        renderPlainText(resultText);
+    } else {
+        resultText = rawTokens || textOf(data.result);
+        renderPlainText(resultText);
+    }
+    output = {
+        source: 'single',
+        runId: run.runId,
+        inputPath: run.inputPath,
+        promptType: runPromptType,
+        resultText,
+        rawTokens,
+        isPdf: Boolean(data.is_pdf),
+        pageLabels: Array.isArray(data.page_labels) ? data.page_labels : null
+    };
+    updateResultActions();
+}
+
+function showRunError(error) {
+    clearOverlay();
+    clearOutput();
+    const described = showError(error, { title: 'OCR failed' });
+    const box = createElement('div', { className: 'result-error', attrs: { role: 'note' } });
+    box.appendChild(createElement('p', { className: 'result-error-title', text: 'OCR failed' }));
+    box.appendChild(createElement('p', { text: described.summary, attrs: { dir: 'auto' } }));
+    resultsContent.classList.remove('is-plain', 'is-document');
+    resultsContent.replaceChildren(box);
+}
+
+async function performOCR() {
+    if (!currentImagePath || appState.ocrState !== 'idle' || appState.queueRunInFlight) return;
+
+    const inputPath = currentImagePath;
+    const isCurrentPdf = isPdfPath(inputPath);
+    let settings;
+    try {
+        settings = collectOcrSettings({ includesPdf: isCurrentPdf });
+    } catch (error) {
+        if (!reportInputError(error)) {
+            showError(error);
+        }
+        return;
+    }
+
+    runCounter += 1;
+    const run = { runId: runCounter, inputPath, promptType: settings.promptType };
     let tokenPollInterval = null;
     let imageNaturalWidth = 0;
     let imageNaturalHeight = 0;
 
     try {
-        isProcessing = true;
-        ocrBtn.disabled = true;
-        ocrBtnText.textContent = 'Preparing...';
+        clearOutput();
+        setOcrState('preparing');
+        showProgress('Preparing OCR…');
 
-        // Store current prompt type
-        currentPromptType = promptType.value;
+        await ensureModelLoaded(() => {
+            setOcrState('waiting-model');
+            showProgress('Waiting for the model to load…');
+        });
 
-        // Show progress in header
-        progressInline.style.display = 'flex';
-        progressStatus.textContent = 'Preparing OCR...';
-
-        // Auto-load model when needed before OCR request starts.
-        await ensureModelLoadedForRun();
-
-        ocrBtnText.textContent = 'Processing...';
-        progressStatus.textContent = 'Starting OCR...';
+        setOcrState('processing');
+        showProgress('Starting OCR…');
         const ocrStartedAt = Date.now();
 
-        // Clear panels
-        resultsContent.innerHTML = '';
-        copyBtn.style.display = 'none';
+        setPlaceholder(`Reading ${getBaseName(inputPath)}…`);
+        clearStage();
 
-        // Reset box tracking
-        lastBoxCount = 0;
-        ocrBoxesOverlay.innerHTML = '';
-        ocrBoxesOverlay.removeAttribute('viewBox');
-
-        // Load image into preview and get dimensions
-        const isCurrentPdf = isPdfPath(currentImagePath);
-        ocrPreviewImage.style.display = 'none';
         if (!isCurrentPdf) {
-            await new Promise((resolve) => {
-                let settled = false;
-                const finalize = () => {
-                    imageNaturalWidth = ocrPreviewImage.naturalWidth;
-                    imageNaturalHeight = ocrPreviewImage.naturalHeight;
-                    console.log(`Image dimensions: ${imageNaturalWidth}×${imageNaturalHeight}`);
-                    if (imageNaturalWidth > 0 && imageNaturalHeight > 0) {
-                        ocrPreviewImage.style.display = 'block';
-                    }
-                    if (!settled) {
-                        settled = true;
-                        resolve();
-                    }
-                };
-                ocrPreviewImage.onload = finalize;
-                ocrPreviewImage.onerror = finalize;
-                ocrPreviewImage.src = currentImagePath;
-                setTimeout(finalize, 2000);
-            });
+            const size = await waitForPreviewImage(uiFormat.toFileUrl(inputPath), 2000);
+            imageNaturalWidth = size.width;
+            imageNaturalHeight = size.height;
         }
         let lastPdfPageUrl = null;
+        let pollBusy = false;
 
-        // Poll for token count and raw token stream updates
         tokenPollInterval = setInterval(async () => {
+            if (pollBusy) {
+                return;
+            }
+            pollBusy = true;
             try {
                 const data = await fetchProgress();
 
@@ -1274,656 +2073,452 @@ async function performOCR() {
                         progressStatus.textContent = `Processing OCR... (${elapsedSeconds}s)`;
                     }
 
-                    // For PDFs, load the current rendered page image into the preview stage
-                    if (isCurrentPdf && data.current_page_image) {
-                        const pageImageUrl = `ocr-backend://local/current_page_image?t=${Date.now()}`;
-                        if (lastPdfPageUrl !== data.current_page_image) {
-                            lastPdfPageUrl = data.current_page_image;
-                            // New page - reset boxes and load the page image
-                            ocrBoxesOverlay.innerHTML = '';
-                            ocrBoxesOverlay.removeAttribute('viewBox');
-                            lastBoxCount = 0;
-                            ocrPreviewImage.style.display = 'none';
-                            await new Promise((resolve) => {
-                                let settled = false;
-                                const finalize = () => {
-                                    imageNaturalWidth = ocrPreviewImage.naturalWidth;
-                                    imageNaturalHeight = ocrPreviewImage.naturalHeight;
-                                    if (imageNaturalWidth > 0 && imageNaturalHeight > 0) {
-                                        ocrPreviewImage.style.display = 'block';
-                                    }
-                                    if (!settled) { settled = true; resolve(); }
-                                };
-                                ocrPreviewImage.onload = finalize;
-                                ocrPreviewImage.onerror = finalize;
-                                ocrPreviewImage.src = pageImageUrl;
-                                setTimeout(finalize, 2000);
-                            });
-                        }
+                    // For PDFs, show the page being read (served by the backend).
+                    if (isCurrentPdf && data.current_page_image && lastPdfPageUrl !== data.current_page_image) {
+                        lastPdfPageUrl = data.current_page_image;
+                        clearOverlay();
+                        const size = await waitForPreviewImage(`ocr-backend://local/current_page_image?t=${Date.now()}`, 2000);
+                        imageNaturalWidth = size.width;
+                        imageNaturalHeight = size.height;
                     }
 
-                    // Parse and render boxes from raw token stream
                     if (data.raw_token_stream) {
-                        const boxes = parseBoxesFromTokens(data.raw_token_stream, false); // Still streaming, not complete
-                        renderBoxes(boxes, imageNaturalWidth, imageNaturalHeight, currentPromptType);
-
-                        // Update text panel in real-time
-                        if (currentPromptType === 'ocr') {
-                            // OCR mode: show extracted text
-                            const extractedText = extractTextFromTokens(data.raw_token_stream);
-                            if (extractedText) {
-                                resultsContent.textContent = extractedText;
-                            }
-                        } else if (currentPromptType === 'document') {
-                            // Document mode: show raw markdown (will be rendered later)
-                            resultsContent.textContent = data.raw_token_stream;
-                        } else {
-                            // Free OCR, Figure, Describe modes: show raw tokens streaming
-                            resultsContent.textContent = data.raw_token_stream;
-                        }
+                        const boxes = uiGrounding.parseGroundingBoxes(data.raw_token_stream, {
+                            promptType: run.promptType,
+                            isOcrComplete: false
+                        });
+                        renderBoxes(boxes, imageNaturalWidth, imageNaturalHeight, run.promptType);
+                        renderLiveText(data.raw_token_stream, run.promptType);
                     }
                 }
             } catch (error) {
                 const elapsedSeconds = Math.max(1, Math.floor((Date.now() - ocrStartedAt) / 1000));
                 progressStatus.textContent = `Processing OCR... (${elapsedSeconds}s)`;
+            } finally {
+                pollBusy = false;
             }
         }, 700); // Poll less frequently to reduce backend contention during long OCR runs
 
-        const pageRange = isPdfPath(currentImagePath) ? sanitizePageRangeInput(pdfPageRange?.value || '') : '';
         const result = await api.performOCR({
-            imagePath: currentImagePath,
-            promptType: promptType.value,
-            baseSize: parseInt(baseSize.value),
-            imageSize: parseInt(imageSize.value),
-            cropMode: cropMode.checked,
-            pdfPageRange: pageRange
+            imagePath: inputPath,
+            ...settings
         });
 
-        // Stop polling
-        if (tokenPollInterval) {
-            clearInterval(tokenPollInterval);
-            tokenPollInterval = null;
-        }
+        clearInterval(tokenPollInterval);
+        tokenPollInterval = null;
 
         if (result.success) {
-            // Hide progress spinner
-            progressInline.style.display = 'none';
-
-            // Store raw tokens
-            currentRawTokens = result.data.raw_tokens;
-            currentOcrIsPdf = Boolean(result.data.is_pdf);
-            currentOcrPageLabels = Array.isArray(result.data.page_labels) ? result.data.page_labels : null;
-
-            // Do a final render of all boxes with the complete token stream
-            // This ensures any boxes that arrived after polling stopped are rendered
-            if (currentRawTokens && imageNaturalWidth && imageNaturalHeight) {
-                const boxes = parseBoxesFromTokens(currentRawTokens, true); // OCR is complete
-                // Reset lastBoxCount to 0 to force re-render of all boxes
-                lastBoxCount = 0;
-                ocrBoxesOverlay.innerHTML = '';
-                renderBoxes(boxes, imageNaturalWidth, imageNaturalHeight, currentPromptType);
+            const rawTokens = result.data.raw_tokens;
+            if (rawTokens && imageNaturalWidth && imageNaturalHeight) {
+                clearOverlay();
+                const boxes = uiGrounding.parseGroundingBoxes(rawTokens, {
+                    promptType: result.data.prompt_type || run.promptType,
+                    isOcrComplete: true
+                });
+                renderBoxes(boxes, imageNaturalWidth, imageNaturalHeight, result.data.prompt_type || run.promptType);
             }
-
-            // Display results based on mode
-            if (result.data.prompt_type === 'ocr') {
-                // OCR Text mode: extract and show just the text
-                const extractedText = currentRawTokens ? extractTextFromTokens(currentRawTokens) : result.data.result;
-                resultsContent.textContent = extractedText;
-                currentResultText = extractedText;
-            } else if (result.data.prompt_type === 'document') {
-                // Document mode: render markdown
-                displayResults(result.data.result, result.data.prompt_type);
-                currentResultText = result.data.result;
-            } else {
-                // Free OCR, Figure, Describe modes: show raw tokens
-                const rawText = currentRawTokens || result.data.result;
-                resultsContent.textContent = rawText;
-                currentResultText = rawText;
-            }
-
-            // Always show copy button when we have results
-            copyBtn.style.display = 'inline-block';
-
-            // Show download zip button only for document mode
-            if (currentPromptType === 'document') {
-                downloadZipBtn.style.display = 'inline-block';
-            } else {
-                downloadZipBtn.style.display = 'none';
-            }
-
-            if (currentOcrIsPdf && isPdfPath(currentImagePath)) {
-                downloadSearchablePdfBtn.style.display = 'inline-block';
-            } else {
-                downloadSearchablePdfBtn.style.display = 'none';
-            }
-
-            // Show raw tokens button and boxes button if raw tokens exist
-            if (currentRawTokens && uiMode === 'advanced') {
-                viewTokensBtn.style.display = 'inline-block';
-                viewBoxesBtn.style.display = 'inline-block';
-            } else {
-                viewTokensBtn.style.display = 'none';
-                viewBoxesBtn.style.display = 'none';
-            }
-
-            showMessage('OCR completed successfully!', 'success');
+            showSingleResult(result.data, run);
+            showMessage('OCR completed.', 'success');
         } else {
-            // Error handling
-            ocrBoxesOverlay.innerHTML = '';
-            ocrBoxesOverlay.removeAttribute('viewBox');
-            lastBoxCount = 0;
-
-            ocrPreviewImage.removeAttribute('src');
-            ocrPreviewImage.style.display = 'none';
-            progressInline.style.display = 'none';
-            resultsContent.innerHTML = `<p class="error">Error: ${result.error}</p>`;
-            copyBtn.style.display = 'none';
-            downloadZipBtn.style.display = 'none';
-            downloadSearchablePdfBtn.style.display = 'none';
-            viewBoxesBtn.style.display = 'none';
-            viewTokensBtn.style.display = 'none';
-            showMessage(`OCR failed: ${result.error}`, 'error');
+            showRunError(result.error);
         }
     } catch (error) {
-        if (tokenPollInterval) {
-            clearInterval(tokenPollInterval);
+        if (!reportInputError(error)) {
+            showRunError(error);
         }
-        ocrBoxesOverlay.innerHTML = '';
-        ocrBoxesOverlay.removeAttribute('viewBox');
-        lastBoxCount = 0;
-        ocrPreviewImage.removeAttribute('src');
-        ocrPreviewImage.style.display = 'none';
-        progressInline.style.display = 'none';
-        resultsContent.innerHTML = `<p class="error">Error: ${error.message}</p>`;
-        copyBtn.style.display = 'none';
-        downloadZipBtn.style.display = 'none';
-        downloadSearchablePdfBtn.style.display = 'none';
-        viewBoxesBtn.style.display = 'none';
-        viewTokensBtn.style.display = 'none';
-        showMessage(`Error: ${error.message}`, 'error');
     } finally {
         if (tokenPollInterval) {
             clearInterval(tokenPollInterval);
         }
-        isProcessing = false;
-        ocrBtnText.textContent = 'Run OCR';
-        // Check server status to properly set button state based on model loaded status
-        await checkServerStatus();
-    }
-}
-
-function displayResults(result, promptType) {
-    // Format the result nicely
-    let formattedResult = '';
-
-    if (typeof result === 'string') {
-        formattedResult = result;
-    } else if (typeof result === 'object') {
-        formattedResult = JSON.stringify(result, null, 2);
-    } else {
-        formattedResult = String(result);
-    }
-
-    // Store original text for copying (with relative paths)
-    currentResultText = formattedResult;
-
-    // Render markdown for document mode
-    if (promptType === 'document') {
-        renderMarkdownInto(resultsContent, formattedResult);
-    } else {
-        resultsContent.textContent = formattedResult;
+        setOcrState('idle');
+        hideProgress();
+        await refreshStatus();
     }
 }
 
 function copyResults() {
-    // Use the original text (markdown) instead of rendered HTML
-    const text = currentResultText || resultsContent.textContent;
-
-    navigator.clipboard.writeText(text).then(() => {
-        const originalText = copyBtn.textContent;
-        copyBtn.textContent = 'Copied!';
-        setTimeout(() => {
-            copyBtn.textContent = originalText;
-        }, 2000);
-    }).catch(err => {
-        showMessage('Failed to copy to clipboard', 'error');
-    });
+    const text = output && output.source === 'single' ? output.resultText : '';
+    if (!text) {
+        return;
+    }
+    copyText(text, copyBtn);
 }
 
 async function downloadZip() {
-    if (!currentResultText || currentPromptType !== 'document') {
-        showMessage('No document to download', 'error');
+    const run = output && output.source === 'single' ? output : null;
+    if (!run || !run.resultText || run.promptType !== 'document') {
+        showMessage('There is no document result to save.', 'warning');
         return;
     }
 
+    const originalText = downloadZipBtn.textContent;
     try {
-        const originalText = downloadZipBtn.textContent;
         downloadZipBtn.textContent = 'Saving ZIP...';
         downloadZipBtn.disabled = true;
 
-        const result = await api.saveDocumentZip(currentResultText);
+        const result = await api.saveDocumentZip(run.resultText);
         if (result.success) {
             downloadZipBtn.textContent = 'Saved';
-            showMessage('ZIP file saved successfully', 'success');
-        } else if (result.canceled) {
-            downloadZipBtn.textContent = originalText;
-        } else {
-            downloadZipBtn.textContent = originalText;
-            showMessage(`Failed to save ZIP: ${result.error || 'Unknown error'}`, 'error');
+            showMessage('ZIP file saved.', 'success');
+        } else if (!result.canceled) {
+            showError(result.error || 'Unknown error', { title: 'The ZIP could not be saved' });
         }
-
+    } catch (error) {
+        showError(error, { title: 'The ZIP could not be saved' });
+    } finally {
         setTimeout(() => {
             downloadZipBtn.textContent = originalText;
             downloadZipBtn.disabled = false;
         }, 1200);
-    } catch (error) {
-        console.error('Error saving ZIP:', error);
-        showMessage('Failed to save ZIP file', 'error');
-        downloadZipBtn.textContent = 'Download ZIP';
-        downloadZipBtn.disabled = false;
     }
 }
 
 async function downloadSearchablePdf() {
-    if (!currentImagePath || !isPdfPath(currentImagePath) || !currentResultText || !currentOcrIsPdf) {
-        showMessage('No PDF OCR result to save', 'error');
+    const run = output && output.source === 'single' ? output : null;
+    if (!run || !isPdfPath(run.inputPath) || !run.resultText || !run.isPdf) {
+        showMessage('There is no PDF result to save.', 'warning');
         return;
     }
 
+    const originalText = downloadSearchablePdfBtn.textContent;
     try {
-        const originalText = downloadSearchablePdfBtn.textContent;
         downloadSearchablePdfBtn.textContent = 'Saving PDF...';
         downloadSearchablePdfBtn.disabled = true;
 
         const result = await api.saveSearchablePdf({
-            sourcePdfPath: currentImagePath,
-            pageLabels: currentOcrPageLabels
+            sourcePdfPath: run.inputPath,
+            pageLabels: run.pageLabels
         });
 
         if (result.success) {
             downloadSearchablePdfBtn.textContent = 'Saved';
             showMessage(`Searchable PDF saved: ${result.filePath}`, 'success');
-        } else if (result.canceled) {
-            downloadSearchablePdfBtn.textContent = originalText;
-        } else {
-            downloadSearchablePdfBtn.textContent = originalText;
-            showMessage(`Failed to save searchable PDF: ${result.error || 'Unknown error'}`, 'error');
+        } else if (!result.canceled) {
+            showError(result.error || 'Unknown error', { title: 'The searchable PDF could not be saved' });
         }
-
+    } catch (error) {
+        showError(error, { title: 'The searchable PDF could not be saved' });
+    } finally {
         setTimeout(() => {
             downloadSearchablePdfBtn.textContent = originalText;
-            downloadSearchablePdfBtn.disabled = false;
+            renderControls();
         }, 1200);
-    } catch (error) {
-        console.error('Error saving searchable PDF:', error);
-        showMessage('Failed to save searchable PDF', 'error');
-        downloadSearchablePdfBtn.textContent = 'Save Searchable PDF';
-        downloadSearchablePdfBtn.disabled = false;
     }
-}
-
-function showMessage(message, type = 'info') {
-    console.log(`[${type.toUpperCase()}] ${message}`);
-    if (!messageBanner) {
-        return;
-    }
-
-    if (messageHideTimer) {
-        clearTimeout(messageHideTimer);
-        messageHideTimer = null;
-    }
-
-    messageBanner.hidden = false;
-    messageBanner.className = `message-banner ${type}`;
-    messageBanner.textContent = message;
-
-    messageHideTimer = setTimeout(() => {
-        messageBanner.hidden = true;
-        messageBanner.textContent = '';
-    }, type === 'error' ? 6500 : 4200);
 }
 
 // ============= Queue Management Functions =============
 
 async function addFilesToQueue() {
     const result = await api.selectImages();
-    
+
     if (result.success && result.filePaths.length > 0) {
         await addToQueue(result.filePaths);
     }
 }
 
+// "Skipped 2 files: notes.txt (unsupported type), …" or ''.
+function describeSkippedEntries(skipped, skippedFolders) {
+    const entries = Array.isArray(skipped) ? skipped : [];
+    const parts = [];
+    const visible = entries.filter((entry) => entry.reason !== 'hidden');
+    const hiddenCount = entries.length - visible.length;
+    const reasonLabels = { 'unsupported-type': 'unsupported type', 'not-a-file': 'not a regular file' };
+    if (visible.length > 0) {
+        const named = visible.slice(0, SKIPPED_NAMES_SHOWN)
+            .map((entry) => `${uiFormat.truncateGraphemes(entry.name, 60)} (${reasonLabels[entry.reason] || entry.reason})`);
+        const more = visible.length > SKIPPED_NAMES_SHOWN ? `, and ${visible.length - SKIPPED_NAMES_SHOWN} more` : '';
+        parts.push(`Skipped ${visible.length} ${visible.length === 1 ? 'file' : 'files'}: ${named.join(', ')}${more}.`);
+    }
+    if (hiddenCount > 0) {
+        parts.push(`Ignored ${hiddenCount} hidden ${hiddenCount === 1 ? 'file' : 'files'}.`);
+    }
+    const folders = Number(skippedFolders) || 0;
+    if (folders > 0) {
+        parts.push(`${folders} ${folders === 1 ? 'subfolder was' : 'subfolders were'} not included.`);
+    }
+    return parts.join(' ');
+}
+
 async function addFolderToQueue() {
     const result = await api.selectFolder();
-    
-    if (result.success) {
-        const listResult = await api.listFolderInputs(result.folderPath);
-        if (!listResult.success) {
-            showMessage(`Error reading folder: ${listResult.error}`, 'error');
-            return;
-        }
+    if (!result.success) {
+        return;
+    }
+    const listResult = await api.listFolderInputs(result.folderPath);
+    if (!listResult.success) {
+        showError(listResult.error, { title: "The folder couldn't be read" });
+        return;
+    }
 
-        if (listResult.filePaths.length > 0) {
-            await addToQueue(listResult.filePaths);
-        } else {
-            showMessage('No image/PDF files found in folder', 'warning');
-        }
+    const skippedNote = describeSkippedEntries(listResult.skipped, listResult.skippedFolders);
+    if (listResult.filePaths.length > 0) {
+        await addToQueue(listResult.filePaths, { note: skippedNote });
+    } else {
+        showMessage(['No images or PDFs found in this folder.', skippedNote].filter(Boolean).join(' '), 'warning');
     }
 }
 
-async function addToQueue(filePaths) {
+async function addToQueue(filePaths, { note = '' } = {}) {
     try {
-        const pageRange = sanitizePageRangeInput(pdfPageRange?.value || '');
-        const result = await api.addToQueue({
-            filePaths,
-            promptType: promptType.value,
-            baseSize: parseInt(baseSize.value),
-            imageSize: parseInt(imageSize.value),
-            cropMode: cropMode.checked,
-            pdfPageRange: pageRange
-        });
-        
+        const settings = collectOcrSettings({ includesPdf: filePaths.some(isPdfPath) });
+        const result = await api.addToQueue({ filePaths, ...settings });
+
         if (result.success) {
-            showMessage(`Added ${result.data.added} file(s) to queue`, 'success');
+            const added = Number(result.data?.added) || 0;
+            showMessage([`Added ${added} ${added === 1 ? 'file' : 'files'} to the queue.`, note].filter(Boolean).join(' '), note ? 'warning' : 'success');
             await updateQueueDisplay();
         } else {
-            showMessage(`Failed to add files to queue: ${result.error}`, 'error');
+            showError(result.error, { title: "Files couldn't be added to the queue" });
         }
     } catch (error) {
-        showMessage(`Error adding files to queue: ${error.message}`, 'error');
+        if (!reportInputError(error)) {
+            showError(error, { title: "Files couldn't be added to the queue" });
+        }
     }
 }
 
 async function updateQueueDisplay() {
+    if (appState.backend.state !== 'ready') {
+        return;
+    }
     try {
         const result = await api.getQueueStatus();
-        
-        if (result.success) {
-            const queueData = result.data;
-            queueItems = queueData.items || [];
-            const queueIsActive = Boolean(queueData.is_processing || queueData.processing > 0);
-            const queuePaused = Boolean(queueData.paused);
-            if (queueData.cancel_requested) {
-                progressStatus.textContent = 'Cancellation requested...';
-            }
-            
-            // Update queue count
-            queueCount.textContent = queueData.total;
-            
-            // Update queue list
-            if (queueItems.length === 0) {
-                queueList.innerHTML = '<p class="queue-empty">Queue is empty. Add files to begin.</p>';
-                processQueueBtn.disabled = true;
-                clearQueueBtn.disabled = true;
-            } else {
-                queueList.innerHTML = '';
-                queueItems.forEach(item => {
-                    const itemEl = createQueueItemElement(item);
-                    queueList.appendChild(itemEl);
-                });
-                processQueueBtn.disabled = queueIsActive || queueData.pending === 0;
-                clearQueueBtn.disabled = queueIsActive;
-            }
-
-            pauseQueueBtn.disabled = !queueIsActive || queuePaused;
-            resumeQueueBtn.disabled = !queueIsActive || !queuePaused;
-            cancelQueueBtn.disabled = !queueIsActive;
-            retryFailedBtn.disabled = queueIsActive || !queueData.can_retry_failed;
-            resumeQueueBtn.style.display = queuePaused ? 'inline-block' : 'none';
-            pauseQueueBtn.style.display = queuePaused ? 'none' : 'inline-block';
-            addFilesBtn.disabled = queueIsActive;
-            addFolderBtn.disabled = queueIsActive;
-            
-            // Update progress
-            const totalFiles = queueData.total;
-            const completedFiles = queueData.completed + queueData.failed;
-            const processingProgress = queueItems
-                .filter((item) => item.status === 'processing')
-                .reduce((sum, item) => sum + (clampPercent(item.progress) / 100), 0);
-            const weightedCompleted = completedFiles + processingProgress;
-            const activeItem = queueItems.find((item) => item.status === 'processing');
-            const activeText = activeItem ? ` (active ${clampPercent(activeItem.progress)}%)` : '';
-            const pausedText = queuePaused ? ' (paused)' : '';
-            queueProgressText.textContent = `${completedFiles}/${totalFiles}${activeText}${pausedText}`;
-            
-            if (totalFiles > 0) {
-                const progressPercent = (weightedCompleted / totalFiles) * 100;
-                setProgressBarWidth(queueProgressBar, progressPercent);
-            } else {
-                setProgressBarWidth(queueProgressBar, 0);
-            }
+        if (!result.success) {
+            return;
         }
+        const queueData = result.data || {};
+        queueItems = Array.isArray(queueData.items) ? queueData.items : [];
+        appState.queue = {
+            active: Boolean(queueData.is_processing || queueData.processing > 0),
+            paused: Boolean(queueData.paused),
+            pending: Number(queueData.pending) || 0,
+            total: Number(queueData.total) || queueItems.length,
+            canRetryFailed: Boolean(queueData.can_retry_failed)
+        };
+        if (queueData.cancel_requested && appState.queueRunInFlight) {
+            progressStatus.textContent = 'Cancellation requested...';
+        }
+
+        queueCount.textContent = String(appState.queue.total);
+
+        if (queueItems.length === 0) {
+            queueList.replaceChildren(createElement('p', { className: 'queue-empty', text: 'Queue is empty. Add files to begin.' }));
+        } else {
+            queueList.replaceChildren(...queueItems.map(createQueueItemElement));
+        }
+
+        const totalFiles = appState.queue.total;
+        const completedFiles = (Number(queueData.completed) || 0) + (Number(queueData.failed) || 0);
+        const processingProgress = queueItems
+            .filter((item) => item.status === 'processing')
+            .reduce((sum, item) => sum + (clampPercent(item.progress) / 100), 0);
+        const activeItem = queueItems.find((item) => item.status === 'processing');
+        const activeText = activeItem ? ` (active ${clampPercent(activeItem.progress)}%)` : '';
+        const pausedText = appState.queue.paused ? ' (paused)' : '';
+        const progressText = `${completedFiles}/${totalFiles}${activeText}${pausedText}`;
+        if (queueProgressText.textContent !== progressText) {
+            queueProgressText.textContent = progressText;
+        }
+        setProgressBarWidth(queueProgressBar, totalFiles > 0 ? ((completedFiles + processingProgress) / totalFiles) * 100 : 0);
+        renderControls();
     } catch (error) {
         console.error('Error updating queue display:', error);
     }
 }
 
-function createQueueItemElement(item) {
-    const div = document.createElement('div');
-    div.className = `queue-item ${item.status}`;
-    div.setAttribute('data-id', item.id);
-    
-    const info = document.createElement('div');
-    info.className = 'queue-item-info';
-    
-    const filename = document.createElement('div');
-    filename.className = 'queue-item-filename';
-    filename.textContent = item.filename;
-    
-    const status = document.createElement('div');
-    status.className = 'queue-item-status';
-    
-    let statusText = '';
-    if (item.status === 'pending') {
-        statusText = 'Waiting...';
-    } else if (item.status === 'processing') {
-        const detail = item.progress_detail ? ` (${item.progress_detail})` : '';
-        statusText = `Processing... ${item.progress}%${detail}`;
-    } else if (item.status === 'completed') {
-        statusText = 'Completed ✓';
-    } else if (item.status === 'failed') {
-        statusText = `Failed: ${item.error || 'Unknown error'}`;
+function queueStatusText(item, status) {
+    if (status === 'pending') {
+        return 'Waiting...';
     }
-    
-    status.innerHTML = `<span class="status-badge ${item.status}">${statusText}</span>`;
-    
-    info.appendChild(filename);
-    info.appendChild(status);
-    
-    const actions = document.createElement('div');
-    actions.className = 'queue-item-actions';
-    
-    if (item.status === 'pending') {
-        const removeBtn = document.createElement('button');
-        removeBtn.className = 'queue-item-remove';
-        removeBtn.textContent = 'Remove';
-        removeBtn.onclick = () => removeFromQueue(item.id);
+    if (status === 'processing') {
+        const detail = item.progress_detail ? ` (${item.progress_detail})` : '';
+        return `Processing... ${clampPercent(item.progress)}%${detail}`;
+    }
+    if (status === 'completed') {
+        return 'Completed ✓';
+    }
+    if (status === 'failed') {
+        return `Failed: ${uiErrors.describeError(item.error || 'Unknown error').summary}`;
+    }
+    return 'Unknown';
+}
+
+function createQueueItemElement(item) {
+    const status = QUEUE_STATUSES.includes(item.status) ? item.status : 'unknown';
+    const fileName = String(item.filename ?? '');
+    const div = createElement('div', { className: `queue-item ${status}` });
+    div.dataset.id = String(item.id);
+
+    const info = createElement('div', { className: 'queue-item-info' });
+    info.appendChild(createElement('div', {
+        className: 'queue-item-filename',
+        text: fileName,
+        attrs: { dir: 'auto', title: fileName }
+    }));
+    const statusEl = createElement('div', { className: 'queue-item-status' });
+    const badge = createElement('span', { className: `status-badge ${status}`, text: queueStatusText(item, status) });
+    if (status === 'failed' && item.error) {
+        badge.title = String(item.error);
+    }
+    statusEl.appendChild(badge);
+    info.appendChild(statusEl);
+
+    const actions = createElement('div', { className: 'queue-item-actions' });
+    if (status === 'pending' && !appState.queue.active) {
+        const removeBtn = createElement('button', {
+            className: 'queue-item-remove',
+            text: 'Remove',
+            attrs: { 'aria-label': `Remove ${fileName} from the queue` }
+        });
+        removeBtn.addEventListener('click', () => removeFromQueue(item.id));
         actions.appendChild(removeBtn);
     }
-    
+
     div.appendChild(info);
     div.appendChild(actions);
-    
     return div;
 }
 
+// The completion summary, built from text nodes in the app's theme.
+function renderQueueSummary(data) {
+    const summary = uiQueueSummary.summarizeQueueRun(data, retentionPolicyState);
+    const box = createElement('section', { className: `queue-summary tone-${summary.tone}`, attrs: { 'aria-label': 'Queue summary' } });
+    box.appendChild(createElement('h3', { className: 'queue-summary-title', text: summary.title }));
+    const list = createElement('dl', { className: 'queue-summary-rows' });
+    for (const row of summary.rows) {
+        list.appendChild(createElement('dt', { text: row.label }));
+        list.appendChild(createElement('dd', { className: row.tone ? `tone-${row.tone}` : '', text: row.value }));
+    }
+    box.appendChild(list);
+    if (summary.location) {
+        box.appendChild(createElement('p', { className: 'queue-summary-label', text: 'Results location' }));
+        box.appendChild(createElement('code', { className: 'queue-summary-path', text: summary.location, attrs: { dir: 'ltr' } }));
+    }
+    box.appendChild(createElement('p', { className: 'queue-summary-note', text: summary.note }));
+    resultsContent.classList.remove('is-plain', 'is-document');
+    resultsContent.removeAttribute('lang');
+    resultsContent.replaceChildren(box);
+    return summary;
+}
+
 async function processQueue() {
-    if (isQueueProcessing) return;
-    
+    if (appState.queueRunInFlight || appState.ocrState !== 'idle') return;
+
     try {
-        isQueueProcessing = true;
-        processQueueBtn.disabled = true;
-        processQueueBtn.textContent = 'Processing...';
-        pauseQueueBtn.disabled = false;
-        cancelQueueBtn.disabled = false;
-        
-        // Reset preview for queue processing
-        ocrPreviewImage.removeAttribute('src');
-        ocrPreviewImage.style.display = 'none';
-        ocrBoxesOverlay.innerHTML = '';
-        ocrBoxesOverlay.removeAttribute('viewBox');
-        lastBoxCount = 0;
-        lastProcessedFileId = null;  // Reset file tracking
+        appState.queueRunInFlight = true;
+        currentQueueFolder = null;
+        openOutputBtn.hidden = true;
+        // The inspector now belongs to the queue: single-result actions go away.
+        clearOutput();
+        clearStage();
+        lastProcessedFileId = null;
         lastQueuePreviewImagePath = null;
-        resultsContent.innerHTML = '<p>Queue processing... watch here for real-time preview</p>';
-        
-        // Start polling for queue status updates
+        setPlaceholder('Queue processing. Watch here for a live preview.');
+        renderControls();
+
+        showProgress('Starting the queue…');
+        await ensureModelLoaded(() => showProgress('Waiting for the model to load…'));
+        showProgress('Processing the queue…');
         startQueuePolling();
-        
-        // Show progress
-        progressInline.style.display = 'flex';
-        progressStatus.textContent = 'Starting queue processing (model will auto-load if needed)...';
-        
-        // Start queue processing
+
         const result = await api.processQueue();
-        
-        // Stop polling
         stopQueuePolling();
-        
+
         if (result.success) {
-            currentQueueFolder = result.data.queue_folder;
-            const canceledNotice = result.data.canceled
-                ? '<p style="margin: 5px 0; color: #9a3412;"><strong>Canceled:</strong> Yes (remaining pending items were left in queue)</p>'
-                : '';
-            
-            // Show completion message in results panel
-            const completedMsg = `
-                <div style="padding: 20px; background: #f0fdf4; border: 2px solid #10b981; border-radius: 8px; margin: 20px 0;">
-                    <h3 style="color: #065f46; margin: 0 0 10px 0;">✓ Queue Processing Complete!</h3>
-                    <p style="margin: 5px 0;"><strong>Total Files:</strong> ${result.data.total}</p>
-                    <p style="margin: 5px 0;"><strong>Completed:</strong> ${result.data.completed}</p>
-                    <p style="margin: 5px 0;"><strong>Failed:</strong> ${result.data.failed}</p>
-                    ${canceledNotice}
-                    <p style="margin: 15px 0 5px 0;"><strong>Results Location:</strong></p>
-                    <code style="background: #dcfce7; padding: 8px; border-radius: 4px; display: block; word-break: break-all; font-size: 12px;">${currentQueueFolder}</code>
-                    <p style="margin: 15px 0 0 0; font-size: 14px;">Click "Open Output Folder" button to view all results →</p>
-                </div>
-            `;
-            resultsContent.innerHTML = completedMsg;
-            
-            // Show open folder button
-            openOutputBtn.style.display = 'inline-block';
-            progressInline.style.display = 'none';
-            
-            // Update display
-            await updateQueueDisplay();
+            const summary = renderQueueSummary(result.data);
+            currentQueueFolder = summary.location;
+            openOutputBtn.hidden = !currentQueueFolder;
+            output = { source: 'queue', runId: ++runCounter, queueFolder: currentQueueFolder };
+            clearStage();
         } else {
-            progressInline.style.display = 'none';
-            showMessage(`Queue processing failed: ${result.error}`, 'error');
+            showError(result.error, { title: 'The queue could not run' });
         }
     } catch (error) {
-        progressInline.style.display = 'none';
-        stopQueuePolling();
-        showMessage(`Error processing queue: ${error.message}`, 'error');
+        showError(error, { title: 'The queue could not run' });
     } finally {
-        isQueueProcessing = false;
-        processQueueBtn.textContent = 'Process Queue';
-        pauseQueueBtn.disabled = true;
-        resumeQueueBtn.disabled = true;
-        cancelQueueBtn.disabled = true;
+        stopQueuePolling();
+        appState.queueRunInFlight = false;
+        hideProgress();
+        updateResultActions();
         await updateQueueDisplay();
+        await refreshStatus();
     }
 }
 
 // Poll queue status during processing
 let queueStatusInterval = null;
+let queuePollBusy = false;
+
+async function pollQueueOnce() {
+    await updateQueueDisplay();
+    const progressData = await fetchProgress();
+
+    if (progressData.status === 'loading') {
+        const percent = clampPercent(progressData.progress_percent || 0);
+        progressStatus.textContent = `Loading model ${percent}% before processing queue...`;
+        return;
+    }
+    if (progressData.status !== 'processing') {
+        return;
+    }
+    const queueStatusResult = await api.getQueueStatus();
+    if (!queueStatusResult.success) {
+        throw new Error(queueStatusResult.error || 'Failed to fetch queue status');
+    }
+    const currentFile = queueStatusResult.data.current_file;
+
+    if (progressData.message) {
+        progressStatus.textContent = progressData.message;
+    } else if (currentFile) {
+        const detail = currentFile.progress_detail ? ` (${currentFile.progress_detail})` : '';
+        progressStatus.textContent = `Processing ${currentFile.filename}${detail}`;
+    } else {
+        progressStatus.textContent = 'Processing...';
+    }
+
+    if (!currentFile || !currentFile.image_path) {
+        return;
+    }
+    // The item's own prompt type when the backend reports it.
+    const itemPromptType = currentFile.prompt_type || promptType.value;
+    const previewPath = currentFile.image_path;
+    if (lastProcessedFileId !== currentFile.id || lastQueuePreviewImagePath !== previewPath) {
+        lastProcessedFileId = currentFile.id;
+        lastQueuePreviewImagePath = previewPath;
+        clearOverlay();
+        const detail = currentFile.progress_detail ? ` (${currentFile.progress_detail})` : '';
+        setPlaceholder(`Processing ${currentFile.filename}${detail}...`);
+        await waitForPreviewImage(uiFormat.toFileUrl(previewPath), 1000);
+    }
+
+    if (progressData.raw_token_stream && ocrPreviewImage.naturalWidth > 0) {
+        const boxes = uiGrounding.parseGroundingBoxes(progressData.raw_token_stream, {
+            promptType: itemPromptType,
+            isOcrComplete: false
+        });
+        renderBoxes(boxes, ocrPreviewImage.naturalWidth, ocrPreviewImage.naturalHeight, itemPromptType);
+        renderLiveText(progressData.raw_token_stream, itemPromptType);
+    }
+}
 
 function startQueuePolling() {
     if (queueStatusInterval) return;
-    
+
     queueStatusInterval = setInterval(async () => {
-        if (isQueueProcessing) {
-            await updateQueueDisplay();
-            
-            // Update progress status and preview for current file
-            try {
-                const progressData = await fetchProgress();
-
-                if (progressData.status === 'loading') {
-                    // Model is being loaded
-                    const percent = progressData.progress_percent || 0;
-                    progressStatus.textContent = `Loading model ${percent}% before processing queue...`;
-                } else if (progressData.status === 'processing') {
-                    // Update preview with current file if available
-                    const queueStatusResult = await api.getQueueStatus();
-                    if (!queueStatusResult.success) {
-                        throw new Error(queueStatusResult.error || 'Failed to fetch queue status');
-                    }
-                    const queueData = queueStatusResult.data;
-
-                    if (progressData.message) {
-                        progressStatus.textContent = progressData.message;
-                    } else if (queueData.current_file) {
-                        const detail = queueData.current_file.progress_detail ? ` (${queueData.current_file.progress_detail})` : '';
-                        progressStatus.textContent = `Processing ${queueData.current_file.filename}${detail}`;
-                    } else {
-                        progressStatus.textContent = 'Processing...';
-                    }
-                    
-                    if (queueData.current_file && queueData.current_file.image_path) {
-                        const previewPath = queueData.current_file.image_path;
-                        const fileChanged = lastProcessedFileId !== queueData.current_file.id;
-                        const pageChanged = lastQueuePreviewImagePath !== previewPath;
-
-                        // Check if we switched to a new file
-                        if (fileChanged || pageChanged) {
-                            lastProcessedFileId = queueData.current_file.id;
-                            lastQueuePreviewImagePath = previewPath;
-                            
-                            // Reset boxes for new file
-                            ocrBoxesOverlay.innerHTML = '';
-                            ocrBoxesOverlay.removeAttribute('viewBox');
-                            lastBoxCount = 0;
-                            const detail = queueData.current_file.progress_detail ? ` (${queueData.current_file.progress_detail})` : '';
-                            resultsContent.innerHTML = `<p>Processing ${queueData.current_file.filename}${detail}...</p>`;
-                            
-                            // Load new file image
-                            ocrPreviewImage.style.display = 'none';
-
-                            // Wait for image to load
-                            await new Promise((resolve) => {
-                                let settled = false;
-                                const finalize = () => {
-                                    if (ocrPreviewImage.naturalWidth > 0 && ocrPreviewImage.naturalHeight > 0) {
-                                        ocrPreviewImage.style.display = 'block';
-                                    }
-                                    if (!settled) {
-                                        settled = true;
-                                        resolve();
-                                    }
-                                };
-                                ocrPreviewImage.onload = finalize;
-                                ocrPreviewImage.onerror = finalize;
-                                ocrPreviewImage.src = previewPath;
-                                setTimeout(finalize, 1000);
-                            });
-                        }
-                        
-                        // Render boxes in real-time if we have raw tokens
-                        if (progressData.raw_token_stream && ocrPreviewImage.naturalWidth > 0) {
-                            const boxes = parseBoxesFromTokens(progressData.raw_token_stream, false);
-                            renderBoxes(boxes, ocrPreviewImage.naturalWidth, ocrPreviewImage.naturalHeight, promptType.value);
-                            
-                            // Also show text in real-time
-                            if (promptType.value === 'ocr') {
-                                const extractedText = extractTextFromTokens(progressData.raw_token_stream);
-                                if (extractedText) {
-                                    resultsContent.textContent = extractedText;
-                                }
-                            } else if (promptType.value === 'document') {
-                                resultsContent.textContent = progressData.raw_token_stream;
-                            } else {
-                                resultsContent.textContent = progressData.raw_token_stream;
-                            }
-                        }
-                    }
-                }
-            } catch (err) {
-                // Ignore polling errors
-                console.error('Polling error:', err);
-            }
-        } else {
+        if (!appState.queueRunInFlight) {
             stopQueuePolling();
+            return;
+        }
+        if (queuePollBusy) {
+            return;
+        }
+        queuePollBusy = true;
+        try {
+            await pollQueueOnce();
+        } catch (err) {
+            console.error('Polling error:', err);
+        } finally {
+            queuePollBusy = false;
         }
     }, 500); // Poll every 500ms for smoother updates
 }
@@ -1938,7 +2533,7 @@ function stopQueuePolling() {
 async function pauseQueue() {
     const result = await api.pauseQueue();
     if (!result.success) {
-        showMessage(`Failed to pause queue: ${result.error}`, 'error');
+        showError(result.error, { title: 'The queue could not pause' });
         return;
     }
     progressStatus.textContent = 'Queue paused';
@@ -1948,7 +2543,7 @@ async function pauseQueue() {
 async function resumeQueue() {
     const result = await api.resumeQueue();
     if (!result.success) {
-        showMessage(`Failed to resume queue: ${result.error}`, 'error');
+        showError(result.error, { title: 'The queue could not resume' });
         return;
     }
     progressStatus.textContent = 'Queue resumed';
@@ -1961,7 +2556,7 @@ async function cancelQueue() {
     }
     const result = await api.cancelQueue();
     if (!result.success) {
-        showMessage(`Failed to cancel queue: ${result.error}`, 'error');
+        showError(result.error, { title: 'The queue could not be canceled' });
         return;
     }
     progressStatus.textContent = 'Queue cancellation requested...';
@@ -1971,46 +2566,46 @@ async function cancelQueue() {
 async function retryFailedQueueItems() {
     const result = await api.retryFailedQueue();
     if (!result.success) {
-        showMessage(`Retry failed: ${result.error}`, 'error');
+        showError(result.error, { title: 'Retry failed' });
         return;
     }
     const retriedCount = Number(result.data?.retried || 0);
-    showMessage(`Moved ${retriedCount} failed item(s) back to pending`, 'success');
+    showMessage(`Moved ${retriedCount} failed ${retriedCount === 1 ? 'item' : 'items'} back to pending.`, 'success');
     await updateQueueDisplay();
 }
 
 async function clearQueue() {
-    if (isQueueProcessing) return;
-    
-    if (!confirm('Are you sure you want to clear the entire queue?')) {
+    if (appState.queueRunInFlight) return;
+
+    if (!confirm('Remove every file from the queue? Results already saved are kept.')) {
         return;
     }
-    
+
     try {
         const result = await api.clearQueue();
-        
+
         if (result.success) {
-            showMessage('Queue cleared', 'success');
+            showMessage('Queue cleared.', 'success');
             await updateQueueDisplay();
         } else {
-            showMessage(`Failed to clear queue: ${result.error}`, 'error');
+            showError(result.error, { title: 'The queue could not be cleared' });
         }
     } catch (error) {
-        showMessage(`Error clearing queue: ${error.message}`, 'error');
+        showError(error, { title: 'The queue could not be cleared' });
     }
 }
 
 async function removeFromQueue(itemId) {
     try {
         const result = await api.removeFromQueue(itemId);
-        
+
         if (result.success) {
             await updateQueueDisplay();
         } else {
-            showMessage(`Failed to remove item: ${result.error}`, 'error');
+            showError(result.error, { title: 'The item could not be removed' });
         }
     } catch (error) {
-        showMessage(`Error removing item: ${error.message}`, 'error');
+        showError(error, { title: 'The item could not be removed' });
     }
 }
 
@@ -2022,7 +2617,7 @@ async function openOutputFolder() {
 
 // Poll queue status periodically when not processing
 setInterval(() => {
-    if (!isQueueProcessing && queueItems.length > 0) {
+    if (!appState.queueRunInFlight && queueItems.length > 0) {
         updateQueueDisplay();
     }
 }, 5000); // Check every 5 seconds

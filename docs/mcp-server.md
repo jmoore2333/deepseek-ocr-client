@@ -317,9 +317,12 @@ touched, and nothing is deleted while the queue is processing.
 
 `retention_policy_update` saves the limits the app's Settings show (0 means
 unlimited) and keeps any other settings in the file. It deletes nothing. It can
-turn startup cleanup off but never on; while startup cleanup is on (set in the
-app), stricter limits are refused unless the same call turns it off, because
-they would delete results at the next start without showing them.
+turn startup cleanup off but never on. The app runs startup cleanup only when
+the user confirmed it for exactly the current limits, so while it is on, other
+limits are refused unless the same call turns it off. A policy saved by 2.0.x
+that asked for startup cleanup without that confirmation deletes nothing; the
+`deepseek-ocr://retention-policy` resource reports it as
+`startup_cleanup_needs_confirmation`, and the app asks the user again.
 
 ### Diagnostics export
 
@@ -354,7 +357,7 @@ with `overwrite=true`.
 | `deepseek-ocr://model-info` | Model name, cache folder, runtime and device |
 | `deepseek-ocr://queue/status` | The queue with every item |
 | `deepseek-ocr://diagnostics` | The redacted diagnostics bundle, as `diagnostics_export` returns it |
-| `deepseek-ocr://retention-policy` | The retention policy, its file and whether it exists |
+| `deepseek-ocr://retention-policy` | The retention policy, whether a 2.0.x startup cleanup still needs confirmation, its file and whether it exists |
 | `deepseek-ocr://preflight` | Platform support, discovery file, data folder, free disk space, backend and model state |
 
 ## Prompts
@@ -385,7 +388,7 @@ Tools (all names are unchanged; four are new):
 |---|---|
 | `queue_status`, `backend_status`, `outputs_list_runs`, `retention_cleanup_preview` | New. |
 | `retention_cleanup_run` | Used to delete by the saved policy at once. Now deletes only the folders named in `run_folders`, only with `confirm=true` and the new `confirmation_id` of the list the user approved (from the preview or from a call without `confirm`); without names it returns a preview. |
-| `retention_policy_update` | `download_cache_retention_days` removed (the app no longer prunes download caches). `cleanup_on_startup=true` is refused, and stricter limits are refused while startup cleanup is on. Values are limited like in the app (days ≤ 3650, runs ≤ 1000). It now uses the app's real settings file; it used to write to a wrong folder. |
+| `retention_policy_update` | `download_cache_retention_days` removed (the app no longer prunes download caches). `cleanup_on_startup=true` is refused, and other limits are refused while startup cleanup is on (the app confirms it for exact limits). Values are limited like in the app (days ≤ 3650, runs ≤ 1000). It now uses the app's real settings file; it used to write to a wrong folder. |
 | `diagnostics_export` | Saves only `.json` files in Downloads or `<data folder>/diagnostics`, needs `overwrite=true` to replace a file, and never creates other folders. The bundle is redacted like the app's export (no document text, document names as `<file:id>`, home folder as `~`, no token). New `include_logs` (default true). |
 | `model_load` | New `wait_seconds`. Returns `{"status": "loaded"|"loading", ...}` instead of the backend's raw answer. |
 | `ocr_process_file` | Defaults changed to `image_size=768` (DeepSeek-OCR-2). New `timeout_seconds`, `max_chars`, `include_raw_tokens`, `include_page_texts`. Returns the text once: in `text` (the old `result` field is gone), or per page in `page_texts` with `include_page_texts=true` (a PDF's `page_texts` used to come back with every call; raw tokens only on request). PDFs run through the queue, so their results are saved. A call while another OCR job of this server is starting is refused. |
