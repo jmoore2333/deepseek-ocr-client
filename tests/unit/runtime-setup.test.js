@@ -246,6 +246,20 @@ test('a changed lock syncs in place and keeps the venv', async (t) => {
   assert.ok(statuses.some((status) => /dependency lock changed/.test(status.message)));
 });
 
+test('an in-place update that leaves a broken runtime makes the next attempt rebuild', async (t) => {
+  const paths = makePaths(t);
+  await setup(paths, { runner: fakeRunner(paths, MLX) });
+  const marker = JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8'));
+  fs.writeFileSync(paths.setupMarkerPath, JSON.stringify({ ...marker, lock_hash: 'previous-lock' }));
+  await assert.rejects(
+    setup(paths, { runner: fakeRunner(paths, MLX, { verify: (report) => { report.packages['mlx-vlm'] = null; } }) }),
+    (error) => error.code === 'runtime_verification_failed' && /Retry to rebuild/.test(error.hint)
+  );
+  assert.equal(JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8')).status, 'needs_repair');
+  const { result } = await setup(paths, { runner: fakeRunner(paths, MLX) });
+  assert.equal(result.action, 'rebuild');
+});
+
 test('a working venv whose marker was removed by the data-root move is synced, not rebuilt', async (t) => {
   const paths = makePaths(t);
   await setup(paths, { runner: fakeRunner(paths, MLX) });

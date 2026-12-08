@@ -90,5 +90,5 @@ test('previousTargetId returns the target a previous setup detected', () => {
 
 test('a runtime the backend could not import from is rebuilt', () => {
   const decision = decideSetupAction({ marker: marker({ status: MARKER_STATUS_NEEDS_REPAIR }), spec, venv: healthyVenv });
-  assert.deepEqual(decision, { action: 'rebuild', reason: 'the OCR backend could not load its packages' });
+  assert.deepEqual(decision, { action: 'rebuild', reason: 'the installed runtime did not work' });
 });
