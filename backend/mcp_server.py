@@ -580,7 +580,9 @@ def _scan_folder(folder: Path, recursive: bool) -> list[Path]:
             if entry.name.startswith("."):
                 continue
             try:
-                if entry.is_symlink():
+                # Junctions too: on Windows they are not symlinks, and one that points
+                # back up the tree would be walked again at every level.
+                if entry.is_symlink() or _is_link_or_junction(entry.stat(follow_symlinks=False)):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     if recursive:

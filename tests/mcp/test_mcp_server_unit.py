@@ -245,6 +245,23 @@ class InputTests(TempDirTestCase):
         self.assertNotIn("linked.png", [p.name for p in collection.files])
         self.assertNotIn("secret.png", [p.name for p in collection.files])
 
+    def test_folder_scan_skips_junctions(self):
+        # A Windows junction is neither a symlink nor excluded by is_dir(follow_symlinks=False);
+        # here 'sub' is reported as one through the same check the scan uses.
+        junction_inode = (self.folder / "sub").stat().st_ino
+        real_check = server._is_link_or_junction
+        with mock.patch.object(server, "_is_link_or_junction",
+                               side_effect=lambda info: info.st_ino == junction_inode or real_check(info)):
+            collection = server.collect_input_files([str(self.folder)], recursive=True)
+        self.assertEqual([p.name for p in collection.files], ["A.pdf", "b.png"])
+
+    @unittest.skipUnless(os.name == "nt", "junctions exist only on Windows")
+    def test_folder_scan_does_not_follow_a_real_junction(self):
+        import _winapi
+        _winapi.CreateJunction(str(self.folder), str(self.folder / "sub" / "loop"))
+        collection = server.collect_input_files([str(self.folder)], recursive=True)
+        self.assertEqual([p.name for p in collection.files], ["A.pdf", "b.png", "c.jpg"])
+
     def test_single_file_errors(self):
         with self.assertRaisesRegex(server.ToolError, "is a folder"):
             server.resolve_input_file(str(self.folder))
