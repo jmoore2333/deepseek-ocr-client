@@ -9,6 +9,7 @@ from unittest import mock
 import isolated_backend  # noqa: F401  (isolates the backend before it is imported)
 from backend import searchable_pdf
 from backend_fixtures import encrypted_pdf_bytes, raster_pdf_bytes, text_image, text_pdf_bytes
+from isolated_backend import AUTH_HEADERS, ocr_server
 
 TESSERACT = searchable_pdf.find_tesseract()
 requires_tesseract = unittest.skipUnless(TESSERACT, 'Tesseract is not installed')
@@ -69,6 +70,12 @@ class CapabilityTests(unittest.TestCase):
         self.assertNotIn('osd', caps['languages'])
         self.assertEqual(caps['default_language'], 'eng')
 
+    def test_route(self):
+        client = ocr_server.app.test_client()
+        body = client.get('/searchable_pdf/capabilities', headers=AUTH_HEADERS).get_json()
+        self.assertLessEqual({'tesseract_available', 'tesseract_version', 'languages', 'default_language'},
+                             set(body))
+
 
 class ExportErrorTests(TempDirTestCase):
     def assert_error(self, error_code, data, **kwargs):
@@ -119,6 +126,21 @@ class ExportTests(TempDirTestCase):
         result, output = self.export(raster_pdf_bytes(2), page_labels=[2])
         self.assertEqual(result.pages, 1)
         self.assertEqual(len(page_texts(output)), 1)
+
+    def test_route_returns_the_pdf(self):
+        client = ocr_server.app.test_client()
+        response = client.post('/searchable_pdf', headers=AUTH_HEADERS, data={
+            'pdf': (io.BytesIO(scanned_pdf_bytes()), 'scan.pdf'), 'language': 'eng'})
+        self.assertEqual(response.status_code, 200, response.data[:300])
+        self.assertEqual(response.mimetype, 'application/pdf')
+        self.assertEqual(response.headers['X-Text-Layer-Pages'], '1')
+        self.assertEqual(response.headers['X-Tesseract-Language'], 'eng')
+        self.assertIn('HELLO', page_texts(response.get_data())[0].upper())
+        bad = client.post('/searchable_pdf', headers=AUTH_HEADERS, data={
+            'pdf': (io.BytesIO(scanned_pdf_bytes()), 'scan.pdf'), 'language': 'klingon'})
+        self.assertEqual((bad.status_code, bad.get_json()['error_code']), (400, 'language_missing'))
+        session = ocr_server.SCRATCH.session_dir
+        self.assertEqual([name for name in os.listdir(session) if name.startswith('searchable-')], [])
 
 
 if __name__ == '__main__':

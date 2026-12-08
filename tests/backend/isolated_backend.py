@@ -42,7 +42,7 @@ os.environ.update({
     'HF_HUB_CACHE': str(MODEL_DIR),
     'HF_HUB_OFFLINE': '1',
 })
-# The backend points TRANSFORMERS_CACHE at the model directory above when unset.
+# A TRANSFORMERS_CACHE inherited from the developer's shell would point transformers at another cache.
 os.environ.pop('TRANSFORMERS_CACHE', None)
 
 sys.path.insert(0, str(PROJECT_ROOT))

@@ -17,6 +17,7 @@ import os
 import shlex
 import sys
 import tempfile
+import threading
 import types
 import unittest
 import uuid
@@ -212,54 +213,58 @@ class GuardInstallationTests(unittest.TestCase):
 @requires_imaging
 @unittest.skipIf(ocr_server.torch is None, 'torch is required')
 class ModelLoaderTests(TempDirTestCase):
-    """load_model_background() guards remote code before torch.compile, on pre-Ampere CUDA too."""
+    """The torch loader guards remote code before the model is placed or run, on pre-Ampere CUDA too."""
 
     def setUp(self):
         super().setUp()
         self.module = load_upstream_module()
-        self.compile_calls = []
-        saved = {name: getattr(ocr_server, name) for name in ('model', 'tokenizer', 'device', 'dtype')}
+        self.events = []
+        saved = {name: getattr(ocr_server, name) for name in ('model', 'tokenizer', 'device', 'dtype', 'last_load_error')}
         self.addCleanup(lambda: [setattr(ocr_server, name, value) for name, value in saved.items()])
         self.addCleanup(ocr_server.update_progress, 'idle', '', '', 0, 0)
 
+        def record(step):
+            def method(model, *_args, **_kwargs):
+                self.events.append((step, self.module.eval is ocr_server._literal_only_eval))
+                return model
+            return method
+
         inner_model = types.SimpleNamespace(forward=lambda *args, **kwargs: 'forward-result')
         model_class = model_class_in(self.module)
-        model_class.eval = model_class.cuda = lambda model: model
-        model_class.to = lambda model, *args, **kwargs: model
+        model_class.eval = record('eval')
+        model_class.cuda = record('cuda')
         self.fake_model = model_class()
         self.fake_model.model = inner_model
         self.original_forward = inner_model.forward
 
-        def fake_compile(model, **_kwargs):
-            self.compile_calls.append({
-                'guarded': self.module.eval is ocr_server._literal_only_eval,
-                'pre_ampere_fix': self.fake_model.model.forward is not self.original_forward,
-            })
-            return types.SimpleNamespace(_orig_mod=model)
-
         torch = ocr_server.torch
+        self.hardware = ocr_server.HardwareProfile('torch', 'cuda', torch.float16, (7, 5), 'Test GPU (7.5)')
+        self.spec = ocr_server.model_store.ModelSpec('deepseek-ai/DeepSeek-OCR-2', 'a' * 40, [])
+        self.auto_model = mock.Mock(**{'from_pretrained.return_value': self.fake_model})
         patches = [
-            mock.patch.object(ocr_server, 'RUNTIME_BACKEND', 'torch'),
             mock.patch.object(ocr_server, 'AutoTokenizer', mock.Mock(**{'from_pretrained.return_value': object()})),
-            mock.patch.object(ocr_server, 'AutoModel', mock.Mock(**{'from_pretrained.return_value': self.fake_model})),
-            mock.patch.object(ocr_server, 'get_preferred_device', return_value='cuda'),
-            mock.patch.object(ocr_server, 'log_selected_device'),
-            mock.patch.object(ocr_server, 'TORCH_COMPILE_ENABLED', True),
-            mock.patch.object(ocr_server, '_CUDA_DTYPE_FIX_APPLIED', False),
-            mock.patch.object(torch, 'compile', fake_compile),
-            mock.patch.object(torch.cuda, 'get_device_capability', return_value=(7, 5)),
+            mock.patch.object(ocr_server, 'AutoModel', self.auto_model),
+            mock.patch.object(ocr_server.model_store, 'ensure_model', return_value=str(self.root)),
             mock.patch.dict(os.environ, {'DEEPSEEK_OCR_ENABLE_WARMUP': '0'}),
         ]
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_remote_code_is_guarded_before_compile(self):
-        ocr_server.load_model_background()
+    def load(self):
+        ocr_server._load_model_worker(self.hardware, self.spec, threading.Event())
+
+    def test_remote_code_is_guarded_before_the_model_is_placed(self):
+        self.load()
 
         self.assertEqual(ocr_server.progress_data['status'], 'loaded', ocr_server.progress_data['message'])
-        self.assertEqual(self.compile_calls, [{'guarded': True, 'pre_ampere_fix': True}])
-        self.assertIs(ocr_server.model._orig_mod, self.fake_model)
+        self.assertEqual(self.events, [('eval', True), ('cuda', True)])
+        self.assertIs(ocr_server.model, self.fake_model)
+        self.assertEqual(ocr_server.dtype, ocr_server.torch.float16)
+        _args, kwargs = self.auto_model.from_pretrained.call_args
+        self.assertEqual(kwargs['torch_dtype'], ocr_server.torch.float16)
+        self.assertTrue(kwargs['local_files_only'])
+        self.assertNotEqual(self.fake_model.model.forward, self.original_forward)  # Pre-Ampere fix.
         self.assertEqual(self.fake_model.model.forward(), 'forward-result')
 
         with recording_matplotlib()[1]:
@@ -268,11 +273,12 @@ class ModelLoaderTests(TempDirTestCase):
 
     def test_model_is_not_kept_when_the_guard_cannot_be_installed(self):
         with mock.patch.object(ocr_server, 'disable_remote_code_eval', side_effect=RuntimeError('no module')):
-            ocr_server.load_model_background()
+            self.load()
 
         self.assertEqual(ocr_server.progress_data['status'], 'error')
+        self.assertEqual(ocr_server.progress_data['error_code'], 'load_failed')
         self.assertIsNone(ocr_server.model)
-        self.assertEqual(self.compile_calls, [])
+        self.assertEqual(self.events, [])
 
 
 @unittest.skipUnless(UPSTREAM_MODELING_FILE, 'DEEPSEEK_OCR_UPSTREAM_MODELING_FILE is not set')
