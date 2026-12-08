@@ -9,14 +9,20 @@ over stdio with raw JSON-RPC:
 - model loading, adding files (folders, '~', TIFF and missing files), starting the
   queue and waiting for it, with a ping, a pause and a resume answered while the
   wait is in progress;
-- single-file OCR of an image and a PDF;
-- the results cleanup flow: preview, refusal without confirmation, deletion of
-  exactly the named queue_* folders (links, other folders and files survive);
+- which run a wait reports: this server's run, or a later run started outside it
+  (as the app's Process button would);
+- single-file OCR of an image and a PDF, and two OCR calls at once (never two jobs
+  in the backend at the same time);
+- the results cleanup flow: preview, refusal without confirmation or with a
+  confirmation_id that does not match the current folders, deletion of exactly
+  the confirmed queue_* folders (links, other folders and files survive);
 - the retention policy rules (startup cleanup cannot be enabled, no stricter limits
   while it is on, unknown keys are kept);
-- diagnostics_export refusals ('~/.zshrc', '~/x.json', relative paths, links);
-- clear errors when the app is gone, the discovery file is stale, or another
-  program answers on the port.
+- diagnostics_export: no document names, document text, home path or token in the
+  bundle (inline, saved or as a resource), and the refusals ('~/.zshrc',
+  '~/x.json', relative paths, links);
+- clear errors when the app is gone, the discovery file is stale, another
+  program answers on the port, or DEEPSEEK_OCR_URL names another machine.
 
 Everything lives in a temporary folder: HOME, USERPROFILE, APPDATA, LOCALAPPDATA,
 XDG_CONFIG_HOME and XDG_DATA_HOME of the MCP server point into it, so the real
@@ -448,6 +454,7 @@ def check_queue_flow(client, inputs, outputs_dir):
     files = [str(path) for path in inputs["pdfs"]] + [str(inputs["png"])]
     added = ok(client, "queue_add_files", {"file_paths": files})
     check(added["added"] == len(files), f"all {len(files)} batch files are added")
+    listed = ok(client, "retention_cleanup_run", {"run_folders": ["queue_old_b"]})
     started = ok(client, "queue_start_processing")
     check(started["status"] == "started", "queue_start_processing returns at once with status started")
 
@@ -457,7 +464,7 @@ def check_queue_flow(client, inputs, outputs_dir):
     expect_error(
         client,
         "retention_cleanup_run",
-        {"run_folders": ["queue_old_b"], "confirm": True},
+        {"run_folders": ["queue_old_b"], "confirm": True, "confirmation_id": listed["confirmation_id"]},
         "processing",
     )
     check((outputs_dir / "queue_old_b").is_dir(), "nothing is deleted while the queue is processing")
@@ -596,29 +603,57 @@ def check_retention(client, outputs_dir, external_target, policy_file):
     by_count = ok(client, "retention_cleanup_preview", {"keep_latest": 1})
     check({c["name"] for c in by_count["candidates"]} == {"queue_old_a", "queue_old_b"}, "keep_latest keeps the newest")
 
+    check(bool(by_age.get("confirmation_id")), "a preview with candidates carries a confirmation_id")
+
     bare = ok(client, "retention_cleanup_run")
     check(bare["status"] == "preview" and bare["deleted"] == [], "retention_cleanup_run without names deletes nothing")
     unconfirmed = ok(client, "retention_cleanup_run", {"run_folders": ["queue_old_a"]})
     check(unconfirmed["status"] == "confirmation_required", "a call without confirm=true asks for confirmation")
     check([item["name"] for item in unconfirmed["would_delete"]] == ["queue_old_a"], "it lists what would be deleted")
+    check(bool(unconfirmed.get("confirmation_id")), "it returns the confirmation_id of that list")
     check((outputs_dir / "queue_old_a").is_dir(), "a call without confirmation deletes nothing")
 
+    no_id = ok(client, "retention_cleanup_run", {"run_folders": ["queue_old_a"], "confirm": True})
+    check(no_id["status"] == "confirmation_required" and no_id["deleted"] == [], "confirm=true without an id deletes nothing")
+    for label, confirmation in (
+        ("a made-up id", "123-" + "0" * 32),
+        ("the id of a larger list", by_age["confirmation_id"]),
+    ):
+        refused = ok(
+            client,
+            "retention_cleanup_run",
+            {"run_folders": ["queue_old_a"], "confirm": True, "confirmation_id": confirmation},
+        )
+        check(refused["status"] == "confirmation_mismatch" and refused["deleted"] == [], f"{label} deletes nothing")
+    check((outputs_dir / "queue_old_a").is_dir(), "queue_old_a survives every refused call")
+
+    # A folder that changed after the user saw it is not deleted with the old id.
+    (outputs_dir / "queue_old_a" / "file_001" / "added-later.mmd").write_text("new result", encoding="utf-8")
+    changed = ok(
+        client,
+        "retention_cleanup_run",
+        {"run_folders": ["queue_old_a"], "confirm": True, "confirmation_id": unconfirmed["confirmation_id"]},
+    )
+    check(changed["status"] == "confirmation_mismatch", "a changed folder needs a new confirmation")
+    check((outputs_dir / "queue_old_a" / "file_001" / "added-later.mmd").is_file(), "the changed folder survives")
+
+    requested = [
+        "queue_old_a",
+        str(outputs_dir / "queue_old_a"),
+        "queue_link",
+        "other_old_dir",
+        "../queue_old_b",
+        "queue_notes.txt",
+        "queue_missing",
+    ]
+    shown = ok(client, "retention_cleanup_run", {"run_folders": requested})
+    check([item["name"] for item in shown["would_delete"]] == ["queue_old_a"], "only the real run folder is offered")
     report = ok(
         client,
         "retention_cleanup_run",
-        {
-            "run_folders": [
-                "queue_old_a",
-                str(outputs_dir / "queue_old_a"),
-                "queue_link",
-                "other_old_dir",
-                "../queue_old_b",
-                "queue_notes.txt",
-                "queue_missing",
-            ],
-            "confirm": True,
-        },
+        {"run_folders": requested, "confirm": True, "confirmation_id": shown["confirmation_id"]},
     )
+    check(report["status"] == "deleted", "the confirmed list is deleted")
     check([item["name"] for item in report["deleted"]] == ["queue_old_a"], "only the named real run folder is deleted")
     check(not (outputs_dir / "queue_old_a").exists(), "queue_old_a is gone")
     for survivor in ("queue_old_b", "queue_recent", "other_old_dir"):

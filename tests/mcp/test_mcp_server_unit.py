@@ -355,9 +355,11 @@ class RunFolderTests(TempDirTestCase):
 
     def test_plan_and_delete_only_named_real_folders(self):
         requested = ["queue_20250101_000000", "queue_link", "queue_file.txt", "queue_missing", "other_dir"]
-        planned, rejected = server.plan_run_deletion(self.outputs, requested)
+        plan = server.plan_run_deletion(self.outputs, requested)
+        planned, rejected = plan.planned, plan.rejected
         self.assertEqual([item["name"] for item in planned], ["queue_20250101_000000"])
         self.assertGreater(planned[0]["size_bytes"], 0)
+        self.assertEqual(list(plan.fingerprints), ["queue_20250101_000000"])
         reasons = {item["name"]: item["reason"] for item in rejected}
         self.assertEqual(reasons["queue_missing"], "not found")
         self.assertIn("not a folder", reasons["queue_file.txt"])
@@ -379,8 +381,47 @@ class RunFolderTests(TempDirTestCase):
         preview = server.build_cleanup_preview(self.outputs, policy, "test", time.time())
         self.assertEqual([item["name"] for item in preview["candidates"]], ["queue_20250101_000000"])
         self.assertTrue((self.outputs / "queue_20250101_000000").is_dir())
+        # The preview's id confirms exactly its candidates.
+        plan = server.plan_run_deletion(self.outputs, ["queue_20250101_000000"])
+        self.assertIsNone(server.confirmation_problem(preview["confirmation_id"], plan.fingerprints.values()))
         unlimited = server.build_cleanup_preview(self.outputs, {"outputRetentionDays": 0, "maxQueueRuns": 0}, "t", time.time())
         self.assertEqual(unlimited["candidates"], [])
+        self.assertNotIn("confirmation_id", unlimited)
+
+    def test_confirmation_id_covers_exactly_the_shown_folders_in_their_shown_state(self):
+        both = server.plan_run_deletion(self.outputs, ["queue_20250101_000000", "queue_20260101_000000"])
+        one = server.plan_run_deletion(self.outputs, ["queue_20260101_000000"])
+        confirmation = both.confirmation_id
+        self.assertIsNone(server.confirmation_problem(confirmation, both.fingerprints.values()))
+        # The same folders named as paths and in another order: still the same list.
+        again = server.plan_run_deletion(
+            self.outputs, [str(self.outputs / "queue_20260101_000000"), "queue_20250101_000000"]
+        )
+        self.assertIsNone(server.confirmation_problem(confirmation, again.fingerprints.values()))
+        # A subset, a forged, malformed, expired or future id: refused.
+        self.assertIn("another list", server.confirmation_problem(confirmation, one.fingerprints.values()))
+        forged = confirmation.split("-")[0] + "-" + "0" * 32
+        self.assertIn("another list", server.confirmation_problem(forged, both.fingerprints.values()))
+        for malformed in ("", "abc", "x-y", None, confirmation + "\u00e9", confirmation.split("-")[0] + "-\u00e9" * 32):
+            with self.subTest(malformed=malformed):
+                self.assertIsNotNone(server.confirmation_problem(malformed, both.fingerprints.values()))
+        later = time.time() + server.CONFIRMATION_TTL_SECONDS + 5
+        self.assertIn("older than", server.confirmation_problem(confirmation, both.fingerprints.values(), now=later))
+        future = server.make_confirmation_id(both.fingerprints.values(), issued_at=time.time() + 3600)
+        self.assertIsNotNone(server.confirmation_problem(future, both.fingerprints.values()))
+        # A new file in a confirmed folder invalidates the id.
+        (self.outputs / "queue_20250101_000000" / "file_001" / "late.txt").write_text("x", encoding="utf-8")
+        changed = server.plan_run_deletion(self.outputs, ["queue_20250101_000000", "queue_20260101_000000"])
+        self.assertIn("changed", server.confirmation_problem(confirmation, changed.fingerprints.values()))
+
+    def test_delete_skips_folders_that_changed_since_the_confirmation(self):
+        plan = server.plan_run_deletion(self.outputs, ["queue_20250101_000000", "queue_20260101_000000"])
+        (self.outputs / "queue_20260101_000000" / "file_001" / "result.mmd").write_text("longer text", encoding="utf-8")
+        report = server.delete_run_folders(self.outputs, list(plan.fingerprints), plan.fingerprints)
+        self.assertEqual([item["name"] for item in report["deleted"]], ["queue_20250101_000000"])
+        self.assertEqual(report["skipped"][0]["name"], "queue_20260101_000000")
+        self.assertIn("changed", report["skipped"][0]["reason"])
+        self.assertTrue((self.outputs / "queue_20260101_000000").is_dir())
 
 
 class ExportDestinationTests(TempDirTestCase):
@@ -696,6 +737,7 @@ class ToolRegistryTests(unittest.TestCase):
         self.assertFalse(cleanup["confirm"]["default"])
         policy = tools["retention_policy_update"].inputSchema["properties"]
         self.assertNotIn("download_cache_retention_days", policy)
+        self.assertEqual(cleanup["confirmation_id"]["default"], "")
         self.assertTrue(tools["diagnostics_export"].inputSchema["properties"]["include_logs"]["default"])
 
     def test_presets_use_deepseek_ocr2_sizes(self):

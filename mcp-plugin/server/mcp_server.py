@@ -24,10 +24,13 @@ DEEPSEEK_OCR_URL and DEEPSEEK_OCR_API_TOKEN bypasses the file (loopback URLs
 only); the results tools then need DEEPSEEK_OCR_DATA_DIR too.
 
 Safety: no tool deletes OCR results unless the call names the exact run
-folders (as listed by retention_cleanup_preview or outputs_list_runs) and sets
-confirm=true. Only queue_* folders directly inside <data dir>/outputs can be
-deleted, symlinks are never followed, and no tool can turn on the app's
-startup cleanup.
+folders, sets confirm=true and passes the confirmation_id of the list the user
+was shown (from retention_cleanup_preview, or from retention_cleanup_run's
+confirmation_required answer); the id expires after 15 minutes and stops
+matching when a folder changes. Only queue_* folders directly inside
+<data dir>/outputs can be deleted, symlinks are never followed, and no tool can
+turn on the app's startup cleanup. Diagnostics are redacted like the app's own
+export (no document text or names, no home path, no token).
 """
 
 import asyncio
@@ -40,6 +43,7 @@ import mimetypes
 import os
 import platform
 import re
+import secrets
 import shutil
 import stat
 import tempfile
@@ -110,6 +114,9 @@ QUEUE_PROCESS_TIMEOUT = httpx.Timeout(connect=5.0, read=None, write=60.0, pool=5
 POLL_SECONDS = 2.0
 QUEUE_START_GRACE_SECONDS = 1.0
 RUN_VISIBLE_SECONDS = 5.0
+# How long a cleanup list shown to the user stays valid for retention_cleanup_run.
+CONFIRMATION_TTL_SECONDS = 15 * 60
+_CONFIRMATION_KEY = secrets.token_bytes(32)
 MODEL_LOAD_SETTLE_SECONDS = 0.5
 DEFAULT_MAX_CHARS = 20000
 
@@ -126,7 +133,7 @@ mcp = FastMCP(
         "returns status 'timeout'. Results are saved in the app's outputs folder "
         "(outputs_list_runs). Never delete results on your own: call retention_cleanup_preview, "
         "show the user the exact list, and only after they confirm call retention_cleanup_run "
-        "with those run_folders and confirm=true."
+        "with those run_folders, confirm=true and the list's confirmation_id."
     ),
 )
 
@@ -1063,6 +1070,7 @@ class RunFolder:
     name: str
     path: Path
     mtime: float
+    mtime_ns: int = 0
 
 
 def list_queue_runs(outputs_dir: Path) -> list[RunFolder]:
@@ -1082,7 +1090,7 @@ def list_queue_runs(outputs_dir: Path) -> list[RunFolder]:
             continue
         if _is_link_or_junction(info) or not stat.S_ISDIR(info.st_mode):
             continue
-        runs.append(RunFolder(entry.name, Path(entry.path), info.st_mtime))
+        runs.append(RunFolder(entry.name, Path(entry.path), info.st_mtime, info.st_mtime_ns))
     runs.sort(key=lambda run: run.mtime, reverse=True)
     return runs
 
@@ -1183,10 +1191,59 @@ def validate_run_folder_names(raw_names: list[str], outputs_dir: Path) -> tuple[
     return names, rejected
 
 
-def plan_run_deletion(outputs_dir: Path, raw_names: list[str]) -> tuple[list[dict], list[dict]]:
-    """(folders that would be deleted, with sizes; rejected names with reasons)."""
+def run_fingerprint(described: dict, mtime_ns: int) -> tuple:
+    """What the user was shown about a run folder: its name, modification time, size and file count."""
+    return (described["name"], int(mtime_ns), int(described["size_bytes"]), int(described["files"]))
+
+
+def make_confirmation_id(fingerprints, issued_at: float | None = None) -> str:
+    """A short-lived id for exactly these folders in exactly this state.
+
+    retention_cleanup_run deletes only with the id of the list the user saw,
+    so the names are tied to a listing and to folders that have not changed since.
+    """
+    issued = int(time.time() if issued_at is None else issued_at)
+    payload = json.dumps([issued, sorted(list(item) for item in fingerprints)], separators=(",", ":"))
+    digest = hmac.new(_CONFIRMATION_KEY, payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return f"{issued}-{digest}"
+
+
+def confirmation_problem(confirmation_id, fingerprints, now: float | None = None) -> str | None:
+    """None when confirmation_id confirms exactly these folders as they are now; otherwise why not."""
+    now = time.time() if now is None else now
+    try:
+        issued_text, _ = str(confirmation_id).split("-", 1)
+        issued = int(issued_text)
+    except ValueError:
+        return "it is not a confirmation_id from this server"
+    if now - issued > CONFIRMATION_TTL_SECONDS:
+        return f"it is older than {CONFIRMATION_TTL_SECONDS // 60} minutes"
+    if issued - now > 60:
+        return "it is not a confirmation_id from this server"
+    expected = make_confirmation_id(fingerprints, issued).encode("ascii")
+    if not hmac.compare_digest(expected, str(confirmation_id).encode("utf-8", "replace")):
+        return (
+            "it was issued for another list of folders, or a folder changed since the list was shown "
+            "(or the MCP server was restarted)"
+        )
+    return None
+
+
+@dataclass
+class DeletionPlan:
+    planned: list[dict]  # what would be deleted: name, path, modified, sizes
+    rejected: list[dict]  # names that can never be deleted, with reasons
+    fingerprints: dict  # name -> run_fingerprint of the planned folders
+
+    @property
+    def confirmation_id(self) -> str | None:
+        return make_confirmation_id(self.fingerprints.values()) if self.planned else None
+
+
+def plan_run_deletion(outputs_dir: Path, raw_names: list[str]) -> DeletionPlan:
+    """The folders that would be deleted (with sizes) and the rejected names with reasons."""
     names, rejected = validate_run_folder_names(raw_names, outputs_dir)
-    planned = []
+    planned, fingerprints = [], {}
     for name in names:
         problem = run_folder_problem(outputs_dir, name)
         if problem:
@@ -1194,16 +1251,23 @@ def plan_run_deletion(outputs_dir: Path, raw_names: list[str]) -> tuple[list[dic
             continue
         run = RunFolder(name, outputs_dir / name, 0.0)
         try:
-            run.mtime = os.lstat(run.path).st_mtime
+            info = os.lstat(run.path)
         except OSError:
             rejected.append({"name": name, "reason": "not found"})
             continue
-        planned.append(describe_run_folder(run))
-    return planned, rejected
+        run.mtime, run.mtime_ns = info.st_mtime, info.st_mtime_ns
+        described = describe_run_folder(run)
+        planned.append(described)
+        fingerprints[name] = run_fingerprint(described, run.mtime_ns)
+    return DeletionPlan(planned, rejected, fingerprints)
 
 
-def delete_run_folders(outputs_dir: Path, names: list[str]) -> dict:
-    """Delete exactly the named run folders that are still real folders in outputs_dir."""
+def delete_run_folders(outputs_dir: Path, names: list[str], expected: dict | None = None) -> dict:
+    """Delete exactly the named run folders that are still real folders in outputs_dir.
+
+    With expected (name -> run_fingerprint), a folder is deleted only while it
+    still matches what the user confirmed.
+    """
     deleted, skipped, errors = [], [], []
     for name in names:
         problem = run_folder_problem(outputs_dir, name)
@@ -1212,6 +1276,16 @@ def delete_run_folders(outputs_dir: Path, names: list[str]) -> dict:
             continue
         path = outputs_dir / name
         size, files = directory_size(path)
+        if expected is not None:
+            try:
+                mtime_ns = os.lstat(path).st_mtime_ns
+            except OSError:
+                skipped.append({"name": name, "reason": "not found"})
+                continue
+            current = run_fingerprint({"name": name, "size_bytes": size, "files": files}, mtime_ns)
+            if expected.get(name) != current:
+                skipped.append({"name": name, "reason": "changed since the user confirmed it; not deleted"})
+                continue
         try:
             # rmtree refuses a link at the top and never follows links inside.
             shutil.rmtree(path)
@@ -1255,9 +1329,20 @@ def _effective_policy(older_than_days: int | None, keep_latest: int | None) -> t
     return policy, source
 
 
+CONFIRM_LIST_MESSAGE = (
+    "Nothing was deleted. Show the user this exact list (names, dates, sizes). Only after they confirm it, "
+    "call retention_cleanup_run with run_folders set to these names, confirm=true and this confirmation_id "
+    f"(valid for {CONFIRMATION_TTL_SECONDS // 60} minutes, and only while the folders are unchanged)."
+)
+
+
 def build_cleanup_preview(outputs_dir: Path, policy: dict, source: str, now: float) -> dict:
     runs = list_queue_runs(outputs_dir)
-    candidates = [describe_run_folder(run) for run in select_expired_runs(runs, policy, now)]
+    candidates, fingerprints = [], []
+    for run in select_expired_runs(runs, policy, now):
+        described = describe_run_folder(run)
+        candidates.append(described)
+        fingerprints.append(run_fingerprint(described, run.mtime_ns))
     candidate_bytes = sum(item["size_bytes"] for item in candidates)
     preview = {
         "outputs_dir": str(outputs_dir),
@@ -1280,9 +1365,10 @@ def build_cleanup_preview(outputs_dir: Path, policy: dict, source: str, now: flo
             "preview a cleanup. Nothing was deleted."
         )
     elif candidates:
-        preview["message"] = (
-            "Nothing was deleted. Show this exact list (names, dates, sizes) to the user; only after they "
-            "confirm, call retention_cleanup_run with run_folders set to the names they approved and confirm=true."
+        preview["confirmation_id"] = make_confirmation_id(fingerprints)
+        preview["message"] = CONFIRM_LIST_MESSAGE + (
+            " This confirmation_id covers all candidates. If the user approves only some, call "
+            "retention_cleanup_run with just those run_folders (without confirm) to get their own list and id."
         )
     else:
         preview["message"] = "No run folder matches these criteria. Nothing was deleted."
@@ -2081,7 +2167,12 @@ async def backend_status() -> dict:
 async def outputs_list_runs(
     limit: Annotated[int, Field(ge=1, le=1000, description="Most run folders to list, newest first.")] = 50,
 ) -> dict:
-    """List the queue run folders (queue_*) in the app's outputs folder, newest first, with sizes."""
+    """List the queue run folders (queue_*) in the app's outputs folder, newest first, with sizes.
+
+    Deletes nothing. To delete some of them, call retention_cleanup_run with
+    their names (without confirm) to get the list to show the user and its
+    confirmation_id.
+    """
     outputs_dir = _require_outputs_dir(resolve_backend_target())
 
     def build() -> dict:
@@ -2123,16 +2214,26 @@ async def retention_cleanup_preview(
 async def retention_cleanup_run(
     run_folders: Annotated[
         list[str] | None,
-        Field(description="Exact queue_* folder names the user approved (from retention_cleanup_preview)."),
+        Field(description="Exact queue_* folder names the user approved (from the list they were shown)."),
     ] = None,
     confirm: Annotated[bool, Field(description="true only after the user confirmed this exact list.")] = False,
+    confirmation_id: Annotated[
+        str,
+        Field(
+            max_length=200,
+            description="The confirmation_id of the list the user confirmed (from retention_cleanup_preview or "
+            "from this tool's confirmation_required answer).",
+        ),
+    ] = "",
 ) -> dict:
-    """Delete OCR result folders, but only the named ones and only with confirm=true.
+    """Delete OCR result folders: only the named ones, only after the user confirmed that exact list.
 
     Without run_folders it deletes nothing and returns the preview. With
-    run_folders but without confirm=true it deletes nothing and returns what
-    would be deleted. Only queue_* folders directly inside the app's outputs
-    folder are deleted; links are never followed. Refused while the queue runs.
+    run_folders but without confirm=true and a matching confirmation_id it
+    deletes nothing and returns the list to show the user, with its
+    confirmation_id. The id is valid for 15 minutes and only while the folders
+    are unchanged. Only queue_* folders directly inside the app's outputs folder
+    are deleted; links are never followed. Refused while the queue runs.
     """
     target = resolve_backend_target()
     outputs_dir = _require_outputs_dir(target)
@@ -2142,33 +2243,42 @@ async def retention_cleanup_run(
         preview["status"] = "preview"
         return preview
 
-    planned, rejected = await anyio.to_thread.run_sync(plan_run_deletion, outputs_dir, run_folders)
-    if not confirm:
-        return {
-            "status": "confirmation_required",
-            "deleted": [],
-            "would_delete": planned,
-            "rejected": rejected,
-            "message": "Nothing was deleted. Show this list to the user and repeat the call with confirm=true "
-            "only after they agree.",
-        }
-    if not planned:
+    plan = await anyio.to_thread.run_sync(plan_run_deletion, outputs_dir, run_folders)
+    if not plan.planned:
         return {
             "status": "nothing_deleted",
             "deleted": [],
-            "rejected": rejected,
-            "message": "None of the named folders can be deleted.",
+            "rejected": plan.rejected,
+            "message": "None of the named folders can be deleted. Nothing was deleted.",
+        }
+    answer = {
+        "deleted": [],
+        "would_delete": plan.planned,
+        "rejected": plan.rejected,
+        "confirmation_id": plan.confirmation_id,
+    }
+    if not confirm or not confirmation_id.strip():
+        return {"status": "confirmation_required", **answer, "message": CONFIRM_LIST_MESSAGE}
+    problem = confirmation_problem(confirmation_id.strip(), plan.fingerprints.values())
+    if problem:
+        return {
+            "status": "confirmation_mismatch",
+            **answer,
+            "message": f"Nothing was deleted: the confirmation_id does not match these folders ({problem}). "
+            "Show the user this current list and ask again; if they confirm, use this new confirmation_id.",
         }
 
     try:
-        queue_state = await _request("GET", "/queue/status", target=target)
+        queue_state = await _queue_status(target)
     except BackendUnavailableError:
         queue_state = {}  # The app is not running, so nothing is writing results.
     if queue_state.get("is_processing"):
         raise ToolError("The queue is processing and writing results; wait until it finishes, then try again.")
 
-    report = await anyio.to_thread.run_sync(delete_run_folders, outputs_dir, [item["name"] for item in planned])
-    report["rejected"] = rejected
+    report = await anyio.to_thread.run_sync(
+        delete_run_folders, outputs_dir, [item["name"] for item in plan.planned], plan.fingerprints
+    )
+    report["rejected"] = plan.rejected
     report["status"] = "deleted" if not report["errors"] and not report["skipped"] else "partial"
     return report
 
