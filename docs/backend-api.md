@@ -76,9 +76,18 @@ named below.
 | `tesseract_failed` | 500 | Searchable PDF export: Tesseract failed or took over 5 minutes on a page. |
 | `internal_error` | 500 | Anything else. |
 
-Load errors (`unsupported_hardware` … `cancelled`) come back from
-`/load_model`, and from `/ocr` and `/queue/process`, which load the model on
-demand.
+Where the load errors (`unsupported_hardware` … `cancelled`) arrive:
+
+- `POST /load_model` answers with an error only when it refuses to start:
+  `422 unsupported_hardware`, or `500 load_failed` when no runtime is installed
+  or the model override is invalid. Nothing is downloaded in these cases.
+- Every other load failure (`offline_model_missing`, `download_failed`,
+  `load_failed`, `cancelled`) happens after `/load_model` has answered
+  `{"success": true, "status": "loading"}`. It shows up in `GET /progress` as
+  `status: "error"` with `error_code` and `error`, and stays there until the
+  next load or job.
+- `/ocr` and `/queue/process` load the model on demand and wait for it, so they
+  answer with any of these codes (and their HTTP status) when that load fails.
 
 ## Model loading
 
@@ -93,7 +102,8 @@ Starts loading in the background and answers at once:
 
 `status` is `"loaded"` when the model is ready already. Hardware is checked
 first: an unsupported computer gets `422 unsupported_hardware` right away and
-nothing is downloaded. Follow the load with `GET /progress`.
+nothing is downloaded. Follow the load with `GET /progress`: a download or
+load that fails later is reported there, not by this answer (see Errors).
 
 The model is pinned to a reviewed revision:
 
@@ -160,8 +170,8 @@ Form fields shared by `/ocr` and `/queue/add`:
 | Field | Default | Values |
 | --- | --- | --- |
 | `prompt_type` | `document` | `document` (Markdown with layout), `ocr` (plain text from the grounding output), `free` (plain OCR without layout), `figure` (parse a figure), `describe` (describe the image) |
-| `base_size` | `1024` | whole number 256–4096 |
-| `image_size` | `768` | whole number 256–4096 |
+| `base_size` | `1024` | whole number 64–8192 (then coerced, see below) |
+| `image_size` | `768` | whole number 64–8192 (then coerced, see below) |
 | `crop_mode` | `true` | `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`) |
 | `pdf_page_range` | all pages | `1-3,5,8-` |
 
@@ -251,12 +261,17 @@ in the data root's scratch folder until they are processed:
  "requested_settings": {"base_size": 1024, "image_size": 768, "crop_mode": true}}
 ```
 
-When no file could be added, the answer is an error (`400`, or `413` for size
-limits) whose `error_code` is the first skipped file's, with the same
-`skipped` list, `added: 0` and `queue_length`. `queue_full: true` means the
-item or byte limit of the queue was reached; later files would be refused
-too. The desktop app sends large selections in batches of at most 50 files and
-64 MB.
+Each file is handled on its own: a file that fails for any reason is listed in
+`skipped` with its `error_code` (`internal_error` for an unexpected failure,
+which is logged) and its copy is removed, while the other files of the request
+are still added. So `files` and `skipped` always match what the queue holds.
+When no file could be added, the answer is an error (`400`, `413` for size
+limits, `500` for `internal_error`) whose `error_code` is the first skipped
+file's, with the same `skipped` list, `added: 0` and `queue_length`.
+`queue_full: true` means the item or byte limit of the queue was reached;
+later files would be refused too. The limits are checked again at the moment
+an item is appended, so concurrent requests cannot pass them together. The
+desktop app sends large selections in batches of at most 50 files and 64 MB.
 
 ### POST /queue/process
 
@@ -356,7 +371,7 @@ Below the data root (`DEEPSEEK_OCR_DATA_DIR`, set by the desktop app):
 | Folder | Content |
 | --- | --- |
 | `models/` | Hugging Face cache (`HF_HOME`/`HF_HUB_CACHE`, or `DEEPSEEK_OCR_MODEL_CACHE_DIR`). |
-| `outputs/` | Single OCR results and queue folders. The backend never deletes them. |
+| `outputs/` | Queue folders (`queue_*`), which the backend never deletes, and the single OCR "current result" files directly in `outputs/` and `outputs/images/`, which the next single OCR replaces (see POST /ocr). |
 | `tmp/session-<instance>/` | Copies of uploaded documents and rendered pages while they are needed. Removed when the backend exits; folders of backends that are gone are removed at the next start. |
 
 ## Limits
@@ -365,7 +380,7 @@ Below the data root (`DEEPSEEK_OCR_DATA_DIR`, set by the desktop app):
 | --- | --- | --- |
 | Request size | 512 MB | `DEEPSEEK_OCR_MAX_UPLOAD_MB` |
 | Form parts per request | 200 | — |
-| Image pixels | 100 megapixels | `DEEPSEEK_OCR_MAX_IMAGE_PIXELS` |
+| Image pixels | 100 megapixels, read from the image header before anything is decoded (Pillow's decompression-bomb check, at twice this value, is answered as `too_large` too) | `DEEPSEEK_OCR_MAX_IMAGE_PIXELS` |
 | Longest image side sent to the model | 4096 px (larger images are scaled down, with a warning) | `DEEPSEEK_OCR_MAX_IMAGE_SIDE` |
 | PDF pages per OCR request or queue item | 500 | `DEEPSEEK_OCR_PDF_MAX_PAGES` |
 | Queue items | 1000 | `DEEPSEEK_OCR_MAX_QUEUE_ITEMS` |

@@ -234,8 +234,9 @@ function parseOcrOptions(bodyText) {
   for (const [name, fallback] of [['base_size', 1024], ['image_size', 768]]) {
     const text = parseMultipartField(bodyText, name, '');
     const value = text === '' ? fallback : Number(text);
-    if (!Number.isInteger(value) || value < 256 || value > 4096) {
-      return { error: `${name} must be a whole number between 256 and 4096, got '${text}'.` };
+    // Same range as ocr_inputs.parse_size (values are coerced to encodable views afterwards).
+    if (!Number.isInteger(value) || value < 64 || value > 8192) {
+      return { error: `${name} must be a whole number between 64 and 8192, got '${text}'.` };
     }
     sizes[name] = value;
   }
