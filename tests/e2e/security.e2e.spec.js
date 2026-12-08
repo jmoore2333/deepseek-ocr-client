@@ -16,7 +16,8 @@ const {
   removeDirQuietly,
   removeIsolatedProfile
 } = require('./helpers');
-const { CONTENT_SECURITY_POLICY } = require('../../lib/window-security');
+const { CONTENT_SECURITY_POLICY, isTrustedExternalUrl } = require('../../lib/window-security');
+const { ISSUES_URL, PROJECT_URL } = require('../../lib/app-menu');
 
 // Hosts under .invalid never resolve, so nothing can leave the machine even
 // if a check failed.
@@ -122,14 +123,46 @@ test.describe('Window security', () => {
     expect(window.url()).toBe(appUrl);
   });
 
+  test('the header links and the Help menu open in the browser', async () => {
+    ({ electronApp, window } = await launchApp(profile));
+    await recordShellCalls(electronApp);
+    const appUrl = window.url();
+
+    // The header links are hidden in windows less than 941px tall.
+    await window.setViewportSize({ width: 1400, height: 1100 });
+    const links = window.locator('.header-links a');
+    await expect(links.first()).toBeVisible();
+    const hrefs = await links.evaluateAll((anchors) => anchors.map((anchor) => anchor.href));
+    expect(hrefs.length).toBeGreaterThan(0);
+    for (const [index, href] of hrefs.entries()) {
+      await links.nth(index).click();
+      await expect.poll(async () => (await shellCalls(electronApp)).openExternal.length, href).toBe(index + 1);
+    }
+    await links.first().click({ button: 'middle' });
+    const opened = [...hrefs, hrefs[0]];
+    await expect.poll(async () => (await shellCalls(electronApp)).openExternal).toEqual(opened);
+    // Only links to sites other than the project's own asked first.
+    expect((await shellCalls(electronApp)).messageBoxes).toEqual(hrefs.filter((href) => !isTrustedExternalUrl(href)));
+    expect(window.url()).toBe(appUrl);
+    expect(electronApp.windows()).toHaveLength(1);
+
+    await electronApp.evaluate(({ Menu }) => {
+      const help = Menu.getApplicationMenu().items.find((item) => item.role === 'help');
+      help.submenu.items.forEach((item) => item.click());
+    });
+    await expect.poll(async () => (await shellCalls(electronApp)).openExternal).toEqual([...opened, PROJECT_URL, ISSUES_URL]);
+  });
+
   test('main blocks navigation, new windows and unsafe links even when markup gets past the renderer', async () => {
     ({ electronApp, window } = await launchApp(profile));
     await recordShellCalls(electronApp);
     const appUrl = window.url();
 
     // Markup that DOMPurify would have removed, injected directly, outside the
-    // results panel (whose click handler would stop the links itself).
-    const linkIds = ['raw-smb', 'raw-https-blank', 'raw-file', 'raw-userinfo'];
+    // results panel. The preload handles every link click in the document:
+    // only https links reach main, which refuses one with a user name and
+    // asks before opening an unknown site.
+    const linkIds = ['raw-smb', 'raw-https-blank', 'raw-file', 'raw-userinfo', 'raw-https-userinfo'];
     await window.evaluate(() => {
       const bar = document.createElement('div');
       bar.style.cssText = 'position: fixed; top: 0; left: 0; z-index: 2147483647; background: #fff; padding: 8px;';
@@ -137,12 +170,12 @@ test.describe('Window security', () => {
         '<a id="raw-smb" href="smb://example.invalid/share" target="_blank">raw smb</a> ',
         '<a id="raw-https-blank" href="https://example.invalid/blank" target="_blank">raw https blank</a> ',
         '<a id="raw-file" href="file:///etc/hosts">raw file</a> ',
-        '<a id="raw-userinfo" href="http://127.0.0.1:5000@example.invalid/">raw userinfo</a>'
+        '<a id="raw-userinfo" href="http://127.0.0.1:5000@example.invalid/">raw userinfo</a> ',
+        '<a id="raw-https-userinfo" href="https://github.com@example.invalid/" target="_blank">raw https userinfo</a>'
       ].join('');
       document.body.appendChild(bar);
     });
-    // Real (trusted) mouse clicks. Playwright's locator.click() would wait
-    // forever for the navigations main cancels, so the boxes are read first.
+    // Real (trusted) mouse clicks at each link's position.
     const boxes = [];
     for (const id of linkIds) {
       boxes.push(await window.locator(`#${id}`).boundingBox());
@@ -162,7 +195,11 @@ test.describe('Window security', () => {
     await settle(1500);
     expect(window.url()).toBe(appUrl);
     expect(electronApp.windows()).toHaveLength(1);
-    expect((await shellCalls(electronApp)).openExternal).toEqual([]);
+    // The clicked https link (after the question); nothing from the scripts.
+    expect(await shellCalls(electronApp)).toMatchObject({
+      openExternal: ['https://example.invalid/blank'],
+      messageBoxes: ['https://example.invalid/blank']
+    });
 
     // Scripted navigation is stopped as well.
     await window.evaluate(() => {
@@ -182,14 +219,15 @@ test.describe('Window security', () => {
       'https://exa\nmple.invalid/'
     ].map((url) => window.appAPI.openExternal(url))));
     expect(refused.every((result) => result.success === false)).toBe(true);
-    expect((await shellCalls(electronApp)).openExternal).toEqual([]);
+    expect((await shellCalls(electronApp)).openExternal).toEqual(['https://example.invalid/blank']);
 
     // The project's own site opens without a question.
     const trusted = await window.evaluate(() => window.appAPI.openExternal('https://github.com/jmoore2333/deepseek-ocr-client'));
     expect(trusted.success).toBe(true);
-    const calls = await shellCalls(electronApp);
-    expect(calls.openExternal).toEqual(['https://github.com/jmoore2333/deepseek-ocr-client']);
-    expect(calls.messageBoxes).toEqual([]);
+    expect(await shellCalls(electronApp)).toMatchObject({
+      openExternal: ['https://example.invalid/blank', 'https://github.com/jmoore2333/deepseek-ocr-client'],
+      messageBoxes: ['https://example.invalid/blank']
+    });
   });
 
   test('only files chosen in the app can be read, listed, exported or opened', async () => {

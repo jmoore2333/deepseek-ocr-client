@@ -1,6 +1,30 @@
 // Only 'electron' may be required here, so the preload also runs in a sandboxed renderer.
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+// Links never navigate the app window; one reaches the browser only through
+// a real click. This covers every link in the app document (the header links,
+// links in OCR results, anything added later) and runs before the page's own
+// handlers: the link's default action (navigate, or open a window for
+// target=_blank) is cancelled, and a trusted left click, or middle click, on
+// an https link asks main to open it. Main re-checks the URL and asks before
+// opening a site other than the project's own (openExternalSafe), and it
+// blocks every navigation and new window on its own as well.
+function routeLinkActivation(event) {
+  const target = event.target;
+  const link = target && typeof target.closest === 'function' ? target.closest('a[href], area[href]') : null;
+  if (!link) {
+    return;
+  }
+  event.preventDefault();
+  const isOpenClick = event.isTrusted && event.button === (event.type === 'auxclick' ? 1 : 0);
+  const href = typeof link.href === 'string' ? link.href : '';
+  if (isOpenClick && /^https:/i.test(href)) {
+    ipcRenderer.invoke('open-external', href).catch(() => {});
+  }
+}
+window.addEventListener('click', routeLinkActivation, true);
+window.addEventListener('auxclick', routeLinkActivation, true);
+
 function subscribe(channel, callback) {
   if (typeof callback !== 'function') {
     return () => {};
