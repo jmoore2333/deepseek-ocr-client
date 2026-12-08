@@ -46,7 +46,7 @@ else:
         TLS_TRUST = f'certifi (truststore failed: {exc})'
 
 from flask import Flask, request, jsonify, send_file, send_from_directory
-from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
+from werkzeug.exceptions import HTTPException, MethodNotAllowed, NotFound, RequestEntityTooLarge
 from werkzeug.serving import make_server
 import tempfile
 import time
@@ -141,6 +141,9 @@ _log_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(mes
 logger.addHandler(_log_handler)
 
 app = Flask(__name__)
+# A path with '//' is no route (JSON 404 not_found); werkzeug would otherwise answer it with an HTML 308 redirect
+# to the merged path, so '/outputs//etc/passwd' led to outputs/etc/passwd. Set before any route is added.
+app.url_map.merge_slashes = False
 
 # ---------------------------------------------------------------------------
 # Local API contract
@@ -277,6 +280,14 @@ def error_response(status_code, error_code, message, **extra):
 def handle_request_too_large(_exc):
     return error_response(413, 'too_large', f'The upload is larger than the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB '
                                             'limit (DEEPSEEK_OCR_MAX_UPLOAD_MB).')
+
+
+@app.errorhandler(NotFound)
+@app.errorhandler(MethodNotAllowed)
+def handle_unknown_route(_exc):
+    # An unknown route, a known route with another method or a missing output file: the JSON error body
+    # (not Flask's HTML page), like every other failure.
+    return error_response(404, 'not_found', 'Not found')
 
 
 # Global variables for model and tokenizer. They are assigned together, and only
@@ -2218,6 +2229,8 @@ def process_queue_item(item, queue_folder, done_count, total_estimate):
         else:
             with queue_lock:
                 item['current_image_path'] = item['input_path']
+            # progress_detail 'Page 1/1' like a PDF page; '(page 1/1)' is for the progress message only.
+            state['pages'] = (1, 1)
             state['detail'] = '(page 1/1)'
             report(0.0, f"{label} {item['filename']} (page 1/1)")
             result = ocr_image_file(item['input_path'], options, output_dir=item_dir, work_dir=work_dir,
@@ -2271,6 +2284,7 @@ def empty_queue_run(canceled=False):
         'failed': 0,
         'total': 0,
         'canceled': canceled,
+        'truncated': 0,
         'results': []
     })
 
@@ -2474,7 +2488,7 @@ def serve_current_page_image():
     with progress_lock:
         image_path = progress_data.get('current_page_image', '')
     if not image_path or not os.path.isfile(image_path):
-        return '', 404
+        return error_response(404, 'not_found', 'No page image is being processed.')
     directory = os.path.dirname(os.path.abspath(image_path))
     filename = os.path.basename(image_path)
     return send_from_directory(directory, filename)
