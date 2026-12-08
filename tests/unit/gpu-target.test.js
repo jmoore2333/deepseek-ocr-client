@@ -30,8 +30,8 @@ const manifest = loadRuntimeManifest(path.resolve(__dirname, '..', '..', 'requir
  */
 function fakeSpawn(script) {
   const calls = [];
-  const spawnFn = (command, args) => {
-    calls.push({ command, args });
+  const spawnFn = (command, args, options = {}) => {
+    calls.push({ command, args, cwd: options.cwd });
     const child = new EventEmitter();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
@@ -234,13 +234,15 @@ test('no nvidia-smi anywhere means no NVIDIA GPU: unsupported_hardware before an
   assert.equal(calls.length, nvidiaSmiCandidates({ platform: 'win32', env: {} }).length);
 });
 
-test('nvidia-smi on a fallback path is used when it is not on PATH', async () => {
+test('nvidia-smi in the NVSMI folder is used when System32 has none', async () => {
   const { result, calls } = await detect({
     platform: 'win32',
-    script: (command) => (command === 'nvidia-smi' ? { enoent: true } : { stdout: 'NVIDIA GeForce RTX 4070, 566.36, 8.9\n' })
+    script: (command) => (command.includes('System32') ? { enoent: true } : { stdout: 'NVIDIA GeForce RTX 4070, 566.36, 8.9\n' })
   });
   assert.equal(result.status, 'supported');
-  assert.equal(calls[1].command, 'C:\\Windows\\System32\\nvidia-smi.exe');
+  assert.equal(calls[0].command, 'C:\\Windows\\System32\\nvidia-smi.exe');
+  assert.equal(calls[1].command, 'C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe');
+  assert.equal(calls[1].cwd, 'C:\\Program Files\\NVIDIA Corporation\\NVSMI', 'spawned in its own folder, not the app\'s cwd');
 });
 
 test('a hanging nvidia-smi resolves as unknown after the timeout instead of blocking', async () => {
@@ -284,11 +286,29 @@ test('runWithTimeout reports spawn failures without throwing', async () => {
 
 test('nvidiaSmiCandidates honours SystemRoot and ProgramW6432 on Windows', () => {
   assert.deepEqual(nvidiaSmiCandidates({ platform: 'win32', env: { SystemRoot: 'D:\\WINDOWS', ProgramW6432: 'D:\\Program Files' } }), [
-    'nvidia-smi',
     'D:\\WINDOWS\\System32\\nvidia-smi.exe',
     'D:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe'
   ]);
-  assert.deepEqual(nvidiaSmiCandidates({ platform: 'linux', env: {} })[0], 'nvidia-smi');
+});
+
+// A bare name would make Windows search the current directory first, where a
+// planted nvidia-smi.exe could run; PATH is resolved here, absolute folders only.
+test('nvidiaSmiCandidates: driver folders first, then absolute PATH folders, never a bare or relative name', () => {
+  const win = nvidiaSmiCandidates({
+    platform: 'win32',
+    env: { Path: 'C:\\Windows\\system32;;.;relative\\dir;"D:\\Tools\\NV";\\drive-relative;C:rel;\\\\server\\share\\bin' }
+  });
+  assert.deepEqual(win, [
+    'C:\\Windows\\System32\\nvidia-smi.exe',
+    'C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe',
+    'D:\\Tools\\NV\\nvidia-smi.exe',
+    '\\\\server\\share\\bin\\nvidia-smi.exe'
+  ]);
+  const linux = nvidiaSmiCandidates({ platform: 'linux', env: { PATH: '/usr/bin:.::bin:/opt/nvidia/bin:/usr/local/bin' } });
+  assert.deepEqual(linux, ['/usr/bin/nvidia-smi', '/usr/local/bin/nvidia-smi', '/opt/nvidia/bin/nvidia-smi']);
+  for (const candidate of [...win, ...linux]) {
+    assert.ok(path.win32.isAbsolute(candidate) || path.posix.isAbsolute(candidate), candidate);
+  }
 });
 
 test('archListSupports: same-major cubins and PTX forward compatibility', () => {

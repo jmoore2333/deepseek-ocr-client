@@ -81,6 +81,49 @@ function hermeticEnv(cacheDir, extra) {
   return { ...env, UV_NO_CONFIG: '1', UV_CACHE_DIR: cacheDir, UV_NO_PROGRESS: '1', ...extra };
 }
 
+// The uv cache supplies the hashes written into the locks, so another local
+// user must not be able to write to it: a fixed name under the shared temp
+// folder (/tmp) could be created and filled first. Problem text, or null.
+function privateDirProblem(dir, { platform = process.platform, uid = process.getuid ? process.getuid() : null } = {}) {
+  let stats;
+  try {
+    stats = fs.lstatSync(dir);
+  } catch (error) {
+    return `cannot be read (${error.code || error.message})`;
+  }
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    return 'is not a real folder (a link or a file)';
+  }
+  if (platform === 'win32' || uid === null) {
+    return null; // Windows temp and profile folders are per user.
+  }
+  if (stats.uid !== uid) {
+    return 'belongs to another user';
+  }
+  if ((stats.mode & 0o022) !== 0) {
+    return 'is writable by other users (chmod 700 it)';
+  }
+  return null;
+}
+
+// Default: a private cache inside this run's mkdtemp folder (removed at the end).
+// DEEPSEEK_OCR_LOCK_CACHE_DIR keeps a cache between runs, if it is private.
+function prepareCacheDir(scratchDir, env = process.env, checkOptions = {}) {
+  const requested = env.DEEPSEEK_OCR_LOCK_CACHE_DIR;
+  if (!requested) {
+    const dir = path.join(scratchDir, 'uv-cache');
+    fs.mkdirSync(dir, { mode: 0o700 });
+    return dir;
+  }
+  const dir = path.resolve(requested);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const problem = privateDirProblem(dir, checkOptions);
+  if (problem) {
+    throw new Error(`DEEPSEEK_OCR_LOCK_CACHE_DIR ${dir} ${problem}; use a private folder or unset it.`);
+  }
+  return dir;
+}
+
 function checkUvVersion(manifest) {
   if (!fs.existsSync(UV_BINARY)) {
     throw new Error(`${UV_BINARY} is missing. Run scripts/download-uv.sh (or .ps1) first.`);
@@ -123,10 +166,10 @@ function main() {
   if (jobs.length === 0) {
     throw new Error('No lock matches --only');
   }
-  const cacheDir = process.env.DEEPSEEK_OCR_LOCK_CACHE_DIR || path.join(os.tmpdir(), 'deepseek-ocr-lock-cache');
   const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deepseek-ocr-locks-'));
   let failures = 0;
   try {
+    const cacheDir = prepareCacheDir(scratchDir);
     for (const job of jobs) {
       const lockPath = path.join(REQUIREMENTS_DIR, ...job.lock.split('/'));
       const outputPath = options.check ? path.join(scratchDir, `${job.name}.txt`) : lockPath;
@@ -164,9 +207,13 @@ function main() {
   }
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(error.message);
-  process.exitCode = 1;
+if (require.main === module) {
+  try {
+    main();
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }
+
+module.exports = { prepareCacheDir, privateDirProblem };
