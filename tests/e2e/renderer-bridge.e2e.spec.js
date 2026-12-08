@@ -72,7 +72,7 @@ test.describe('Renderer bridge', () => {
   });
 
   test('the renderer cannot reach the backend directly; images come through ocr-backend:', async () => {
-    writeFileEnsuringDir(path.join(profile.dataDir, 'outputs', 'images', 'figure 1.png'), PNG_1X1);
+    writeFileEnsuringDir(path.join(profile.dataDir, 'outputs', 'single_1', 'images', 'figure 1.png'), PNG_1X1);
     ({ electronApp, window } = await launchApp(profile));
     const record = readDiscoveryFile(profile.userDataDir);
 
@@ -116,8 +116,8 @@ test.describe('Renderer bridge', () => {
       image.src = src;
     }))), [
       'ocr-backend://local/current_page_image?t=1',
-      'ocr-backend://local/outputs/images/figure%201.png?t=2',
-      'ocr-backend://local/outputs/images/missing.png?t=3'
+      'ocr-backend://local/outputs/single_1/images/figure%201.png?t=2',
+      'ocr-backend://local/outputs/single_1/images/missing.png?t=3'
     ]);
     expect(imageWidths).toEqual([1, 1, -1]);
 
@@ -131,7 +131,7 @@ test.describe('Renderer bridge', () => {
       return results;
     }, [
       'ocr-backend://local/current_page_image?t=1',
-      'ocr-backend://local/outputs/images/figure%201.png',
+      'ocr-backend://local/outputs/single_1/images/figure%201.png',
       'ocr-backend://local/../x',
       'ocr-backend://local/etc/passwd',
       'ocr-backend://local/health',
@@ -143,7 +143,7 @@ test.describe('Renderer bridge', () => {
     ]);
     expect(Object.fromEntries(Object.entries(statuses).map(([url, { status }]) => [url, status]))).toEqual({
       'ocr-backend://local/current_page_image?t=1': 200,
-      'ocr-backend://local/outputs/images/figure%201.png': 200,
+      'ocr-backend://local/outputs/single_1/images/figure%201.png': 200,
       'ocr-backend://local/../x': 404,
       'ocr-backend://local/etc/passwd': 404,
       'ocr-backend://local/health': 404,
@@ -159,8 +159,12 @@ test.describe('Renderer bridge', () => {
   test('untrusted OCR markdown renders without active content', async () => {
     const markdownFile = path.join(profile.root, 'malicious.md');
     fs.writeFileSync(markdownFile, MALICIOUS_MARKDOWN, 'utf-8');
-    writeFileEnsuringDir(path.join(profile.dataDir, 'outputs', 'images', 'figure 1.png'), PNG_1X1);
-    ({ electronApp, window } = await launchApp({ ...profile, env: { MOCK_DOCUMENT_MARKDOWN_FILE: markdownFile } }));
+    const figuresDir = path.join(profile.root, 'figures');
+    writeFileEnsuringDir(path.join(figuresDir, 'figure 1.png'), PNG_1X1);
+    ({ electronApp, window } = await launchApp({
+      ...profile,
+      env: { MOCK_DOCUMENT_MARKDOWN_FILE: markdownFile, MOCK_DOCUMENT_FIGURES_DIR: figuresDir }
+    }));
     await electronApp.evaluate(({ shell }) => {
       global.__openedExternal = [];
       shell.openExternal = async (url) => {
@@ -195,7 +199,8 @@ test.describe('Renderer bridge', () => {
     expect(report.targetAttributes).toEqual([]);
     expect(report.hrefs.filter((href) => href && /^\s*javascript:/i.test(href))).toEqual([]);
     expect(report.imageSources).toHaveLength(1);
-    expect(report.imageSources[0]).toMatch(/^ocr-backend:\/\/local\/outputs\/images\/figure%201\.png\?t=\d+$/);
+    // The figure in this run's own folder.
+    expect(report.imageSources[0]).toMatch(/^ocr-backend:\/\/local\/outputs\/single_\d{8}_\d{6}_\d{3}\/images\/figure%201\.png\?t=\d+$/);
     expect(report.colspan).toBe('2');
     expect(report.rowspan).toBe('2');
     expect(report.pwned).toBeNull();

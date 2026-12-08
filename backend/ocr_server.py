@@ -1573,19 +1573,43 @@ def save_upload(file_storage, target_dir):
 # ---------------------------------------------------------------------------
 
 
-def create_queue_output_folder():
-    """A new folder for one queue run, never an existing one (millisecond names plus a counter)."""
+# Every run gets its own new folder in outputs/: queue_<timestamp> for a queue run,
+# single_<timestamp> for one /ocr request. Retention (lib/retention.js, the MCP
+# server) lists exactly these two kinds; nothing ever writes into an older run.
+QUEUE_RUN_PREFIX = 'queue_'
+SINGLE_RUN_PREFIX = 'single_'
+
+
+def create_run_folder(prefix):
+    """A new folder outputs/<prefix><timestamp>, never an existing one (millisecond names plus a counter)."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]
     for attempt in range(1000):
-        name = f'queue_{stamp}' if attempt == 0 else f'queue_{stamp}_{attempt}'
+        name = f'{prefix}{stamp}' if attempt == 0 else f'{prefix}{stamp}_{attempt}'
         path = os.path.join(OUTPUT_DIR, name)
         try:
             os.mkdir(path)
             return path
         except FileExistsError:
             continue
-    raise RuntimeError('Could not create a new queue output folder.')
+    raise RuntimeError(f"Could not create a new {prefix.rstrip('_')} output folder.")
+
+
+def create_queue_output_folder():
+    """A new folder for one queue run."""
+    return create_run_folder(QUEUE_RUN_PREFIX)
+
+
+def publish_single_run(staging_dir):
+    """Move a finished /ocr result out of scratch into a new outputs/single_<timestamp> folder; returns it.
+
+    The result is written in scratch first, so a failed request leaves no folder
+    behind and no earlier result is ever replaced.
+    """
+    run_dir = create_run_folder(SINGLE_RUN_PREFIX)
+    for name in sorted(os.listdir(staging_dir)):
+        shutil.move(os.path.join(staging_dir, name), os.path.join(run_dir, name))
+    return run_dir
 
 
 def format_queue_progress_detail(current_page=None, total_pages=None, paused=False):
@@ -1888,7 +1912,8 @@ def perform_ocr():
                 raise
 
         update_progress('processing', 'ocr', 'Starting OCR...', 1)
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        staging_dir = os.path.join(work_dir, 'result')
+        os.makedirs(staging_dir)
         if input_kind == 'pdf':
             page_state = {'index': 0, 'total': 1, 'number': 1, 'image': ''}
 
@@ -1904,15 +1929,18 @@ def perform_ocr():
                                 f"({page_state['index'] + 1}/{page_state['total']})...", percent, len(text), text,
                                 current_page_image=page_state['image'])
 
-            result = ocr_pdf_file(input_path, options, output_dir=OUTPUT_DIR, work_dir=work_dir, on_page=on_page,
+            result = ocr_pdf_file(input_path, options, output_dir=staging_dir, work_dir=work_dir, on_page=on_page,
                                   on_text=on_text)
         else:
             def on_text(text):
                 update_progress('processing', 'ocr', 'Generating OCR...', estimate_stream_progress(len(text)),
                                 len(text), text)
 
-            result = ocr_image_file(input_path, options, output_dir=OUTPUT_DIR, work_dir=work_dir, on_text=on_text)
+            result = ocr_image_file(input_path, options, output_dir=staging_dir, work_dir=work_dir, on_text=on_text)
         result.pop('stopped', None)
+        run_dir = publish_single_run(staging_dir)
+        result['output_dir'] = run_dir
+        result['run_folder'] = os.path.basename(run_dir)
         if not result['result'].strip():
             result['warnings'].append('The model returned no text for this file.')
         logger.info("OCR inference completed successfully")

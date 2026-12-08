@@ -608,7 +608,7 @@ test.describe('Results retention (D8)', () => {
     const now = new Date();
     fs.utimesSync(path.join(outputsDir, 'queue_20250201_000000'), now, now);
     await window.locator('#retention-dialog-confirm').click();
-    await expect(window.locator('#retention-status')).toContainText('Deleted 1 queue run');
+    await expect(window.locator('#retention-status')).toContainText('Deleted 1 run');
     await expect(window.locator('#retention-status')).toContainText('Kept 1 run (changed since the preview)');
 
     expect(fs.existsSync(path.join(outputsDir, 'queue_20250101_000000'))).toBe(false);
@@ -725,8 +725,8 @@ test.describe('Results retention (D8)', () => {
     expect(fs.existsSync(path.join(outputsDir, 'queue_20261201_000000'))).toBe(true);
     // Reported in the message area (both modes) and in the retention panel.
     await expect(window.locator('#message-banner .message-card.info')).toContainText('Cleanup at startup');
-    await expect(window.locator('#message-banner .message-card.info')).toContainText('Deleted 1 queue run');
+    await expect(window.locator('#message-banner .message-card.info')).toContainText('Deleted 1 run');
     await useAdvancedMode(window);
-    await expect(window.locator('#retention-status')).toContainText('At startup: Deleted 1 queue run');
+    await expect(window.locator('#retention-status')).toContainText('At startup: Deleted 1 run');
   });
 });

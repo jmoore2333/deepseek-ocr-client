@@ -34,14 +34,14 @@ describe('retention wording', () => {
     assert.match(describeRetentionLimits({ outputRetentionDays: 0, maxQueueRuns: 0 }), /^Unlimited/);
     assert.equal(
       describeRetentionLimits({ outputRetentionDays: 30, maxQueueRuns: 40 }),
-      'Cleanup deletes queue runs older than 30 days, and runs beyond the newest 40 runs.'
+      'Cleanup deletes runs older than 30 days, and runs beyond the newest 40 runs.'
     );
   });
 
   it('lists every run of a preview with date, size and reason', () => {
     const view = describePreview(PREVIEW);
     assert.equal(view.empty, false);
-    assert.equal(view.heading, 'Delete 2 queue runs?');
+    assert.equal(view.heading, 'Delete 2 runs?');
     assert.deepEqual(view.rows.map((row) => [row.id, row.size]), [
       ['queue_20260101_000000', '1.0 MB'],
       ['queue_20260102_000000', '2.0 MB']
@@ -61,7 +61,7 @@ describe('retention wording', () => {
   it('states what startup cleanup deletes at every launch', () => {
     const text = describeStartupCleanup({ outputRetentionDays: 30, maxQueueRuns: 40 }, '/data/outputs', PREVIEW);
     assert.equal(text.allowed, true);
-    assert.match(text.body, /Every time the app starts, it will permanently delete the queue result folders \(queue_…\) in \/data\/outputs that are older than 30 days, and the runs beyond the newest 40 runs/);
+    assert.match(text.body, /Every time the app starts, it will permanently delete the result folders \(queue_… and single_…\) in \/data\/outputs that are older than 30 days, and the runs beyond the newest 40 runs/);
     assert.equal(text.now, 'Right now that would delete 2 runs (3.0 MB).');
     assert.equal(describeStartupCleanup({ outputRetentionDays: 0, maxQueueRuns: 0 }, '/x').allowed, false);
   });
@@ -74,7 +74,7 @@ describe('retention wording', () => {
         skipped: [{ id: 'queue_b', reason: 'no-longer-matches' }],
         errors: [{ id: 'queue_c', message: 'EBUSY' }]
       }),
-      'Deleted 1 queue run (2.0 KB). Kept 1 run (changed since the preview). 1 run could not be deleted.'
+      'Deleted 1 run (2.0 KB). Kept 1 run (changed since the preview). 1 run could not be deleted.'
     );
   });
 });
@@ -132,7 +132,7 @@ describe('describeStartupNotices', () => {
       startupCleanupNeedsConfirmation: false,
       lastStartupCleanup: { removedQueueRuns: 3, removedQueueBytes: 3 * 1024 * 1024, skipped: [], errors: [] }
     });
-    assert.deepEqual(deleted, { tone: 'info', title: 'Cleanup at startup', text: 'Deleted 3 queue runs (3.0 MB).' });
+    assert.deepEqual(deleted, { tone: 'info', title: 'Cleanup at startup', text: 'Deleted 3 runs (3.0 MB).' });
 
     const [failed] = describeStartupNotices({
       lastStartupCleanup: { removedQueueRuns: 0, removedQueueBytes: 0, skipped: [], errors: [{ id: 'queue_1', message: 'EBUSY' }] }

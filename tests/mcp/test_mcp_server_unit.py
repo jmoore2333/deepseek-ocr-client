@@ -346,7 +346,8 @@ class RunFolderTests(TempDirTestCase):
         super().setUp()
         self.outputs = self.root / "data" / "outputs"
         now = time.time()
-        for name, age in (("queue_20250101_000000", 40), ("queue_20260101_000000", 1), ("other_dir", 40)):
+        for name, age in (("queue_20250101_000000", 40), ("queue_20260101_000000", 1), ("single_20260102_000000_000", 3),
+                          ("other_dir", 40)):
             run = self.outputs / name / "file_001"
             run.mkdir(parents=True)
             (run / "result.mmd").write_text("text", encoding="utf-8")
@@ -358,17 +359,22 @@ class RunFolderTests(TempDirTestCase):
         if SYMLINKS:
             os.symlink(self.external, self.outputs / "queue_link", target_is_directory=True)
 
-    def test_listing_has_only_real_queue_folders_newest_first(self):
-        runs = server.list_queue_runs(self.outputs)
-        self.assertEqual([run.name for run in runs], ["queue_20260101_000000", "queue_20250101_000000"])
-        self.assertEqual(server.list_queue_runs(self.root / "missing"), [])
+    def test_listing_has_only_real_run_folders_newest_first(self):
+        runs = server.list_run_folders(self.outputs)
+        self.assertEqual([run.name for run in runs],
+                         ["queue_20260101_000000", "single_20260102_000000_000", "queue_20250101_000000"])
+        self.assertEqual([server.describe_run_folder(run)["kind"] for run in runs], ["queue", "single", "queue"])
+        self.assertEqual(server.list_run_folders(self.root / "missing"), [])
 
     def test_name_validation(self):
         names, rejected = server.validate_run_folder_names(
             [
                 "queue_20250101_000000",
                 str(self.outputs / "queue_20250101_000000"),
+                "single_20260102_000000_000",
                 "queue_",
+                "single_",
+                "singles_x",
                 "queue_../x",
                 "../queue_x",
                 str(self.root / "queue_elsewhere"),
@@ -379,8 +385,8 @@ class RunFolderTests(TempDirTestCase):
             ],
             self.outputs,
         )
-        self.assertEqual(names, ["queue_20250101_000000"])
-        self.assertEqual(len(rejected), 8)
+        self.assertEqual(names, ["queue_20250101_000000", "single_20260102_000000_000"])
+        self.assertEqual(len(rejected), 10)
 
     def test_plan_and_delete_only_named_real_folders(self):
         requested = ["queue_20250101_000000", "queue_link", "queue_file.txt", "queue_missing", "other_dir"]

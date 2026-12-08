@@ -581,8 +581,14 @@ def check_single_file(client, inputs):
     check(image["status"] == "completed" and image["input_type"] == "image", "an image is OCR'd directly")
     check(bool(image.get("text")) and "result" not in image, "the text is returned once (no 'result' duplicate)")
     check("raw_tokens" not in image, "raw tokens are only returned on request")
+    folder = Path(image.get("output_dir") or "")
+    check(re.fullmatch(r"single_\d{8}_\d{6}_\d{3}(_\d+)?", folder.name) is not None and folder.is_dir(),
+          f"the image result is saved in its own single_* folder (got {image.get('output_dir')})")
+    check(image.get("result_file") == str(folder / "result.mmd"), "the result names its file")
     with_tokens = ok(client, "ocr_process_file", {"file_path": str(inputs["png"]), "include_raw_tokens": True})
     check(bool(with_tokens.get("raw_tokens")), "include_raw_tokens returns the raw tokens")
+    check(with_tokens.get("output_dir") not in (None, image.get("output_dir")) and (folder / "result.mmd").is_file(),
+          "a second image gets a new folder and the first result stays")
     pdf = ok(client, "ocr_process_file", {"file_path": str(inputs["pdfs"][0]), "timeout_seconds": 60}, timeout=90)
     check(pdf["status"] == "completed" and pdf["input_type"] == "pdf", "a PDF is processed through the queue")
     check(bool(pdf.get("queue_folder")), "the PDF result names its queue folder")
@@ -594,12 +600,14 @@ def check_single_file(client, inputs):
 def check_retention(client, outputs_dir, external_target, policy_file):
     step("results cleanup: preview, confirmation, exact deletion")
     names = {run["name"] for run in ok(client, "outputs_list_runs")["runs"]}
-    # The mock writes a real queue_<date>_<time>_<ms> run for every queue run of the earlier steps.
-    smoke_runs = {name for name in names if re.fullmatch(r"queue_\d{8}_\d{6}(_\d{3})?", name)}
-    check(bool(smoke_runs), f"the queue runs of the earlier steps are listed (got {sorted(names)})")
+    # The mock writes a real <kind>_<date>_<time>_<ms> folder for every run of the earlier steps:
+    # queue_ for queue runs, single_ for single images.
+    smoke_runs = {name for name in names if re.fullmatch(r"(queue|single)_\d{8}_\d{6}(_\d{3})?(_\d+)?", name)}
+    check(any(name.startswith("queue_") for name in smoke_runs), f"the queue runs of the earlier steps are listed (got {sorted(names)})")
+    check(any(name.startswith("single_") for name in smoke_runs), f"the single runs of the earlier steps are listed (got {sorted(names)})")
     check(
         names - smoke_runs == {"queue_old_a", "queue_old_b", "queue_recent"},
-        f"only real queue_* folders are listed (got {sorted(names)})",
+        f"only real run folders are listed (got {sorted(names)})",
     )
 
     unlimited = ok(client, "retention_cleanup_preview")

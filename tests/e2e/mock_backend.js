@@ -25,6 +25,8 @@
 // Test switches (environment):
 //   MOCK_WRONG_INSTANCE=1               /health reports another instance id
 //   MOCK_DOCUMENT_MARKDOWN_FILE=<file>   document-mode OCR returns this markdown
+//   MOCK_DOCUMENT_FIGURES_DIR=<dir>      document-mode OCR saves copies of the files
+//                                        in <dir> as the run's figures (images/)
 //   MOCK_BIND_ERROR_ONCE_FILE=<file>     if <file> does not exist yet: create it,
 //                                        then fail like a taken port (exit 98)
 //   MOCK_IMPORT_ERROR_ONCE_FILE=<file>   likewise, but fail like a missing Python
@@ -648,10 +650,11 @@ function writeItemMetadata(itemDir, item, result, status, error = null) {
   fs.writeFileSync(path.join(itemDir, 'metadata.json'), JSON.stringify(metadata, null, 2), 'utf-8');
 }
 
-// queue_YYYYmmdd_HHMMSS_fff (UTC here), with _1, _2, ... when the name is taken.
-function createQueueFolder() {
+// <prefix>YYYYmmdd_HHMMSS_fff (UTC here), with _1, _2, ... when the name is taken:
+// queue_ for a queue run, single_ for one /ocr request, as in ocr_server.create_run_folder.
+function createRunFolder(prefix) {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '_').replace('.', '_').replace('Z', '');
-  const base = path.join(OUTPUT_DIR || DATA_DIR, `queue_${stamp}`);
+  const base = path.join(OUTPUT_DIR || DATA_DIR, `${prefix}${stamp}`);
   fs.mkdirSync(path.dirname(base), { recursive: true });
   for (let counter = 0; ; counter += 1) {
     const candidate = counter ? `${base}_${counter}` : base;
@@ -743,7 +746,7 @@ async function processMockQueue() {
   if (!queueItems.some((item) => item.status === 'pending')) {
     return { results: [], queueFolder: null, canceled: false };
   }
-  const queueFolder = createQueueFolder();
+  const queueFolder = createRunFolder('queue_');
   const results = [];
   let canceled = false;
   // Items added during the run are picked up; removed ones are skipped.
@@ -941,7 +944,19 @@ async function handleRequest(req, res) {
       }
       // The override is part of the result, so the files on disk match the response.
       const result = { ...mockOcrResult(filename, options), ...(override || {}) };
-      result.result_files = OUTPUT_DIR ? writeResultFiles(OUTPUT_DIR, options.prompt_type, result) : [];
+      // Each success gets a new outputs/single_<timestamp> folder, like ocr_server.publish_single_run.
+      if (OUTPUT_DIR) {
+        const runDir = createRunFolder('single_');
+        const figuresDir = process.env.MOCK_DOCUMENT_FIGURES_DIR;
+        if (figuresDir && options.prompt_type === 'document') {
+          fs.cpSync(figuresDir, path.join(runDir, 'images'), { recursive: true });
+        }
+        result.result_files = writeResultFiles(runDir, options.prompt_type, result);
+        result.output_dir = runDir;
+        result.run_folder = path.basename(runDir);
+      } else {
+        result.result_files = [];
+      }
       log('INFO', `OCR finished for ${filename}`);
       sendJson(res, {
         status: 'success',

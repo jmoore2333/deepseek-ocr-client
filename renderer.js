@@ -217,14 +217,16 @@ const MARKDOWN_SANITIZE_CONFIG = {
     FORBID_ATTR: ['style', 'srcset', 'formaction', 'target']
 };
 const OUTPUT_IMAGE_SOURCE = /^images\/([^/\\?#]+)$/;
+// The run folder a single result was saved in (the backend's run_folder).
+const RUN_FOLDER_NAME = /^single_[A-Za-z0-9][A-Za-z0-9._-]*$/;
 // Block elements whose direction follows their own text (Arabic, Hebrew, mixed).
 const DIRECTIONAL_BLOCKS = 'p, h1, h2, h3, h4, h5, h6, li, pre, dt, dd, th, td, caption';
 const DIRECTIONAL_CONTAINERS = 'ul, ol, blockquote, table, dl';
 
-// images/<name> -> the backend's output image through the ocr-backend: scheme.
-function toOutputImageUrl(source, cacheBuster) {
+// images/<name> -> the figure in the run's folder, through the ocr-backend: scheme.
+function toOutputImageUrl(source, cacheBuster, runFolder) {
     const match = OUTPUT_IMAGE_SOURCE.exec(source);
-    if (!match) {
+    if (!match || typeof runFolder !== 'string' || !RUN_FOLDER_NAME.test(runFolder)) {
         return null;
     }
     let name;
@@ -236,17 +238,17 @@ function toOutputImageUrl(source, cacheBuster) {
     if (!name || name === '.' || name === '..' || /[/\\]/.test(name)) {
         return null;
     }
-    return `ocr-backend://local/outputs/images/${encodeURIComponent(name)}?t=${cacheBuster}`;
+    return `ocr-backend://local/outputs/${runFolder}/images/${encodeURIComponent(name)}?t=${cacheBuster}`;
 }
 
-function renderMarkdownInto(container, markdownText) {
+function renderMarkdownInto(container, markdownText, runFolder) {
     const html = window.marked.parse(markdownText || '', { breaks: true });
     const template = document.createElement('template');
     template.innerHTML = window.DOMPurify.sanitize(html, MARKDOWN_SANITIZE_CONFIG);
     const cacheBuster = Date.now();
     for (const image of template.content.querySelectorAll('img')) {
         const source = image.getAttribute('src') || '';
-        const outputUrl = toOutputImageUrl(source, cacheBuster);
+        const outputUrl = toOutputImageUrl(source, cacheBuster, runFolder);
         if (outputUrl) {
             image.setAttribute('src', outputUrl);
         } else if (!/^data:image\//i.test(source)) {
@@ -1930,10 +1932,10 @@ function renderPlainText(text) {
     setResultLanguage(resultsContent, text);
 }
 
-function renderDocument(markdownText) {
+function renderDocument(markdownText, runFolder) {
     resultsContent.classList.remove('is-plain');
     resultsContent.classList.add('is-document');
-    renderMarkdownInto(resultsContent, markdownText);
+    renderMarkdownInto(resultsContent, markdownText, runFolder);
     setResultLanguage(resultsContent, markdownText);
 }
 
@@ -1965,7 +1967,7 @@ function showSingleResult(data, run) {
     let resultText;
     if (runPromptType === 'document') {
         resultText = textOf(data.result);
-        renderDocument(resultText);
+        renderDocument(resultText, data.run_folder);
     } else if (runPromptType === 'ocr') {
         // The backend's normalized text is complete; raw tokens feed the overlay,
         // and the text only when the result is blank (torch before F33).

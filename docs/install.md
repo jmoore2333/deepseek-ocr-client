@@ -118,7 +118,8 @@ chmod +x DeepSeek-OCR-2-Client-<version>-linux-x86_64.AppImage
 ## Where your data is
 
 The app keeps its Python environment, the downloaded model and **all OCR results**
-(the `outputs` folder, one `queue_<date>_<time>` folder per queue run) in its
+(the `outputs` folder: one `queue_<date>_<time>` folder per queue run and one
+`single_<date>_<time>` folder per single OCR) in its
 data folder:
 
 | System | Data folder |

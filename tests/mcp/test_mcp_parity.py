@@ -118,7 +118,7 @@ class NodeTestCase(unittest.TestCase):
 
 class RetentionParityTests(NodeTestCase):
     def build_outputs(self, folder: Path, now: float) -> None:
-        """queue_* runs of distinct ages plus things retention must never touch."""
+        """queue_* and single_* runs of distinct ages plus things retention must never touch."""
         folder.mkdir(parents=True)
         for index, age_days in enumerate((0, 1, 3, 7, 8, 29, 30.5, 31, 90, 400)):
             run = folder / f"queue_2026010{index}_000000"
@@ -126,6 +126,16 @@ class RetentionParityTests(NodeTestCase):
             (run / "file_001" / "result.mmd").write_text("x" * (index + 1), encoding="utf-8")
             stamp = now - age_days * DAY - index  # distinct mtimes, so the order is unambiguous
             os.utime(run, (stamp, stamp))
+        # Single runs count like queue runs.
+        for index, age_days in enumerate((0.5, 6, 45)):
+            run = folder / f"single_2026010{index}_000000_000"
+            run.mkdir()
+            (run / "result.txt").write_text("y" * (index + 1), encoding="utf-8")
+            stamp = now - age_days * DAY - 20 - index
+            os.utime(run, (stamp, stamp))
+        old_single = now - 500 * DAY
+        (folder / "single_").mkdir()  # not a run: the prefix alone
+        os.utime(folder / "single_", (old_single, old_single))
         # Same time: the run limit keeps the first by name, in both.
         for name in ("queue_tie_b", "queue_tie_a"):
             (folder / name).mkdir()
@@ -243,7 +253,7 @@ class RetentionParityTests(NodeTestCase):
             self.build_outputs(py_dir, now)
             cases.append({"dir": str(js_dir), "policy": policy, "nowMs": now * 1000,
                           "before": sorted(os.listdir(js_dir))})
-            runs = server.list_queue_runs(py_dir)
+            runs = server.list_run_folders(py_dir)
             selected = server.select_expired_runs(runs, server.normalize_retention_policy(policy), now)
             expected_python.append(sorted(run.name for run in selected))
         selected_js = run_node(RETENTION_SCRIPT, RETENTION_JS, {"normalize": [], "apply": cases})["selected"]

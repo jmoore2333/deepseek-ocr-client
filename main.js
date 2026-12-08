@@ -997,7 +997,7 @@ function runStartupRetention(paths) {
     if (result.ran) {
       lastStartupCleanupReport = { ...result.report, scannedAt: formatLocalTimestamp() };
       appendMainLog('info', 'retention', `Startup cleanup: ${JSON.stringify(lastStartupCleanupReport)}`);
-      console.log(`[cleanup] Removed ${result.report.removedQueueRuns} queue runs`);
+      console.log(`[cleanup] Removed ${result.report.removedQueueRuns} runs`);
     }
   } catch (error) {
     appendMainLog('warn', 'retention', `Retention cleanup failed: ${error.message}`);
@@ -1587,18 +1587,23 @@ async function exportDiagnosticsBundle() {
   return { success: true, filePath: saveResult.filePath };
 }
 
+// The figures come from the last single run's own folder (outputs/single_…),
+// as main recorded it from the backend's answer; never a path from the renderer.
 async function saveDocumentZip(markdownText) {
-  const imagesDir = path.join(getAppPaths().outputsDir, 'images');
+  const runFolder = ipcGuard.getRecordedSingleRunFolder();
   const zip = new JSZip();
   const zipEntryDate = getZipEntryLocalDate();
   zip.file('output.md', markdownText || '', { date: zipEntryDate });
 
   const imageNames = parseMarkdownImageNames(markdownText || '');
-  if (imageNames.length > 0) {
+  if (imageNames.length > 0 && runFolder) {
+    const imagesDir = path.join(runFolder, 'images');
     const imageFolder = zip.folder('images');
     for (const imageName of imageNames) {
       const imagePath = path.join(imagesDir, imageName);
-      if (fs.existsSync(imagePath) && fs.statSync(imagePath).isFile()) {
+      // lstat: a link planted in place of a figure is not followed.
+      const stats = fs.lstatSync(imagePath, { throwIfNoEntry: false });
+      if (stats && stats.isFile()) {
         imageFolder.file(imageName, fs.readFileSync(imagePath), { date: zipEntryDate });
       }
     }

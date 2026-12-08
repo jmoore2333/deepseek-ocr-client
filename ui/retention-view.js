@@ -34,7 +34,7 @@
   function describeRetentionLimits(criteria) {
     const { days, runs } = limitsOf(criteria);
     if (days === 0 && runs === 0) {
-      return 'Unlimited: queue results are kept until you delete them.';
+      return 'Unlimited: results are kept until you delete them.';
     }
     const parts = [];
     if (days > 0) {
@@ -43,7 +43,7 @@
     if (runs > 0) {
       parts.push(`beyond the newest ${plural(runs, 'run')}`);
     }
-    return `Cleanup deletes queue runs ${parts.join(', and runs ')}.`;
+    return `Cleanup deletes runs ${parts.join(', and runs ')}.`;
   }
 
   const REASON_LABELS = {
@@ -78,7 +78,7 @@
       return {
         empty: true,
         heading: 'Nothing to clean up',
-        intro: 'Retention is unlimited, so no queue results are selected for deletion. Set a number of days or runs first.',
+        intro: 'Retention is unlimited, so no results are selected for deletion. Set a number of days or runs first.',
         rows: [],
         total: '',
         confirmLabel: ''
@@ -88,7 +88,7 @@
       return {
         empty: true,
         heading: 'Nothing to clean up',
-        intro: `No queue runs in ${outputsDir} match these limits. ${describeRetentionLimits(criteria)}`,
+        intro: `No runs in ${outputsDir} match these limits. ${describeRetentionLimits(criteria)}`,
         rows: [],
         total: '',
         confirmLabel: ''
@@ -97,7 +97,7 @@
     const totalBytes = Number(preview.totalBytes) || 0;
     return {
       empty: false,
-      heading: `Delete ${plural(runs.length, 'queue run')}?`,
+      heading: `Delete ${plural(runs.length, 'run')}?`,
       intro: `These folders in ${outputsDir} will be permanently deleted. Nothing else is touched, and runs created after this list are kept.`,
       rows: runs.map((run) => ({
         id: String(run.id),
@@ -141,7 +141,7 @@
     }
     return {
       heading: 'Turn on cleanup at startup?',
-      body: `Every time the app starts, it will permanently delete the queue result folders (queue_…) in ${where} ${parts.join(', and the runs ')}, without asking again. Deleted results cannot be recovered.`,
+      body: `Every time the app starts, it will permanently delete the result folders (queue_… and single_…) in ${where} ${parts.join(', and the runs ')}, without asking again. Deleted results cannot be recovered.`,
       now,
       allowed: true
     };
@@ -150,13 +150,13 @@
   const SKIP_LABELS = {
     'no-longer-matches': 'changed since the preview',
     'not-found': 'already gone',
-    'not-a-queue-run': 'not a queue run'
+    'not-a-run': 'not a run folder'
   };
 
   // One status line for a cleanup (or startup cleanup) report.
   function describeCleanupReport(report) {
     const removed = Number(report && report.removedQueueRuns) || 0;
-    const parts = [`Deleted ${plural(removed, 'queue run')} (${format.formatBytes(Number(report && report.removedQueueBytes) || 0)}).`];
+    const parts = [`Deleted ${plural(removed, 'run')} (${format.formatBytes(Number(report && report.removedQueueBytes) || 0)}).`];
     const skipped = Array.isArray(report && report.skipped) ? report.skipped : [];
     if (skipped.length > 0) {
       const reasons = [...new Set(skipped.map((entry) => SKIP_LABELS[entry.reason] || entry.reason))];

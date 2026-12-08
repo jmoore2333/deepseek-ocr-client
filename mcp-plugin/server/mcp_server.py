@@ -27,8 +27,8 @@ Safety: no tool deletes OCR results unless the call names the exact run
 folders, sets confirm=true and passes the confirmation_id of the list the user
 was shown (from retention_cleanup_preview, or from retention_cleanup_run's
 confirmation_required answer); the id expires after 15 minutes and stops
-matching when a folder changes. Only queue_* folders directly inside
-<data dir>/outputs can be deleted, symlinks are never followed, and no tool can
+matching when a folder changes. Only run folders (queue_* and single_*) directly
+inside <data dir>/outputs can be deleted, symlinks are never followed, and no tool can
 turn on the app's startup cleanup. Diagnostics are redacted like the app's own
 export (no document text or names, no home path, no token).
 """
@@ -74,9 +74,10 @@ DISCOVERY_FILE_NAME = "backend.json"
 RETENTION_POLICY_FILE = "retention-policy.json"
 OUTPUTS_DIR_NAME = "outputs"
 DIAGNOSTICS_DIR_NAME = "diagnostics"
-QUEUE_RUN_PREFIX = "queue_"
-# Run folders are named queue_<timestamp>; deletion accepts nothing else.
-RUN_FOLDER_NAME_PATTERN = re.compile(r"queue_[A-Za-z0-9][A-Za-z0-9._-]*")
+# Every run has its own folder: queue_<timestamp> for a queue run, single_<timestamp>
+# for one OCR (backend/ocr_server.py create_run_folder). Deletion accepts nothing else.
+RUN_FOLDER_PREFIXES = ("queue_", "single_")
+RUN_FOLDER_NAME_PATTERN = re.compile(r"(?:queue|single)_[A-Za-z0-9][A-Za-z0-9._-]*")
 ENV_OVERRIDE_SOURCE = "DEEPSEEK_OCR_URL/DEEPSEEK_OCR_API_TOKEN"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 SUPPORTED_PLATFORMS = "Apple Silicon Mac on macOS 14 or later, or Windows/Linux x64 with a supported NVIDIA GPU"
@@ -1245,8 +1246,8 @@ class RunFolder:
     mtime_ns: int = 0
 
 
-def list_queue_runs(outputs_dir: Path) -> list[RunFolder]:
-    """queue_* run folders directly inside outputs_dir, newest first; links are skipped."""
+def list_run_folders(outputs_dir: Path) -> list[RunFolder]:
+    """Run folders (queue_*, single_*) directly inside outputs_dir, newest first; links are skipped."""
     runs = []
     try:
         with os.scandir(outputs_dir) as iterator:
@@ -1254,8 +1255,8 @@ def list_queue_runs(outputs_dir: Path) -> list[RunFolder]:
     except OSError:
         return []
     for entry in entries:
-        # lib/retention.js isQueueRunId: 'queue_' plus at least one character.
-        if not entry.name.startswith(QUEUE_RUN_PREFIX) or len(entry.name) <= len(QUEUE_RUN_PREFIX):
+        # lib/retention.js isRunId: a run prefix plus at least one character.
+        if not any(entry.name.startswith(prefix) and len(entry.name) > len(prefix) for prefix in RUN_FOLDER_PREFIXES):
             continue
         try:
             info = entry.stat(follow_symlinks=False)
@@ -1264,7 +1265,7 @@ def list_queue_runs(outputs_dir: Path) -> list[RunFolder]:
         if _is_link_or_junction(info) or not stat.S_ISDIR(info.st_mode):
             continue
         runs.append(RunFolder(entry.name, Path(entry.path), info.st_mtime, info.st_mtime_ns))
-    # Newest first, equal times by name, like lib/retention.js listQueueRuns.
+    # Newest first, equal times by name, like lib/retention.js listRuns.
     runs.sort(key=lambda run: run.name)
     runs.sort(key=lambda run: run.mtime, reverse=True)
     return runs
@@ -1312,6 +1313,7 @@ def describe_run_folder(run: RunFolder, with_summary: bool = False) -> dict:
     size, files = directory_size(run.path)
     described = {
         "name": run.name,
+        "kind": "single" if run.name.startswith("single_") else "queue",
         "path": str(run.path),
         "modified": _iso_from_timestamp(run.mtime),
         "size_bytes": size,
@@ -1347,7 +1349,7 @@ def _same_path(first: Path, second: Path) -> bool:
 
 
 def validate_run_folder_names(raw_names: list[str], outputs_dir: Path) -> tuple[list[str], list[dict]]:
-    """Accept queue_* names (or paths directly inside outputs_dir); reject everything else."""
+    """Accept run folder names (or paths directly inside outputs_dir); reject everything else."""
     names, rejected = [], []
     for raw in raw_names:
         text = raw.strip() if isinstance(raw, str) else ""
@@ -1359,7 +1361,7 @@ def validate_run_folder_names(raw_names: list[str], outputs_dir: Path) -> tuple[
                 continue
             name = candidate.name
         if not RUN_FOLDER_NAME_PATTERN.fullmatch(name):
-            rejected.append({"name": raw, "reason": f"only {QUEUE_RUN_PREFIX}* run folders can be deleted"})
+            rejected.append({"name": raw, "reason": "only run folders (queue_*, single_*) can be deleted"})
             continue
         if name not in names:
             names.append(name)
@@ -1512,7 +1514,7 @@ CONFIRM_LIST_MESSAGE = (
 
 
 def build_cleanup_preview(outputs_dir: Path, policy: dict, source: str, now: float) -> dict:
-    runs = list_queue_runs(outputs_dir)
+    runs = list_run_folders(outputs_dir)
     candidates, fingerprints = [], []
     for run in select_expired_runs(runs, policy, now):
         described = describe_run_folder(run)
@@ -1952,8 +1954,9 @@ async def ocr_process_file(
     """OCR a single image or PDF with the running app and return its text.
 
     Loads the model first when needed (the first load downloads several GB).
-    Images are OCR'd directly. PDFs go through the app's queue so the result is
-    saved in the outputs folder; if a PDF takes longer than timeout_seconds the
+    Images are OCR'd directly and the result is saved in a new single_* folder
+    (output_dir). PDFs go through the app's queue, so the result is saved in a
+    queue_* folder; if a PDF takes longer than timeout_seconds the
     call returns status 'running' and queue_wait_for_completion finishes the wait.
     Fails when the app is busy with another job. For several files use the queue tools.
     """
@@ -2027,6 +2030,11 @@ async def _ocr_image(path, form, common, target, deadline, reporter, include_raw
     for key in ("applied_settings", "warnings", "truncated"):
         if key in payload:
             result[key] = payload[key]
+    if isinstance(payload.get("output_dir"), str) and payload["output_dir"]:
+        result["output_dir"] = payload["output_dir"]
+        result_file = find_result_file(Path(payload["output_dir"]))
+        if result_file is not None:
+            result["result_file"] = str(result_file)
     result["text_chars"] = len(text)
     result["text"] = text
     if include_raw_tokens:
@@ -2366,11 +2374,13 @@ async def backend_status() -> dict:
     return status
 
 
-@mcp.tool(annotations=_annotations("List saved queue results", read_only=True))
+@mcp.tool(annotations=_annotations("List saved results", read_only=True))
 async def outputs_list_runs(
     limit: Annotated[int, Field(ge=1, le=1000, description="Most run folders to list, newest first.")] = 50,
 ) -> dict:
-    """List the queue run folders (queue_*) in the app's outputs folder, newest first, with sizes.
+    """List the run folders in the app's outputs folder, newest first, with sizes.
+
+    Each queue run has a queue_* folder and each single OCR a single_* folder.
 
     Deletes nothing. To delete some of them, call retention_cleanup_run with
     their names (without confirm) to get the list to show the user and its
@@ -2379,7 +2389,7 @@ async def outputs_list_runs(
     outputs_dir = _require_outputs_dir(resolve_backend_target())
 
     def build() -> dict:
-        runs = list_queue_runs(outputs_dir)
+        runs = list_run_folders(outputs_dir)
         return {
             "outputs_dir": str(outputs_dir),
             "total_runs": len(runs),
@@ -2402,7 +2412,7 @@ async def retention_cleanup_preview(
     older_than_days: RetentionDaysArg = None,
     keep_latest: KeepLatestArg = None,
 ) -> dict:
-    """List the queue run folders a cleanup would delete. Deletes nothing.
+    """List the run folders (queue_*, single_*) a cleanup would delete. Deletes nothing.
 
     Uses the app's retention policy unless older_than_days or keep_latest are
     given (they are not saved). Show the user the exact list before calling
@@ -2417,7 +2427,7 @@ async def retention_cleanup_preview(
 async def retention_cleanup_run(
     run_folders: Annotated[
         list[str] | None,
-        Field(description="Exact queue_* folder names the user approved (from the list they were shown)."),
+        Field(description="Exact run folder names (queue_*, single_*) the user approved (from the list they were shown)."),
     ] = None,
     confirm: Annotated[bool, Field(description="true only after the user confirmed this exact list.")] = False,
     confirmation_id: Annotated[
@@ -2435,8 +2445,8 @@ async def retention_cleanup_run(
     run_folders but without confirm=true and a matching confirmation_id it
     deletes nothing and returns the list to show the user, with its
     confirmation_id. The id is valid for 15 minutes and only while the folders
-    are unchanged. Only queue_* folders directly inside the app's outputs folder
-    are deleted; links are never followed. Refused while the queue runs.
+    are unchanged. Only run folders (queue_*, single_*) directly inside the app's
+    outputs folder are deleted; links are never followed. Refused while the queue runs.
     """
     target = resolve_backend_target()
     outputs_dir = _require_outputs_dir(target)

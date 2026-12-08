@@ -10,9 +10,9 @@ const {
   DEFAULT_RETENTION_POLICY,
   applyConfirmedCleanup,
   getDirectorySize,
-  isQueueRunId,
+  isRunId,
   isStartupCleanupConfirmed,
-  listQueueRuns,
+  listRuns,
   normalizeRetentionCriteria,
   normalizeRetentionPolicy,
   prepareRetentionPolicyUpdate,
@@ -159,7 +159,7 @@ describe('startup cleanup confirmation', () => {
   });
 });
 
-describe('queue run folders', () => {
+describe('run folders', () => {
   let tempRoot;
   let outputsDir;
 
@@ -190,11 +190,31 @@ describe('queue run folders', () => {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  it('recognizes only bare queue_* folder names as run ids', () => {
-    assert.equal(isQueueRunId('queue_20260101_000000'), true);
-    for (const value of ['queue_', 'queue', 'images', '../queue_x', 'queue_x/..', 'queue_a\\b', 'queue_\0', 42, null, 'q'.repeat(300)]) {
-      assert.equal(isQueueRunId(value), false, String(value));
+  it('recognizes only bare queue_* and single_* folder names as run ids', () => {
+    assert.equal(isRunId('queue_20260101_000000'), true);
+    assert.equal(isRunId('single_20261208_120000_123'), true);
+    for (const value of ['queue_', 'single_', 'queue', 'single', 'images', 'result.mmd', 'singles', '../queue_x',
+      '../single_x', 'queue_x/..', 'single_x/y', 'queue_a\\b', 'single_\0', 42, null, 'q'.repeat(300)]) {
+      assert.equal(isRunId(value), false, String(value));
     }
+  });
+
+  it('treats single runs like queue runs, newest first, and never touches loose 2.0 files', () => {
+    makeQueueRun('queue_a', 30);
+    makeQueueRun('single_b', 20);
+    makeQueueRun('single_c', 1);
+    fs.writeFileSync(path.join(outputsDir, 'result.mmd'), 'a 2.0 single result');
+    fs.mkdirSync(path.join(outputsDir, 'images'));
+    const old = new Date(NOW_MS - 200 * DAY_MS);
+    fs.utimesSync(path.join(outputsDir, 'images'), old, old);
+
+    assert.deepEqual(listRuns(outputsDir).map((run) => run.id), ['single_c', 'single_b', 'queue_a']);
+    // The preview lists the oldest first.
+    assert.deepEqual(preview({ maxQueueRuns: 1 }).runs.map((run) => run.id), ['queue_a', 'single_b']);
+    const report = apply({ outputRetentionDays: 10 }, ['single_b', 'queue_a', 'images', 'result.mmd']);
+    assert.deepEqual(report.removed.map((run) => run.id), ['single_b', 'queue_a']);
+    assert.deepEqual(report.skipped.map((entry) => entry.reason), ['not-a-run', 'not-a-run']);
+    assert.deepEqual(fs.readdirSync(outputsDir).sort(), ['images', 'result.mmd', 'single_c']);
   });
 
   it('previews nothing under the default (unlimited) policy', () => {
@@ -284,7 +304,7 @@ describe('queue run folders', () => {
     fs.mkdirSync(path.join(outputsDir, 'queue_old', 'queue_nested'));
     fs.utimesSync(path.join(outputsDir, 'queue_old'), old, old);
 
-    assert.deepEqual(listQueueRuns(outputsDir).map((run) => run.id), ['queue_old']);
+    assert.deepEqual(listRuns(outputsDir).map((run) => run.id), ['queue_old']);
     assert.deepEqual(preview({ outputRetentionDays: 1 }).runs.map((run) => run.id), ['queue_old']);
 
     const report = apply({ outputRetentionDays: 1 }, [
@@ -295,9 +315,9 @@ describe('queue run folders', () => {
     assert.deepEqual(report.skipped, [
       { id: 'queue_link', reason: 'not-found' },
       { id: 'queue_notes.txt', reason: 'not-found' },
-      { id: '../queue_outside', reason: 'not-a-queue-run' },
-      { id: 'queue_old/queue_nested', reason: 'not-a-queue-run' },
-      { id: 'images', reason: 'not-a-queue-run' }
+      { id: '../queue_outside', reason: 'not-a-run' },
+      { id: 'queue_old/queue_nested', reason: 'not-a-run' },
+      { id: 'images', reason: 'not-a-run' }
     ]);
     assert.deepEqual(fs.readdirSync(outputsDir).sort(), ['images', 'queue_link', 'queue_notes.txt', 'result.mmd']);
     assert.equal(fs.readFileSync(path.join(outside, 'keep.md'), 'utf-8'), 'not inside outputs');

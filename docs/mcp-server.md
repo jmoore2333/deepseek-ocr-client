@@ -217,7 +217,7 @@ clients can ask for confirmation before D tools.
 
 | Tool | | What it does |
 |---|---|---|
-| `ocr_process_file` | | OCR one image or PDF and return its text. Loads the model first when needed. Images go straight to OCR; PDFs go through the queue so the result is also saved. Returns status `model_loading` or `running` instead of blocking past `timeout_seconds`. `include_page_texts` returns a PDF's text per page. |
+| `ocr_process_file` | | OCR one image or PDF and return its text. Loads the model first when needed. Images go straight to OCR and their result is saved in a new `single_*` folder (`output_dir`, `result_file`); PDFs go through the queue, so their result is saved in a `queue_*` folder. Returns status `model_loading` or `running` instead of blocking past `timeout_seconds`. `include_page_texts` returns a PDF's text per page. |
 | `queue_add_files` | | Add files and/or folders to the queue. Folders add their supported files (`recursive` for subfolders). Every file not added is listed in `skipped` with the reason. |
 | `queue_start_processing` | | Start the queue and return at once. |
 | `queue_wait_for_completion` | R | Wait for the queue, with progress notifications. Returns status `timeout` when `timeout_seconds` passes; call it again. The final result names the output folder and each file's result file, or says (`last_run_started_here: false`) that a later run was started outside this server. |
@@ -229,7 +229,7 @@ clients can ask for confirmation before D tools.
 | `queue_remove_item` | D, I | Remove one item from the queue list. Saved results are kept. |
 | `model_load` | I | Start loading the model (`wait_seconds=0`) or wait for it. Returns `loaded` or `loading`. The first load downloads several GB. |
 | `backend_status` | R | Whether the app is running, model, runtime and device, progress, queue counts, data folder. Never fails when the app is down; reports why instead. |
-| `outputs_list_runs` | R | The saved queue runs (`queue_*` folders) in the app's outputs folder, newest first, with sizes. |
+| `outputs_list_runs` | R | The saved runs in the app's outputs folder (`queue_*` for queue runs, `single_*` for single OCRs; `kind` says which), newest first, with sizes. |
 | `retention_cleanup_preview` | R | Which run folders a cleanup would delete, by the app's policy or by `older_than_days` / `keep_latest`. Deletes nothing. |
 | `retention_cleanup_run` | D, I | Delete exactly the run folders named in `run_folders`, only with `confirm=true` and the `confirmation_id` of the list the user approved. See below. |
 | `retention_policy_update` | I | Change the retention limits (0 = unlimited). Cannot turn on startup cleanup. |
@@ -289,8 +289,9 @@ files were removed from the queue list before the wait cannot be noticed.
 
 The app keeps every queue run in `<data folder>/outputs/queue_<timestamp>/`
 (one `file_NNN_<name>/` folder per input with `result.mmd` or `result.txt` and
-`metadata.json`). These folders are the only copy of batch results, so the MCP
-server never deletes them on its own:
+`metadata.json`) and every single OCR in `<data folder>/outputs/single_<timestamp>/`
+(`result.mmd` or `result.txt`, `raw_tokens.txt`, `images/`). These folders are
+the only copy of the results, so the MCP server never deletes them on its own:
 
 1. Get the exact list with dates, sizes and a `confirmation_id`:
    `retention_cleanup_preview` (by the app's policy, `older_than_days` or
@@ -311,8 +312,8 @@ match, it returns `confirmation_mismatch` with the current list and a new id to
 show the user again. Either way nothing is deleted. A folder that changes
 between that check and the deletion is skipped.
 
-Only real `queue_*` folders directly inside `<data folder>/outputs` are
-deleted. Links are never followed or deleted, other folders and files are never
+Only real run folders (`queue_*`, `single_*`) directly inside
+`<data folder>/outputs` are deleted. Links are never followed or deleted, other folders and files are never
 touched, and nothing is deleted while the queue is processing.
 
 `retention_policy_update` saves the limits the app's Settings show (0 means
@@ -391,7 +392,7 @@ Tools (all names are unchanged; four are new):
 | `retention_policy_update` | `download_cache_retention_days` removed (the app no longer prunes download caches). `cleanup_on_startup=true` is refused, and other limits are refused while startup cleanup is on (the app confirms it for exact limits). Values are limited like in the app (days ≤ 3650, runs ≤ 1000). It now uses the app's real settings file; it used to write to a wrong folder. |
 | `diagnostics_export` | Saves only `.json` files in Downloads or `<data folder>/diagnostics`, needs `overwrite=true` to replace a file, and never creates other folders. The bundle is redacted like the app's export (no document text, document names as `<file:id>`, home folder as `~`, no token). New `include_logs` (default true). |
 | `model_load` | New `wait_seconds`. Returns `{"status": "loaded"|"loading", ...}` instead of the backend's raw answer. |
-| `ocr_process_file` | Defaults changed to `image_size=768` (DeepSeek-OCR-2). New `timeout_seconds`, `max_chars`, `include_raw_tokens`, `include_page_texts`. Returns the text once: in `text` (the old `result` field is gone), or per page in `page_texts` with `include_page_texts=true` (a PDF's `page_texts` used to come back with every call; raw tokens only on request). PDFs run through the queue, so their results are saved. A call while another OCR job of this server is starting is refused. |
+| `ocr_process_file` | Defaults changed to `image_size=768` (DeepSeek-OCR-2). New `timeout_seconds`, `max_chars`, `include_raw_tokens`, `include_page_texts`. Returns the text once: in `text` (the old `result` field is gone), or per page in `page_texts` with `include_page_texts=true` (a PDF's `page_texts` used to come back with every call; raw tokens only on request). PDFs run through the queue, so their results are saved; since 2.1.0 an image's result is saved too, in its own `single_*` folder (`output_dir`, `result_file`). A call while another OCR job of this server is starting is refused. |
 | `queue_add_files` | Accepts folders and `~`; new `recursive` and `max_files`; reports skipped files with reasons; default `image_size=768`. |
 | `queue_start_processing` | Errors (already processing, nothing pending) are now tool errors instead of `{"status": "error"}` results. |
 | `queue_wait_for_completion` | Default `poll_interval` 2 s; returns a short `queue_summary`, `queue_folder` and the result files of the run instead of the full queue; sends progress notifications. New `last_run_started_here`: false when a later run was started outside this server, whose results are then not reported as this server's. |

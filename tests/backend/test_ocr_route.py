@@ -1,5 +1,6 @@
 """/ocr: result fields and files, truncation flags, input validation, upload limits and the job gate."""
 import os
+import re
 import threading
 import unittest
 from pathlib import Path
@@ -10,10 +11,25 @@ from engine_stub import Response, StubbedEngineTestCase
 from isolated_backend import ocr_server
 
 OUTPUT_DIR = Path(ocr_server.OUTPUT_DIR)
+RUN_FOLDER = re.compile(r'single_\d{8}_\d{6}_\d{3}(_\d+)?')
+
+
+def run_dir(body):
+    """The new outputs/single_<timestamp> folder a successful /ocr answer names."""
+    folder = Path(body['output_dir'])
+    assert folder.parent == OUTPUT_DIR and folder.name == body['run_folder'], body
+    assert RUN_FOLDER.fullmatch(folder.name), folder.name
+    assert folder.is_dir() and not folder.is_symlink(), folder
+    return folder
+
+
+def single_runs():
+    return sorted(entry for entry in os.listdir(OUTPUT_DIR) if entry.startswith('single_')) if OUTPUT_DIR.is_dir() else []
 
 
 class OcrImageTests(StubbedEngineTestCase):
     def test_document_result_fields_and_files(self):
+        # Files a 2.0 single run left loose in outputs/ are never touched.
         (OUTPUT_DIR / 'images').mkdir(parents=True)
         (OUTPUT_DIR / 'images' / 'old.jpg').write_bytes(b'previous run')
         (OUTPUT_DIR / 'result.txt').write_text('previous run')
@@ -31,9 +47,14 @@ class OcrImageTests(StubbedEngineTestCase):
                                                     'max_new_tokens': ocr_server.IMAGE_MAX_NEW_TOKENS})
         self.assertEqual(body['requested_settings'], {'base_size': 1024, 'image_size': 640, 'crop_mode': True})
         self.assertTrue(any('image_size 640 -> 768' in warning for warning in body['warnings']))
-        self.assertEqual(sorted(os.listdir(OUTPUT_DIR)), ['images', 'raw_tokens.txt', 'result.mmd'])
-        self.assertEqual(os.listdir(OUTPUT_DIR / 'images'), ['0.jpg'])
-        self.assertEqual((OUTPUT_DIR / 'result.mmd').read_text(encoding='utf-8'), body['result'])
+        folder = run_dir(body)
+        self.assertEqual(sorted(os.listdir(folder)), ['images', 'raw_tokens.txt', 'result.mmd'])
+        self.assertEqual(os.listdir(folder / 'images'), ['0.jpg'])
+        self.assertEqual((folder / 'result.mmd').read_text(encoding='utf-8'), body['result'])
+        self.assertEqual(body['result_files'], ['result.mmd', 'raw_tokens.txt'])
+        self.assertEqual(sorted(os.listdir(OUTPUT_DIR)), sorted(['images', 'result.txt', folder.name]))
+        self.assertEqual(os.listdir(OUTPUT_DIR / 'images'), ['old.jpg'])
+        self.assertEqual((OUTPUT_DIR / 'result.txt').read_text(), 'previous run')
         self.assertTrue(self.calls[0]['image_exists'])
         self.assertEqual(self.scratch_entries('ocr-'), [])  # The request's uploads and renders are gone.
         self.assertEqual(self.get('/progress').get_json()['status'], 'idle')
@@ -43,8 +64,25 @@ class OcrImageTests(StubbedEngineTestCase):
                                        '<|ref|>Exit 12<|/ref|><|det|>[[6, 6, 9, 9]]<|/det|>'))
         body = self.post('/ocr', {'image': self.upload(png_bytes(), 'sign.png'), 'prompt_type': 'ocr'}).get_json()
         self.assertEqual(body['result'], 'STOP\nExit 12')
-        self.assertEqual((OUTPUT_DIR / 'result.txt').read_text(encoding='utf-8'), 'STOP\nExit 12')
-        self.assertTrue((OUTPUT_DIR / 'raw_tokens.txt').is_file())
+        self.assertEqual((run_dir(body) / 'result.txt').read_text(encoding='utf-8'), 'STOP\nExit 12')
+        self.assertTrue((run_dir(body) / 'raw_tokens.txt').is_file())
+
+    def test_every_run_gets_a_new_folder_and_older_results_stay(self):
+        self.responses += [Response('First result'), Response('Second result')]
+        first = self.post('/ocr', {'image': self.upload(png_bytes(), 'a.png'), 'prompt_type': 'free'}).get_json()
+        second = self.post('/ocr', {'image': self.upload(png_bytes(), 'b.png'), 'prompt_type': 'free'}).get_json()
+        self.assertNotEqual(run_dir(first), run_dir(second))
+        self.assertEqual((run_dir(first) / 'result.txt').read_text(encoding='utf-8'), 'First result')
+        self.assertEqual((run_dir(second) / 'result.txt').read_text(encoding='utf-8'), 'Second result')
+        self.assertEqual(single_runs(), sorted([first['run_folder'], second['run_folder']]))
+
+    def test_a_taken_name_gets_a_counter(self):
+        with mock.patch.object(ocr_server, 'datetime') as clock:
+            clock.now.return_value.strftime.return_value = '20261208_120000_123456'
+            first = self.post('/ocr', {'image': self.upload(png_bytes(), 'a.png'), 'prompt_type': 'free'}).get_json()
+            second = self.post('/ocr', {'image': self.upload(png_bytes(), 'b.png'), 'prompt_type': 'free'}).get_json()
+        self.assertEqual((first['run_folder'], second['run_folder']),
+                         ('single_20261208_120000_123', 'single_20261208_120000_123_1'))
 
     def test_truncated_output_is_flagged(self):
         self.responses.append(Response('Some text\n<|ref|>tex', truncated=True))
@@ -59,7 +97,10 @@ class OcrImageTests(StubbedEngineTestCase):
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.get_json()['error_code'], 'ocr_failed')
         self.assertEqual(response.get_json()['message'], 'kernel failed')
+        self.assertEqual(single_runs(), [])  # A failed request leaves no folder behind.
+        self.assertEqual(self.scratch_entries('ocr-'), [])
         self.assertEqual(self.post('/ocr', {'image': self.upload(png_bytes(), 'scan.png')}).status_code, 200)
+        self.assertEqual(len(single_runs()), 1)
 
 
 class OcrPdfTests(StubbedEngineTestCase):
@@ -84,8 +125,9 @@ class OcrPdfTests(StubbedEngineTestCase):
         self.assertEqual(body['applied_settings']['render_dpi'], ocr_server.PDF_RENDER_DPI)
         self.assertEqual([call['sizes'] for call in self.calls], [ocr_server.ocr_inputs.OcrSizes(1024, 1024, False)] * 2)
         self.assertTrue(all(call['token_cap'] == ocr_server.PDF_MAX_NEW_TOKENS for call in self.calls))
-        self.assertEqual((OUTPUT_DIR / 'result.mmd').read_text(encoding='utf-8'), body['result'])
-        self.assertIn('--- Page 2 ---', (OUTPUT_DIR / 'raw_tokens.txt').read_text(encoding='utf-8'))
+        self.assertEqual((run_dir(body) / 'result.mmd').read_text(encoding='utf-8'), body['result'])
+        self.assertIn('--- Page 2 ---', (run_dir(body) / 'raw_tokens.txt').read_text(encoding='utf-8'))
+        self.assertEqual(os.listdir(run_dir(body) / 'images'), ['p1_0.jpg'])
         self.assertEqual(self.scratch_entries('ocr-'), [])
 
     def test_plain_text_prompts_keep_the_page_separators(self):
@@ -96,7 +138,7 @@ class OcrPdfTests(StubbedEngineTestCase):
         self.assertEqual(body['result'], '--- Page 1 ---\nFirst\n\n--- Page 2 ---\nSecond')
         self.assertIsNone(body['raw_tokens'])
         self.assertEqual([('<|ref|>' in tokens) for tokens in body['page_raw_tokens']], [True, True])
-        self.assertEqual((OUTPUT_DIR / 'result.txt').read_text(encoding='utf-8'), body['result'])
+        self.assertEqual((run_dir(body) / 'result.txt').read_text(encoding='utf-8'), body['result'])
 
     def test_page_range(self):
         body = self.post('/ocr', {'image': self.upload(raster_pdf_bytes(3), 'three.pdf'),

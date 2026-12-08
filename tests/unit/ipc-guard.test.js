@@ -369,6 +369,38 @@ describe('createIpcGuard calls', () => {
     assert.equal(harness.guard.getRecordedQueueFolder(), `${OUTPUTS_DIR}/queue_5`);
   });
 
+  it('records each single run\'s folder, and forgets it when a success names none inside outputs', async () => {
+    let outputDir = `${OUTPUTS_DIR}/single_1`;
+    let succeeds = true;
+    const harness = createHarness();
+    harness.register('perform-ocr', () => (succeeds
+      ? { success: true, data: { output_dir: outputDir } }
+      : { success: false, error: 'ocr_failed' }));
+    harness.register('select-image', { success: true, filePath: '/Users/a/one.png' });
+    await harness.call('select-image');
+    const ocr = () => harness.call('perform-ocr', { imagePath: '/Users/a/one.png' });
+
+    assert.equal(harness.guard.getRecordedSingleRunFolder(), null);
+    await ocr();
+    assert.equal(harness.guard.getRecordedSingleRunFolder(), `${OUTPUTS_DIR}/single_1`);
+    outputDir = `${OUTPUTS_DIR}/single_2`;
+    await ocr();
+    assert.equal(harness.guard.getRecordedSingleRunFolder(), `${OUTPUTS_DIR}/single_2`);
+    for (outputDir of ['/', OUTPUTS_DIR, `${OUTPUTS_DIR}/../secrets`, 'single_3', undefined]) {
+      await ocr();
+      assert.equal(harness.guard.getRecordedSingleRunFolder(), null, String(outputDir));
+    }
+    // A failed OCR changes nothing; neither does a file that was never chosen.
+    outputDir = `${OUTPUTS_DIR}/single_4`;
+    await ocr();
+    succeeds = false;
+    outputDir = `${OUTPUTS_DIR}/single_5`;
+    await ocr();
+    await harness.call('perform-ocr', { imagePath: '/Users/a/other.png' });
+    assert.equal(harness.guard.getRecordedSingleRunFolder(), `${OUTPUTS_DIR}/single_4`);
+    assert.equal(harness.guard.getRecordedQueueFolder(), null);
+  });
+
   it('lets the window display the running page image but never read it', async () => {
     let imagePath = '/var/folders/x/T/ocr_page_1.png';
     const harness = createHarness();

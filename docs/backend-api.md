@@ -202,6 +202,7 @@ The answer for an image:
  "result": "# Title\n\n![](images/0.jpg)\n\nBody text.", "raw_tokens": "<|ref|>title<|/ref|>…",
  "is_pdf": false, "truncated": false, "warnings": [],
  "figures": ["images/0.jpg"], "result_files": ["result.mmd", "raw_tokens.txt"], "generated_tokens": 412,
+ "output_dir": "<data root>/outputs/single_20261208_131925_481", "run_folder": "single_20261208_131925_481",
  "requested_settings": {"base_size": 1024, "image_size": 768, "crop_mode": true},
  "applied_settings": {"base_size": 1024, "image_size": 768, "crop_mode": true, "max_new_tokens": 4096},
  "boxes_image_path": null}
@@ -229,14 +230,18 @@ cut-off grounding block is removed, and `warnings` says which cap to raise.
 Caps: 4096 new tokens per image and per PDF page (`DEEPSEEK_OCR_MAX_NEW_TOKENS`,
 `DEEPSEEK_OCR_PDF_MAX_NEW_TOKENS`, up to upstream's 8192).
 
-The result is also written to `<data root>/outputs/`: `result.mmd`
-(`document`) or `result.txt` (other prompts), `raw_tokens.txt` (`document` and
-`ocr` prompts with grounding output; for a PDF all pages under
+Each successful request saves its result in a new folder,
+`<data root>/outputs/single_<date>_<time>_<ms>` (`_1`, `_2`, … when that name
+is taken), named by `output_dir` (full path) and `run_folder` (folder name):
+`result.mmd` (`document`) or `result.txt` (other prompts), `raw_tokens.txt`
+(`document` and `ocr` prompts with grounding output; for a PDF all pages under
 `--- Page N ---` lines), and cropped figures in `images/` (PDF figures are
-named `p<page>_<n>.jpg`). These files are the single "current result": each
-single OCR first deletes the previous single result's `result.mmd`,
-`result.txt`, `raw_tokens.txt`, `result_with_boxes.jpg` and every file in
-`outputs/images/`, as earlier versions did. Queue folders are never touched.
+named `p<page>_<n>.jpg`); `figures` and the `images/…` links in `result` are
+relative to that folder. The files are written in scratch first and moved into
+the new folder when the request succeeds, so a failed request leaves no folder
+behind, and no request ever replaces or deletes an earlier result. (Before
+2.1.0 each single OCR overwrote the previous one's files directly in
+`outputs/`; files left there by those versions are never touched.)
 
 Model output is post-processed by the backend itself
 (`backend/ocr_postprocess.py`): coordinates are parsed as integers and nothing
@@ -245,7 +250,8 @@ path is never used.
 
 ### GET /outputs/&lt;path&gt;
 
-Serves a file below `<data root>/outputs/` (figures referenced by `result`).
+Serves a file below `<data root>/outputs/`, e.g. a figure referenced by
+`result`: `/outputs/<run_folder>/images/0.jpg`.
 
 ## Queue
 
@@ -374,7 +380,7 @@ Below the data root (`DEEPSEEK_OCR_DATA_DIR`, set by the desktop app):
 | Folder | Content |
 | --- | --- |
 | `models/` | Hugging Face cache (`HF_HOME`/`HF_HUB_CACHE`, or `DEEPSEEK_OCR_MODEL_CACHE_DIR`). |
-| `outputs/` | Queue folders (`queue_*`), which the backend never deletes, and the single OCR "current result" files directly in `outputs/` and `outputs/images/`, which the next single OCR replaces (see POST /ocr). |
+| `outputs/` | One folder per run, which the backend never deletes or replaces: `queue_*` for each queue run (POST /queue/process) and `single_*` for each single OCR (POST /ocr). Only the app's retention cleanup, or the MCP server's, deletes them, and only after the user confirmed the exact list. |
 | `tmp/session-<instance>/` | Copies of uploaded documents and rendered pages while they are needed. Removed when the backend exits; folders of backends that are gone are removed at the next start. |
 
 ## Limits

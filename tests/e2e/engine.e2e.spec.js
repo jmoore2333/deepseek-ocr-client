@@ -5,6 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const { test, expect } = require('@playwright/test');
+const JSZip = require('jszip');
 const {
   PNG_1X1,
   chooseFilesInApp,
@@ -85,7 +86,11 @@ test.describe('OCR engine contract', () => {
     expect(image.data.applied_settings).toMatchObject({ base_size: 1024, image_size: 768, crop_mode: true });
     expect(image.data.requested_settings).toEqual({ base_size: 1024, image_size: 640, crop_mode: true });
     expect(image.data.warnings.join(' ')).toContain('image_size 640 -> 768');
-    expect(fs.readFileSync(path.join(profile.dataDir, 'outputs', 'result.mmd'), 'utf-8')).toBe(image.data.result);
+    // Every single run gets its own new folder; a later run never replaces an earlier result.
+    const outputsDir = path.join(profile.dataDir, 'outputs');
+    expect(image.data.run_folder).toMatch(/^single_\d{8}_\d{6}_\d{3}(_\d+)?$/);
+    expect(image.data.output_dir).toBe(path.join(outputsDir, image.data.run_folder));
+    expect(fs.readFileSync(path.join(image.data.output_dir, 'result.mmd'), 'utf-8')).toBe(image.data.result);
 
     const truncatedPdf = copyFixture(fixtures.pdfPath, fixtures.dir, 'mock-truncated.pdf');
     const pdf = await api(window, 'performOCR', { imagePath: truncatedPdf, promptType: 'ocr', cropMode: false });
@@ -93,13 +98,18 @@ test.describe('OCR engine contract', () => {
     expect(pdf.data.page_truncated).toEqual([false, false, true]);
     expect(pdf.data.truncated).toBe(true);
     expect(pdf.data.warnings.join(' ')).toContain('token limit');
-    expect(fs.existsSync(path.join(profile.dataDir, 'outputs', 'result.mmd'))).toBe(false);
-    expect(fs.readFileSync(path.join(profile.dataDir, 'outputs', 'result.txt'), 'utf-8')).toBe(pdf.data.result);
+    expect(pdf.data.run_folder).not.toBe(image.data.run_folder);
+    expect(fs.readdirSync(pdf.data.output_dir).sort()).toEqual(['raw_tokens.txt', 'result.txt']);
+    expect(fs.readFileSync(path.join(pdf.data.output_dir, 'result.txt'), 'utf-8')).toBe(pdf.data.result);
+    expect(fs.readFileSync(path.join(image.data.output_dir, 'result.mmd'), 'utf-8')).toBe(image.data.result);
 
     const failing = copyFixture(fixtures.imagePath, fixtures.dir, 'mock-fail.png');
     const failed = await api(window, 'performOCR', { imagePath: failing, promptType: 'document' });
     expect(failed).toMatchObject({ success: false, error_code: 'ocr_failed', http_status: 500 });
     expect(failed.error).toContain('Simulated inference failure');
+    // A failed run leaves no folder behind.
+    expect(fs.readdirSync(outputsDir).filter((name) => name.startsWith('single_')).sort())
+      .toEqual([image.data.run_folder, pdf.data.run_folder].sort());
 
     const missing = await api(window, 'performOCR', { imagePath: path.join(fixtures.dir, 'gone.png') });
     expect(missing).toMatchObject({ success: false, error_code: 'file_missing' });
@@ -110,6 +120,32 @@ test.describe('OCR engine contract', () => {
     expect(unsupported).toMatchObject({ success: false, error_code: 'unsupported_file', http_status: 400 });
   });
 
+  test('the document ZIP takes its figures from the latest run\'s own folder', async () => {
+    const markdownFile = path.join(fixtures.dir, 'figure.md');
+    fs.writeFileSync(markdownFile, '# Report\n\n![](images/0.jpg)\n', 'utf-8');
+    const figuresDir = path.join(fixtures.dir, 'figures');
+    fs.mkdirSync(figuresDir);
+    fs.writeFileSync(path.join(figuresDir, '0.jpg'), 'first figure');
+    await start({ MOCK_DOCUMENT_MARKDOWN_FILE: markdownFile, MOCK_DOCUMENT_FIGURES_DIR: figuresDir });
+
+    const first = await api(window, 'performOCR', { imagePath: fixtures.imagePath, promptType: 'document' });
+    fs.writeFileSync(path.join(figuresDir, '0.jpg'), 'second figure');
+    const second = await api(window, 'performOCR', { imagePath: fixtures.imagePath, promptType: 'document' });
+    expect([first.success, second.success]).toEqual([true, true]);
+    expect(fs.readFileSync(path.join(first.data.output_dir, 'images', '0.jpg'), 'utf-8')).toBe('first figure');
+    expect(fs.readFileSync(path.join(second.data.output_dir, 'images', '0.jpg'), 'utf-8')).toBe('second figure');
+
+    const target = path.join(fixtures.dir, 'result.zip');
+    await electronApp.evaluate(({ dialog }, filePath) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath });
+    }, target);
+    const saved = await window.evaluate((text) => window.appAPI.saveDocumentZip(text), second.data.result);
+    expect(saved).toMatchObject({ success: true, filePath: target, imageCount: 1 });
+    const zip = await JSZip.loadAsync(fs.readFileSync(target));
+    expect(Object.keys(zip.files).sort()).toEqual(['images/', 'images/0.jpg', 'output.md']);
+    expect(await zip.file('images/0.jpg').async('string')).toBe('second figure');
+  });
+
   test('a PDF read as plain text shows every page separator in the results panel', async () => {
     await start();
     const pdf = await api(window, 'performOCR', { imagePath: fixtures.pdfPath, promptType: 'ocr' });
@@ -118,7 +154,7 @@ test.describe('OCR engine contract', () => {
     expect(pdf.data.raw_tokens).toBeNull();
     expect(pdf.data.page_raw_tokens).toHaveLength(3);
     expect(pdf.data.result).toMatch(/^--- Page 1 ---\n[\s\S]*\n\n--- Page 2 ---\n[\s\S]*\n\n--- Page 3 ---\n/);
-    const rawFile = fs.readFileSync(path.join(profile.dataDir, 'outputs', 'raw_tokens.txt'), 'utf-8');
+    const rawFile = fs.readFileSync(path.join(pdf.data.output_dir, 'raw_tokens.txt'), 'utf-8');
     expect(rawFile).toContain('--- Page 3 ---');
 
     await chooseFilesInApp(electronApp, window, [fixtures.pdfPath]);
