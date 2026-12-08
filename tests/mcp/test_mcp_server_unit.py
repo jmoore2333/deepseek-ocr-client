@@ -1,6 +1,8 @@
 """Unit tests for backend/mcp_server.py helpers: discovery, inputs, retention, deletion, diagnostics.
 
-Needs mcp>=1.25,<2 and httpx (requirements.txt); skipped without them.
+Needs mcp>=1.25,<2 and httpx (requirements.txt); skipped without them unless
+DEEPSEEK_OCR_REQUIRE_MCP_TESTS=1 (set it in CI), which turns a missing package
+into an error.
 Run: python -m unittest discover -s tests/mcp
 """
 import ast
@@ -22,10 +24,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SERVER_PATH = PROJECT_ROOT / "backend" / "mcp_server.py"
 MODULE_NAME = "deepseek_ocr_mcp_server_under_test"
 
+REQUIRE_MCP_TESTS = os.environ.get("DEEPSEEK_OCR_REQUIRE_MCP_TESTS") == "1"
+
 try:
     import httpx  # noqa: F401
     import mcp  # noqa: F401
 except ImportError:  # pragma: no cover - depends on the interpreter
+    if REQUIRE_MCP_TESTS:
+        raise
     server = None
 else:
     spec = importlib.util.spec_from_file_location(MODULE_NAME, SERVER_PATH)

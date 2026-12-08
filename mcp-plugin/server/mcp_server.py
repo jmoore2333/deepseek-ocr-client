@@ -1054,22 +1054,44 @@ def _is_link_or_junction(info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & reparse_point)
 
 
-def _clamp_int(value, fallback: int, low: int, high: int) -> int:
-    """parseInt-like clamping, matching lib/retention.js."""
+# JavaScript's parseInt(String(value), 10) on JSON values, so a policy file
+# means the same here as in the app (lib/retention.js clampInteger).
+_JS_LEADING_INT = re.compile(
+    r"[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*([+-]?[0-9]+)"
+)
+
+
+def _js_string(value) -> str:
+    """String(value) for a JSON value, as far as parseInt reads it."""
+    if value is None:
+        return "null"
     if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int) and abs(value) < 1e21:
+        return str(value)
+    if isinstance(value, (int, float)):
+        number = float(value)
+        if not math.isfinite(number):
+            return "NaN"
+        if number == 0 or 1e-6 <= abs(number) < 1e21:
+            return str(int(number))  # decimal notation; parseInt stops at the '.'
+        return repr(number)  # exponent notation with JavaScript's shortest digits, e.g. '1.5e+21'
+    if isinstance(value, list):
+        return ",".join("" if item is None else _js_string(item) for item in value)
+    return "[object Object]"
+
+
+def _clamp_int(value, fallback: int, low: int, high: int) -> int:
+    """lib/retention.js clampInteger: Number.parseInt(value, 10), fallback unless finite, then clamp."""
+    match = _JS_LEADING_INT.match(_js_string(value))
+    if not match:
         return fallback
-    if isinstance(value, int):
-        number = value
-    elif isinstance(value, float):
-        if not math.isfinite(value):
-            return fallback
-        number = int(value)
-    elif isinstance(value, str):
-        match = re.match(r"\s*([+-]?[0-9]+)", value)
-        if not match:
-            return fallback
-        number = int(match.group(1))
-    else:
+    number = int(match.group(1))
+    try:
+        float(number)
+    except OverflowError:  # parseInt gives Infinity, which is not finite
         return fallback
     return max(low, min(high, number))
 
