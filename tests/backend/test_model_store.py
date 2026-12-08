@@ -198,6 +198,38 @@ class DownloadTests(CacheTestCase):
         self.assertEqual(stages, ['resolving', 'downloading'])
         self.assertLess(time.monotonic() - started, 15)
 
+    def test_the_download_process_verifies_tls_with_the_os_store(self):
+        """The download runs in its own process, so it loads truststore itself (2.1 locks), like the backend."""
+        import subprocess
+        request = {'cache_dir': str(self.cache), 'repo_id': 'example/model', 'revision': '0' * 40, 'files': []}
+        worker = os.path.join(os.path.dirname(model_store.__file__), 'model_store.py')
+        # stdin stays open while it works: the worker exits when it closes (its parent died).
+        process = subprocess.Popen([sys.executable, '-u', worker, '--download-worker'], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   env=model_store._child_environment(str(self.cache), self.environ('http://127.0.0.1:9')))
+        try:
+            process.stdin.write((json.dumps(request) + '\n').encode('utf-8'))
+            process.stdin.flush()
+            output = process.stdout.read().decode('utf-8')
+            returncode = process.wait(timeout=60)
+            errors = process.stderr.read().decode('utf-8', 'replace')
+        finally:
+            process.stdin.close()
+            process.stdout.close()
+            process.stderr.close()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        events = [json.loads(line) for line in output.splitlines() if line.strip()]
+        try:
+            import truststore  # noqa: F401
+        except ImportError:  # a runtime from before 2.1
+            expected = 'certifi'
+        else:
+            expected = 'system'
+        self.assertEqual(events[:1], [{'event': 'tls', 'trust': expected}], errors)
+        self.assertEqual(returncode, 0, errors)
+
     def test_stalled_download_fails(self):
         spec = spec_for()
         with self.assertRaises(model_store.ModelStoreError) as caught:

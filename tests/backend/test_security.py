@@ -252,7 +252,7 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class TlsTrustTests(unittest.TestCase):
-    """With truststore (the 2.1 locks) the model download trusts the OS store, so HTTPS inspection with an OS-installed CA works."""
+    """With truststore (the 2.1 locks) the backend trusts the OS store; the download process: test_model_store."""
 
     def test_diagnostics_report_which_certificates_verify_tls(self):
         import ssl

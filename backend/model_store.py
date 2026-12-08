@@ -486,9 +486,31 @@ def discard_cached_file(repo_dir, folder, entry, include_blob=False):
     return not os.path.lexists(path)
 
 
+def _use_system_certificates():
+    """Verify TLS against the OS certificate store, as the backend does.
+
+    The download runs in this process, not the backend's, so it needs its own
+    truststore.inject_into_ssl(), before huggingface_hub creates an SSL
+    context: then a network that inspects HTTPS with a root CA installed in
+    the OS works without REQUESTS_CA_BUNDLE. A runtime from before 2.1 has no
+    truststore and keeps certifi's bundle. hf-xet's own TLS client is not
+    covered (HF_HUB_DISABLE_XET=1 routes Xet files through this one).
+    """
+    try:
+        import truststore
+    except ImportError:
+        return 'certifi'
+    try:
+        truststore.inject_into_ssl()
+    except Exception as exc:  # pragma: no cover - keep certifi rather than not download
+        return f'certifi (truststore failed: {exc})'
+    return 'system'
+
+
 def _download_worker():
     request = json.loads(sys.stdin.buffer.readline().decode('utf-8'))
     threading.Thread(target=_watch_parent_stdin, daemon=True).start()
+    _emit({'event': 'tls', 'trust': _use_system_certificates()})
     try:
         from huggingface_hub import hf_hub_download
         cache_dir = request['cache_dir']
