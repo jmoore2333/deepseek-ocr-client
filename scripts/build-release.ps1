@@ -1,12 +1,31 @@
-# Build a Windows NSIS installer for DeepSeek OCR Client using bundled uv.
+# Build the Windows (x64) NSIS installer for DeepSeek-OCR-2 Client.
 #
 # Usage:
 #   .\scripts\build-release.ps1
+#
+# Downloads the uv version pinned in scripts\download-uv.ps1, installs Node
+# dependencies from package-lock.json (npm ci) and runs scripts\dist.js --win.
+# Output: dist\DeepSeek-OCR-2-Client-<version>-win-x64.exe and dist\SHA256SUMS.txt.
+# Older releases already in dist\ are kept. Nothing is published.
 
 $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRoot = Split-Path -Parent $ScriptDir
+
+# Native commands do not throw on failure; stop on a non-zero exit code.
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$Description,
+        [Parameter(Mandatory = $true)][scriptblock]$Command
+    )
+    $global:LASTEXITCODE = 0
+    & $Command
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "$Description failed with exit code $LASTEXITCODE."
+        exit $LASTEXITCODE
+    }
+}
 
 function Test-SymlinkPrivilege {
     $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("deepseek-ocr-symlink-test-" + [guid]::NewGuid().ToString("N"))
@@ -27,7 +46,7 @@ function Test-SymlinkPrivilege {
 }
 
 Write-Host "=============================================="
-Write-Host "  DeepSeek OCR Client Release Build (Windows)"
+Write-Host "  DeepSeek-OCR-2 Client release build (Windows)"
 Write-Host "=============================================="
 Write-Host ""
 Write-Host "Project root: $ProjectRoot"
@@ -36,51 +55,46 @@ Write-Host ""
 Set-Location $ProjectRoot
 
 Write-Host "=== Preflight: Checking symbolic link privilege ==="
-$HasSymlinkPrivilege = Test-SymlinkPrivilege
-if ($HasSymlinkPrivilege) {
+$DistArgs = @("--win")
+if (Test-SymlinkPrivilege) {
     Write-Host "Symlink creation is available."
 } else {
-    Write-Host "Symlink creation is NOT available."
-    Write-Host "Will use compatibility build mode to avoid winCodeSign extraction."
-    Write-Host "Compatibility tradeoff: app EXE icon/version metadata editing is disabled."
+    Write-Host "Symlink creation is NOT available (enable Developer Mode or run as administrator)."
+    Write-Host "Using compatibility mode to avoid the winCodeSign extraction."
+    Write-Host "Compatibility tradeoff: the app EXE keeps Electron's icon and version metadata."
+    $DistArgs += @("-c.win.signAndEditExecutable=false", "-c.win.verifyUpdateCodeSignature=false")
 }
 Write-Host ""
 
-Write-Host "=== Step 1/3: Downloading uv runtime binary ==="
-& "$ScriptDir\download-uv.ps1"
+Write-Host "=== Step 1/3: Staging the pinned uv runtime binary ==="
+Invoke-Checked "download-uv.ps1" { & "$ScriptDir\download-uv.ps1" }
 Write-Host ""
 
-Write-Host "=== Step 2/3: Installing Node dependencies ==="
-npm install
+Write-Host "=== Step 2/3: Installing Node dependencies from package-lock.json (npm ci) ==="
+Invoke-Checked "npm ci" { npm ci }
 Write-Host ""
 
-Write-Host "=== Step 3/3: Building NSIS installer ==="
-$env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
-if ($HasSymlinkPrivilege) {
-    npm run dist:win
-} else {
-    npm exec electron-builder -- --win nsis -c.win.signAndEditExecutable=false -c.win.verifyUpdateCodeSignature=false
+Write-Host "=== Step 3/3: Building the NSIS installer (node scripts\dist.js $($DistArgs -join ' ')) ==="
+if (-not $env:CSC_IDENTITY_AUTO_DISCOVERY) {
+    $env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
 }
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Windows installer build failed."
-    exit $LASTEXITCODE
-}
+Invoke-Checked "scripts\dist.js" { node "$ScriptDir\dist.js" @DistArgs }
 Write-Host ""
 
-$Installers = Get-ChildItem -Path (Join-Path $ProjectRoot "dist") -Filter "*.exe" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
-$Installer = $Installers | Select-Object -First 1
+$DistDir = Join-Path $ProjectRoot "dist"
+$Installer = Get-ChildItem -Path $DistDir -Filter "DeepSeek-OCR-2-Client-*-win-*.exe" -File -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
 
 Write-Host "=============================================="
-Write-Host "  Build Complete"
+Write-Host "  Build complete"
 Write-Host "=============================================="
-
 if ($Installer) {
     $SizeMB = [math]::Round($Installer.Length / 1MB, 1)
     Write-Host "Installer: $($Installer.FullName)"
     Write-Host "Size: $SizeMB MB"
-    if ($Installers.Count -gt 1) {
-        Write-Host "Note: Multiple installers found in dist/. Using newest by timestamp."
-    }
+    Write-Host "Checksums: $(Join-Path $DistDir 'SHA256SUMS.txt')"
 } else {
-    Write-Host "Installer not found in dist/. Check build logs."
+    Write-Error "Installer not found in dist\. Check the build log."
+    exit 1
 }

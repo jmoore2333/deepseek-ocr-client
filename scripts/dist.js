@@ -10,8 +10,9 @@
 //   every artifact records its source (the release workflow builds from the tag);
 // - never publishes (--publish never), and keeps CSC_IDENTITY_AUTO_DISCOVERY=false
 //   unless the caller sets it, so no stray keychain identity signs a release;
-// - deletes only what this build regenerates (same-version artifacts and
-//   SHA256SUMS.txt); anything else in dist/, such as older releases, is kept;
+// - deletes only what this build regenerates (this version's installers for this
+//   platform, and SHA256SUMS.txt); anything else in dist/, such as older releases
+//   or another platform's installers, is kept. --dir builds delete nothing;
 // - after the build, rejects updater metadata, checks the macOS app's seal and
 //   writes dist/SHA256SUMS.txt (bare file names) for the installers it produced.
 // runtime/uv(.exe) is verified by the beforePack hook (scripts/before-pack.js).
@@ -28,6 +29,8 @@ const {
 
 const projectRoot = path.resolve(__dirname, '..');
 const CHECKSUM_FILE = 'SHA256SUMS.txt';
+// electron-builder's ${os} macro for each platform.
+const OS_TOKENS = { darwin: 'mac', win32: 'win', linux: 'linux' };
 const PLATFORM_FLAGS = {
   '--mac': 'darwin',
   '--macos': 'darwin',
@@ -59,7 +62,8 @@ function getDistDir(buildConfig) {
   return path.resolve(projectRoot, output || 'dist');
 }
 
-// Files a build of this version will write again. Older releases stay untouched.
+// Files a build of this version for this platform will write again. Older
+// releases and other platforms' installers stay untouched.
 function removeRegeneratedOutputs(distDir, artifactPrefix, log = console.log) {
   if (!fs.existsSync(distDir)) return [];
   const removed = [];
@@ -106,7 +110,7 @@ async function main(argv) {
   const pkg = readPackageJson();
   const buildConfig = pkg.build || {};
   const distDir = getDistDir(buildConfig);
-  const artifactPrefix = artifactPrefixFromPattern(buildConfig.artifactName, pkg.version);
+  const artifactPrefix = `${artifactPrefixFromPattern(buildConfig.artifactName, pkg.version)}${OS_TOKENS[platform]}-`;
 
   const { commit, dirty } = resolveBuildCommit(projectRoot);
   if (commit) {
@@ -115,7 +119,9 @@ async function main(argv) {
     console.warn('[dist] warning: no git commit found; the build will not record its source commit');
   }
 
-  removeRegeneratedOutputs(distDir, artifactPrefix);
+  if (!isDir) {
+    removeRegeneratedOutputs(distDir, artifactPrefix);
+  }
   const startedAt = Date.now();
   const status = runElectronBuilder(builderArgs, commit);
   if (status !== 0) {
@@ -137,7 +143,9 @@ async function main(argv) {
     } else {
       const signature = verifyMacAppSignature(located.appBundle);
       failures.push(...signature.problems);
-      console.log(`[dist] ${located.name}: codesign verified; Gatekeeper verdict "${signature.spctlVerdict}"`);
+      if (!signature.problems.length) {
+        console.log(`[dist] ${located.name}: codesign verified; Gatekeeper verdict "${signature.spctlVerdict}"`);
+      }
     }
   }
 
@@ -171,4 +179,4 @@ if (require.main === module) {
   );
 }
 
-module.exports = { CHECKSUM_FILE, listFreshFiles, parseDistArgs, removeRegeneratedOutputs };
+module.exports = { CHECKSUM_FILE, OS_TOKENS, listFreshFiles, parseDistArgs, removeRegeneratedOutputs };

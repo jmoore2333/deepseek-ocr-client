@@ -333,7 +333,7 @@ test('parseDistArgs needs exactly one platform and refuses to publish', () => {
   assert.throws(() => parseDistArgs(['--mac', '--publish=onTag']), /never publishes/);
 });
 
-test('removeRegeneratedOutputs keeps older releases and folders', (t) => {
+test('removeRegeneratedOutputs keeps older releases, other platforms and folders', (t) => {
   const dist = tempDir(t);
   for (const name of [
     'DeepSeek-OCR-2-Client-2.1.0-mac-arm64.dmg',
@@ -346,12 +346,15 @@ test('removeRegeneratedOutputs keeps older releases and folders', (t) => {
     write(dist, name, 'x');
   }
   write(dist, 'DeepSeek-OCR-2-Client-2.1.0-folder/keep.txt', 'x');
-  const removed = removeRegeneratedOutputs(dist, 'DeepSeek-OCR-2-Client-2.1.0-', () => {});
-  assert.deepEqual(removed.sort(), ['DeepSeek-OCR-2-Client-2.1.0-mac-arm64.dmg', 'DeepSeek-OCR-2-Client-2.1.0-win-x64.exe', 'SHA256SUMS.txt']);
+  write(dist, 'DeepSeek-OCR-2-Client-2.1.0-mac-folder/keep.txt', 'x');
+  const removed = removeRegeneratedOutputs(dist, 'DeepSeek-OCR-2-Client-2.1.0-mac-', () => {});
+  assert.deepEqual(removed.sort(), ['DeepSeek-OCR-2-Client-2.1.0-mac-arm64.dmg', 'SHA256SUMS.txt']);
   assert.deepEqual(fs.readdirSync(dist).sort(), [
     'DeepSeek-OCR-2 Client-1.0.0-arm64.dmg',
     'DeepSeek-OCR-2-Client-2.0.2-arm64.dmg',
     'DeepSeek-OCR-2-Client-2.1.0-folder',
+    'DeepSeek-OCR-2-Client-2.1.0-mac-folder',
+    'DeepSeek-OCR-2-Client-2.1.0-win-x64.exe',
     'notes.txt'
   ]);
   assert.deepEqual(removeRegeneratedOutputs(path.join(dist, 'missing'), 'x-', () => {}), []);
