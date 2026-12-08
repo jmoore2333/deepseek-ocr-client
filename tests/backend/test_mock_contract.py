@@ -671,7 +671,16 @@ def upload_limit_backend(case):
 
 
 def processing(count=1):
-    return lambda status: status['processing'] == count
+    """count items processing, and the current one is reading a page.
+
+    An item is 'processing' a moment before its folder, page image and progress
+    detail are set (one by one, on both sides); comparing in between would race.
+    """
+    def reading(status):
+        current = status.get('current_file') or {}
+        return status['processing'] == count and bool(current.get('image_path')) \
+            and bool(current.get('progress_detail'))
+    return reading
 
 
 def completed(count):
