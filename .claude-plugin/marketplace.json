@@ -1,0 +1,16 @@
+{
+  "name": "deepseek-ocr-client",
+  "description": "The DeepSeek OCR plugin for Claude Code, from the deepseek-ocr-client repository.",
+  "owner": {
+    "name": "Jeremy Moore",
+    "url": "https://github.com/jmoore2333"
+  },
+  "plugins": [
+    {
+      "name": "deepseek-ocr",
+      "source": "./mcp-plugin",
+      "description": "Control the DeepSeek OCR desktop app from Claude Code over MCP.",
+      "version": "2.1.0"
+    }
+  ]
+}
