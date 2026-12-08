@@ -175,6 +175,10 @@ class OutputStemTests(TempDirTestCase):
         self.assertNotEqual(stem('Invoice .pdf'), stem('Invoice.pdf'))
         self.assertTrue(stem('a:b?.png').startswith('a_b_'))
         self.assertEqual(stem(r'C:\Users\x\scan.png'), 'scan')
+        # A dot left in the stem gets the hash: never a folder ending in '.app' or another extension.
+        self.assertRegex(stem('Invoice.app.pdf'), r'^Invoice\.app_[0-9a-f]{8}$')
+        self.assertRegex(stem('report.v2.png'), r'^report\.v2_[0-9a-f]{8}$')
+        self.assertNotEqual(stem('a.b.png'), stem('a.b.pdf'))
 
     def test_long_cjk_names_fit_every_file_system(self):
         for length in (83, 250):

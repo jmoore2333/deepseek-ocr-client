@@ -536,7 +536,9 @@ function safeOutputStem(filename, maxBytes = 48) {
   if (!cleaned) {
     return 'file';
   }
-  if (cleaned !== stem) {
+  // ocr_inputs.safe_output_stem: a dot left in the stem gets the hash too, so the
+  // folder never ends in an extension (macOS opens 'file_001_Invoice.app' as an app).
+  if (cleaned !== stem || cleaned.includes('.')) {
     cleaned = `${cleaned}_${crypto.createHash('sha1').update(base, 'utf8').digest('hex').slice(0, 8)}`;
   }
   return cleaned;

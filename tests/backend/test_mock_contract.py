@@ -894,7 +894,8 @@ def model_scenarios():
 def queue_scenarios():
     scenarios = [
         Scenario('queue-add-process', [
-            Call('POST', '/queue/add', queue_files(('scan.png', PNG), ('report.pdf', PDF), ('notes.txt', b'text'),
+            # Dotted names: the item folders get the hash, never a name ending in '.app' (safe_output_stem).
+            Call('POST', '/queue/add', queue_files(('scan.app.png', PNG), ('report.v2.pdf', PDF), ('notes.txt', b'text'),
                                                    ('empty.png', b'')), values=ADD_VALUES),
             status_call(),
             Call('POST', '/queue/process', values=RUN_VALUES, name='run'),

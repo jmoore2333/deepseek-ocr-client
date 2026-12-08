@@ -277,6 +277,10 @@ def safe_output_stem(filename, max_bytes=OUTPUT_STEM_MAX_BYTES):
     trailing dots and spaces, never a reserved Windows device name, and an
     8-hex hash of the original name appended whenever anything had to
     change, so distinct inputs stay distinct. Falls back to 'file'.
+
+    A stem that still contains a dot gets the hash too, so the folder name
+    never ends in what looks like an extension: macOS treats a folder named
+    'file_001_Invoice.app' (from 'Invoice.app.pdf') as an application.
     """
     base = os.path.basename(str(filename or '').replace('\\', '/'))
     stem, _extension = os.path.splitext(base)
@@ -289,7 +293,7 @@ def safe_output_stem(filename, max_bytes=OUTPUT_STEM_MAX_BYTES):
         cleaned = f'_{cleaned}'
     if not cleaned:
         return 'file'
-    if cleaned != stem:
+    if cleaned != stem or '.' in cleaned:
         digest = hashlib.sha1(base.encode('utf-8', 'surrogatepass')).hexdigest()[:8]
         cleaned = f'{cleaned}_{digest}'
     return cleaned
