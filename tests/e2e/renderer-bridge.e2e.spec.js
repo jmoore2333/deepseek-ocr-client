@@ -73,7 +73,9 @@ test.describe('Renderer bridge', () => {
 
   test('the renderer cannot reach the backend directly; images come through ocr-backend:', async () => {
     writeFileEnsuringDir(path.join(profile.dataDir, 'outputs', 'single_1', 'images', 'figure 1.png'), PNG_1X1);
-    ({ electronApp, window } = await launchApp(profile));
+    // A PDF page stays on screen (current_page_image) while the model call is held.
+    const holdFile = path.join(profile.root, 'hold-inference');
+    ({ electronApp, window } = await launchApp({ ...profile, env: { MOCK_INFERENCE_HOLD_FILE: holdFile } }));
     const record = readDiscoveryFile(profile.userDataDir);
 
     // The preload exposes only IPC wrappers, and no Node.
@@ -91,6 +93,17 @@ test.describe('Renderer bridge', () => {
 
     const progress = await window.evaluate(() => window.appAPI.getProgress());
     expect(progress.status).toBe('idle');
+
+    fs.writeFileSync(holdFile, 'held\n');
+    await chooseFilesInApp(electronApp, window, [fixtures.pdfPath]);
+    await window.evaluate((pdfPath) => {
+      window.__heldOcr = window.appAPI.performOCR({
+        imagePath: pdfPath, promptType: 'document', baseSize: 1024, imageSize: 640, cropMode: true
+      });
+    }, fixtures.pdfPath);
+    await expect
+      .poll(async () => (await window.evaluate(() => window.appAPI.getProgress())).current_page_image || '')
+      .not.toBe('');
 
     // A direct request is stopped by the CSP before it leaves the renderer.
     const directFetch = await window.evaluate(async (url) => {
@@ -154,6 +167,12 @@ test.describe('Renderer bridge', () => {
       'ocr-backend://elsewhere/current_page_image': 404
     });
     expect(statuses['ocr-backend://local/current_page_image?t=1'].cacheControl).toBe('no-store');
+
+    fs.rmSync(holdFile, { force: true });
+    expect(await window.evaluate(() => window.__heldOcr.then((result) => result.success))).toBe(true);
+    // Once the OCR is done, no page is shown.
+    const idle = await electronApp.evaluate(async ({ net }) => (await net.fetch('ocr-backend://local/current_page_image?t=4')).status);
+    expect(idle).toBe(404);
   });
 
   test('untrusted OCR markdown renders without active content', async () => {

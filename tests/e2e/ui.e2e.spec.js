@@ -343,7 +343,8 @@ test.describe('Renderer UI', () => {
 
   test('Basic mode sends the default settings; Advanced accepts full-width page ranges', async () => {
     const requestLog = path.join(scratch, 'requests.jsonl');
-    ({ electronApp, window } = await launchApp({ ...profile, env: { MOCK_REQUEST_LOG_FILE: requestLog } }));
+    // MOCK_PDF_PAGES: the mock checks page ranges against the PDF's pages, and '1-3,5' needs five.
+    ({ electronApp, window } = await launchApp({ ...profile, env: { MOCK_REQUEST_LOG_FILE: requestLog, MOCK_PDF_PAGES: '5' } }));
 
     // Custom values in Advanced...
     await useAdvancedMode(window);
