@@ -314,6 +314,7 @@ class RepairTests(CacheTestCase):
             model_store.ensure_model(self.cache, spec_for(), environ=environ, stall_seconds=30)
         self.assertEqual(caught.exception.error_code, 'download_failed')
         self.assertIn('model.safetensors', str(caught.exception))
+        self.assertIn('it was removed', str(caught.exception))
         self.assertFalse(os.path.lexists(snapshot / 'model.safetensors'))
         weights_blob = snapshot.parent.parent / 'blobs' / hashlib.sha256(FILES['model.safetensors']).hexdigest()
         self.assertFalse(weights_blob.exists())

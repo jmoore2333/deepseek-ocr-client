@@ -468,7 +468,7 @@ def verify_downloaded_file(folder, entry):
 def discard_cached_file(repo_dir, folder, entry, include_blob=False):
     """Remove a snapshot entry (a link or a copied file, never a folder) and optionally the blob it links to.
 
-    Only paths inside this repo's cache folder are removed.
+    Only paths inside this repo's cache folder are removed. Returns True when the entry is gone.
     """
     path = os.path.join(folder, *entry.path.split('/'))
     targets = []
@@ -483,6 +483,7 @@ def discard_cached_file(repo_dir, folder, entry, include_blob=False):
             os.remove(target)
         except OSError:
             pass
+    return not os.path.lexists(path)
 
 
 def _download_worker():
@@ -506,10 +507,11 @@ def _download_worker():
                                 force_download=True)
                 problem = verify_downloaded_file(folder, entry)
             if problem:
-                discard_cached_file(repo_dir, folder, entry, include_blob=True)
+                removed = discard_cached_file(repo_dir, folder, entry, include_blob=True)
+                outcome = 'it was removed. Try again.' if removed else f'remove {entry.path} from the model cache.'
                 _emit({'event': 'error', 'error_code': 'download_failed',
                        'message': f'{entry.path} does not match the reviewed revision after downloading it '
-                                  f'({problem}); it was removed. Try again.'})
+                                  f'({problem}); {outcome}'})
                 return 4
             _emit({'event': 'file_done', 'path': entry.path})
     except Exception as exc:  # The parent turns this into a /load_model error.
