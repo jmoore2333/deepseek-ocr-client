@@ -121,8 +121,25 @@ describe('fileUrlToLocalPath', () => {
     assert.equal(fileUrlToLocalPath('https://example.com/x.png', 'darwin'), null);
     assert.equal(fileUrlToLocalPath('file://server/share/x.png', 'darwin'), null);
     assert.equal(fileUrlToLocalPath('file:///Users/a%2F..%2Fb/x.png', 'darwin'), null);
+    assert.equal(fileUrlToLocalPath('file:///Users/a%2f..%2fb/x.png', 'darwin'), null);
     assert.equal(fileUrlToLocalPath('file:///C:/a%5C..%5Cb/x.png', 'win32'), null);
+    assert.equal(fileUrlToLocalPath('file:///C:/a%5c..%5cb/x.png', 'win32'), null);
+    assert.equal(fileUrlToLocalPath('file:///C:/a%2F..%2Fb/x.png', 'win32'), null);
     assert.equal(fileUrlToLocalPath('::', 'darwin'), null);
+  });
+
+  // Chromium leaves a '%' that starts no %XX escape as it is; Node's
+  // fileURLToPath would throw on it (review R2).
+  it('reads a bare % as a literal %, like Chromium does', () => {
+    assert.equal(fileUrlToLocalPath('file:///tmp/100%.png', 'darwin'), '/tmp/100%.png');
+    assert.equal(fileUrlToLocalPath('file:///x/Invoice%20100%%20paid.png', 'darwin'), '/x/Invoice 100% paid.png');
+    assert.equal(fileUrlToLocalPath('file:///x/a%4.png', 'darwin'), '/x/a%4.png');
+    assert.equal(fileUrlToLocalPath('file:///x/a%zz.png', 'darwin'), '/x/a%zz.png');
+    assert.equal(fileUrlToLocalPath('file:///x/a%', 'darwin'), '/x/a%');
+    assert.equal(fileUrlToLocalPath('file:///C:/Users/a/100%.png', 'win32'), 'C:\\Users\\a\\100%.png');
+    // A real escape is still decoded, and an escaped '%' stays one '%'.
+    assert.equal(fileUrlToLocalPath('file:///x/100%25%20paid.png', 'darwin'), '/x/100% paid.png');
+    assert.equal(fileUrlToLocalPath('file:///x/a%2541.png', 'darwin'), '/x/a%41.png');
   });
 });
 
@@ -131,6 +148,21 @@ describe('isAppEntryUrl', () => {
     assert.equal(isAppEntryUrl(`file://${POSIX_ROOT}/index.html`, POSIX_ROOT, 'darwin'), true);
     assert.equal(isAppEntryUrl(`file://${POSIX_ROOT}/index.html#queue`, POSIX_ROOT, 'darwin'), true);
     assert.equal(isAppEntryUrl('file:///c:/program%20files/deepseek/resources/APP.ASAR/Index.html', WIN_ROOT, 'win32'), true);
+  });
+
+  // loadFile() leaves a '%' in the app's folder unescaped (review R2).
+  it('matches the app document in a folder whose name contains %', () => {
+    const root = '/Users/a/100% app';
+    assert.equal(isAppEntryUrl('file:///Users/a/100%%20app/index.html', root, 'darwin'), true);
+    assert.equal(isAppEntryUrl('file:///Users/a/100%25%20app/index.html', root, 'darwin'), true);
+    assert.equal(isAppEntryUrl('file:///C:/Users/a%%20b/app/index.html', 'C:\\Users\\a% b\\app', 'win32'), true);
+    assert.equal(isAppEntryUrl('file:///Users/a/100%%20app/other.html', root, 'darwin'), false);
+    assert.deepEqual(classifyFileRequest('file:///Users/a/100%%20app/vendor/marked.min.js', root, 'darwin'), {
+      kind: 'app',
+      filePath: '/Users/a/100% app/vendor/marked.min.js',
+      isDocument: false
+    });
+    assert.equal(classifyFileRequest('file:///Users/a/100%%20app/main.js', root, 'darwin').kind, 'local');
   });
 
   it('refuses anything else', () => {
