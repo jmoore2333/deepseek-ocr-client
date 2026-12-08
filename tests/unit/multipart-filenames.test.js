@@ -6,27 +6,38 @@
 // was cut at the first quote (and lost its .pdf suffix) and a name with a
 // line break split the header and dropped the part. This sends the same
 // request main.js sends (shared axios client, FormData, getHeaders()) to a
-// local server and checks every part arrives with its exact name.
+// local server, checks that every part arrives whole, and reads each file
+// name the way the backend does.
+//
+// What the backend gets: form-data >= 4.0.6 sends '"' as %22, CR as %0D and
+// LF as %0A, but werkzeug (the backend's multipart parser) decodes only %22.
+// So a quoted name arrives exactly, while a name with a line break arrives
+// with a literal %0D/%0A in its place: the part and its suffix survive, the
+// line break does not. Restoring it would be the backend's job.
 
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const path = require('node:path');
 const { after, before, describe, it } = require('node:test');
 const FormData = require('form-data');
 
 const { createBackendClient } = require('../../lib/backend-connection');
 
+// backendName: the file name the backend reads from the request.
 const UPLOADS = [
-  { name: 'Q3 "final" report.pdf', contentType: 'application/pdf', data: Buffer.from('%PDF-1.4 quoted') },
-  { name: 'line\nbreak.png', contentType: 'image/png', data: Buffer.from('png with LF in its name') },
-  { name: 'carriage\r\nreturn.jpg', contentType: 'image/jpeg', data: Buffer.from('jpeg with CRLF in its name') },
-  { name: 'He said "hi".png', contentType: 'image/png', data: Buffer.from('png with two quotes') },
-  { name: 'résumé 2026.pdf', contentType: 'application/pdf', data: Buffer.from('%PDF-1.4 accents') }
+  { name: 'Q3 "final" report.pdf', backendName: 'Q3 "final" report.pdf', contentType: 'application/pdf', data: Buffer.from('%PDF-1.4 quoted') },
+  { name: 'line\nbreak.png', backendName: 'line%0Abreak.png', contentType: 'image/png', data: Buffer.from('png with LF in its name') },
+  { name: 'carriage\r\nreturn.jpg', backendName: 'carriage%0D%0Areturn.jpg', contentType: 'image/jpeg', data: Buffer.from('jpeg with CRLF in its name') },
+  { name: 'He said "hi".png', backendName: 'He said "hi".png', contentType: 'image/png', data: Buffer.from('png with two quotes') },
+  { name: 'résumé 2026.pdf', backendName: 'résumé 2026.pdf', contentType: 'application/pdf', data: Buffer.from('%PDF-1.4 accents') }
 ];
 
-// The HTML multipart/form-data encoding that form-data >= 4.0.6 follows:
-// '"' -> %22, CR -> %0D, LF -> %0A inside the quoted parameter.
-function decodeFormDataParameter(value) {
-  return value.replace(/%22/g, '"').replace(/%0D/g, '\r').replace(/%0A/g, '\n');
+// werkzeug 3.1's unquoting of a quoted filename parameter
+// (werkzeug/http.py, parse_options_header):
+//   pv[1:-1].replace("\\\\", "\\").replace('\\"', '"').replace("%22", '"')
+// Checked against werkzeug 3.1.8 with the bytes this test sends.
+function backendFilename(quotedValue) {
+  return quotedValue.replace(/\\\\/g, '\\').replace(/\\"/g, '"').replace(/%22/g, '"');
 }
 
 function parseMultipart(body, contentType) {
@@ -77,7 +88,7 @@ describe('multipart uploads to the backend (F83)', () => {
 
   after(() => new Promise((resolve) => server.close(resolve)));
 
-  it('keeps quotes and line breaks in file names intact', async () => {
+  it('delivers every part whole; quotes reach the backend intact, line breaks as %0D/%0A', async () => {
     const formData = new FormData();
     for (const upload of UPLOADS) {
       formData.append('files', upload.data, { filename: upload.name, contentType: upload.contentType });
@@ -104,13 +115,18 @@ describe('multipart uploads to the backend (F83)', () => {
       const disposition = readHeader(part.headerLines, 'Content-Disposition');
       const filenameMatch = /^form-data; name="files"; filename="([^"]*)"$/.exec(disposition);
       assert.ok(filenameMatch, `unexpected Content-Disposition: ${disposition}`);
-      assert.equal(decodeFormDataParameter(filenameMatch[1]), upload.name);
+      const received = backendFilename(filenameMatch[1]);
+      assert.equal(received, upload.backendName);
+      // The suffix decides how the backend treats the file (PDF or image).
+      assert.equal(path.extname(received), path.extname(upload.name));
       assert.equal(readHeader(part.headerLines, 'Content-Type'), upload.contentType);
       assert.deepEqual(part.data, upload.data);
     });
 
-    // The exact bytes for the quoted name: werkzeug decodes %22 back to '"'.
-    const quoted = readHeader(fileParts[0].headerLines, 'Content-Disposition');
-    assert.equal(quoted, 'form-data; name="files"; filename="Q3 %22final%22 report.pdf"');
+    // The exact bytes for the quoted name and for a name with a line break.
+    assert.equal(readHeader(fileParts[0].headerLines, 'Content-Disposition'),
+      'form-data; name="files"; filename="Q3 %22final%22 report.pdf"');
+    assert.equal(readHeader(fileParts[1].headerLines, 'Content-Disposition'),
+      'form-data; name="files"; filename="line%0Abreak.png"');
   });
 });
