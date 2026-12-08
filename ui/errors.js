@@ -141,7 +141,7 @@
       summary: () => 'Only failed or canceled items can be retried.'
     },
     input_missing: {
-      summary: () => "The uploaded copy of this file is gone, so it can't run again. Add the file to the queue again."
+      summary: () => "The uploaded copy of this file is gone, so it can't run again. Remove it and add the file to the queue again."
     },
     unsupported_hardware: {
       summary: () => "This computer can't run the OCR model. It needs an Apple Silicon Mac with macOS 14 or later, " +

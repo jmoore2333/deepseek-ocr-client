@@ -17,6 +17,7 @@
   // Same names as lib/queue-item-results.js: the OCR text of an item.
   const RESULT_TEXT_FILES = Object.freeze(['result.mmd', 'result.txt']);
   const RETRYABLE_STATUSES = Object.freeze(['failed', 'canceled']);
+  const REMOVABLE_STATUSES = Object.freeze(['pending', 'failed', 'canceled']);
 
   /** 'Show in Finder' (macOS), 'Show in Explorer' (Windows) or 'Show in Folder'. */
   function fileManagerLabel(platform) {
@@ -42,7 +43,8 @@
    * The buttons for one item, in order: [{action, label, ariaLabel}].
    * action: 'open' (its results folder), 'copy' (its result text), 'show'
    * (its result file in the file manager), 'retry' (failed or canceled, while
-   * no run is going) or 'remove' (pending, while no run is going).
+   * no run is going) or 'remove' (pending, failed or canceled, while no run is
+   * going: a failed item whose uploaded copy is gone can only be removed).
    * context: {queueBusy, platform}.
    */
   function queueItemActions(item, { queueBusy = false, platform = '' } = {}) {
@@ -67,7 +69,7 @@
     if (RETRYABLE_STATUSES.includes(status) && !queueBusy) {
       add('retry', 'Retry', `Retry ${name}`);
     }
-    if (status === 'pending' && !queueBusy) {
+    if (REMOVABLE_STATUSES.includes(status) && !queueBusy) {
       add('remove', 'Remove', `Remove ${name} from the queue`);
     }
     return actions;

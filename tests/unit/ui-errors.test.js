@@ -100,7 +100,7 @@ describe('describeError with an error_code', () => {
       [failure('too_large', 'The PDF has 900 pages; the limit is 500'), 'The PDF has 900 pages; the limit is 500. Use a smaller file or fewer pages.'],
       [failure('invalid_parameter', 'Page 9 is out of range (1-3)'), 'Page 9 is out of range (1-3). Change the setting, then try again.'],
       [failure('not_retryable'), 'Only failed or canceled items can be retried.'],
-      [failure('input_missing'), "The uploaded copy of this file is gone, so it can't run again. Add the file to the queue again."],
+      [failure('input_missing'), "The uploaded copy of this file is gone, so it can't run again. Remove it and add the file to the queue again."],
       [failure('offline_model_missing'), "The model isn't downloaded yet and huggingface.co can't be reached. Connect to the internet, then load the model again."],
       [failure('cancelled', 'Model loading was cancelled.'), 'Model loading was canceled. Choose Load Model to start it again.'],
       [failure('folder_missing'), 'The results folder of this item was moved or deleted.'],

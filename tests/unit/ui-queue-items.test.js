@@ -40,12 +40,13 @@ describe('queue item actions', () => {
     assert.equal(fileManagerLabel(undefined), 'Show in Folder');
   });
 
-  it('offers Retry for failed or canceled items only while no run is going', () => {
+  it('offers Retry and Remove for failed or canceled items only while no run is going', () => {
     const failed = { ...completed, status: 'failed', result_files: [] };
-    assert.deepEqual(actionsOf(failed), ['open', 'retry']);
+    assert.deepEqual(actionsOf(failed), ['open', 'retry', 'remove']);
     assert.deepEqual(actionsOf(failed, { queueBusy: true }), ['open']);
-    assert.deepEqual(actionsOf({ id: 4, filename: 'x.png', status: 'canceled', output_dir: null }), ['retry']);
-    assert.deepEqual(actionsOf({ id: 5, filename: 'x.png', status: 'failed' }), ['retry']);
+    assert.deepEqual(actionsOf({ id: 4, filename: 'x.png', status: 'canceled', output_dir: null }), ['retry', 'remove']);
+    // A failed item whose uploaded copy is gone cannot run again: Remove is the way out.
+    assert.deepEqual(actionsOf({ id: 5, filename: 'x.png', status: 'failed' }), ['retry', 'remove']);
   });
 
   it('offers Remove for pending items while no run is going, and nothing while processing', () => {
@@ -53,6 +54,7 @@ describe('queue item actions', () => {
     assert.deepEqual(actionsOf(pending), ['remove']);
     assert.deepEqual(actionsOf(pending, { queueBusy: true }), []);
     assert.deepEqual(actionsOf({ ...completed, status: 'processing' }), []);
+    assert.deepEqual(actionsOf(completed).includes('remove'), false);
   });
 
   it('offers no Copy or Show without a result text file', () => {

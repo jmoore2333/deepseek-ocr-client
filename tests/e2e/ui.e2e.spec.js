@@ -653,7 +653,7 @@ test.describe('Queue items, drops, result notes, loading and setup', () => {
     const done = window.locator('.queue-item.completed');
     const failed = window.locator('.queue-item.failed');
     await expect(done.locator('button')).toHaveText(['Copy', 'Open', SHOW_LABEL]);
-    await expect(failed.locator('button')).toHaveText(['Open', 'Retry']);
+    await expect(failed.locator('button')).toHaveText(['Open', 'Retry', 'Remove']);
     await expect(done.locator('button').first()).toHaveAttribute('aria-label', 'Copy the text of sample.png');
 
     const status = await window.evaluate(() => window.appAPI.getQueueStatus());
