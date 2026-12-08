@@ -5,7 +5,7 @@ const http = require('http');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
-const { expect } = require('@playwright/test');
+const { expect, test } = require('@playwright/test');
 const { _electron: electron } = require('playwright');
 
 const APP_ROOT = path.resolve(__dirname, '..', '..');
@@ -43,7 +43,30 @@ const BACKEND_ENV_VARS = [
   'MOCK_MODEL_LOAD_HOLD_FILE',
   'MOCK_OCR_RESPONSE_FILE',
   'MOCK_OCR_ERROR_MESSAGE',
-  'MOCK_REQUEST_LOG_FILE'
+  'MOCK_REQUEST_LOG_FILE',
+  'MOCK_LOAD_ERROR_CODE',
+  'MOCK_SLOW_DOWNLOAD',
+  'MOCK_TESSERACT_MISSING',
+  'MOCK_TESSERACT_FAILURE',
+  'MOCK_INFERENCE_HOLD_FILE',
+  'MOCK_PDF_PAGES',
+  // Limits the backend (and the mock) read: a value from the developer's shell would change the results.
+  'DEEPSEEK_OCR_MAX_UPLOAD_MB',
+  'DEEPSEEK_OCR_MAX_NEW_TOKENS',
+  'DEEPSEEK_OCR_MAX_NEW_TOKENS_OTHER',
+  'DEEPSEEK_OCR_MAX_NEW_TOKENS_MPS',
+  'DEEPSEEK_OCR_PDF_MAX_NEW_TOKENS',
+  'DEEPSEEK_OCR_PDF_FAST_MODE',
+  'DEEPSEEK_OCR_PDF_RENDER_DPI',
+  'DEEPSEEK_OCR_PDF_MIN_SIDE',
+  'DEEPSEEK_OCR_PDF_MAX_SIDE',
+  'DEEPSEEK_OCR_PDF_MAX_PAGES',
+  'DEEPSEEK_OCR_MAX_IMAGE_PIXELS',
+  'DEEPSEEK_OCR_MAX_IMAGE_SIDE',
+  'DEEPSEEK_OCR_MAX_QUEUE_ITEMS',
+  'DEEPSEEK_OCR_MAX_QUEUE_MB',
+  'DEEPSEEK_OCR_SEARCHABLE_PDF_MAX_PAGES',
+  'DEEPSEEK_OCR_TESSERACT_LANG'
 ];
 
 function createIsolatedProfile() {
@@ -128,6 +151,49 @@ async function waitForConnected(window) {
 // main process but are handed only the window (invokeIpc).
 const electronAppByWindow = new WeakMap();
 
+// The test's `use.trace` mode (playwright.config.js), or 'off' outside a test.
+function configuredTraceMode() {
+  try {
+    const option = test.info().project.use.trace;
+    return (option && typeof option === 'object' ? option.mode : option) || 'off';
+  } catch (error) {
+    return 'off';
+  }
+}
+
+let traceCount = 0;
+
+// Playwright records traces for the browser contexts it creates itself, not for
+// Electron windows: trace each app here. With 'retain-on-failure' the trace is
+// kept (and attached to the report) only when the test failed by the time the
+// app is closed, which the specs do in afterEach.
+async function traceApp(electronApp) {
+  const mode = configuredTraceMode();
+  if (!['on', 'retain-on-failure'].includes(mode)) {
+    return;
+  }
+  const testInfo = test.info();
+  const context = electronApp.context();
+  await context.tracing.start({ title: testInfo.title, screenshots: true, snapshots: true });
+  const close = electronApp.close.bind(electronApp);
+  electronApp.close = async () => {
+    electronApp.close = close;
+    try {
+      if (mode === 'on' || testInfo.status !== testInfo.expectedStatus) {
+        traceCount += 1;
+        const tracePath = testInfo.outputPath(`electron-trace-${traceCount}.zip`);
+        await context.tracing.stop({ path: tracePath });
+        testInfo.attachments.push({ name: 'trace', path: tracePath, contentType: 'application/zip' });
+      } else {
+        await context.tracing.stop();
+      }
+    } catch (error) {
+      // The app is already gone (a crash test); there is no trace to keep.
+    }
+    return close();
+  };
+}
+
 // env: extra environment for the app (and so for the mock backend).
 async function launchApp({ userDataDir, dataDir, env = {}, waitForReady = true }) {
   const electronApp = await electron.launch({
@@ -136,6 +202,7 @@ async function launchApp({ userDataDir, dataDir, env = {}, waitForReady = true }
     env: buildLaunchEnv(dataDir, env)
   });
   try {
+    await traceApp(electronApp);
     const window = await electronApp.firstWindow();
     electronAppByWindow.set(window, electronApp);
     if (waitForReady) {

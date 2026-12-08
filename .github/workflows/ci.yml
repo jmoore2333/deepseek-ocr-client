@@ -148,6 +148,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
+      # tests/backend/test_mock_contract.py runs the e2e mock backend
+      # (tests/e2e/mock_backend.js, Node built-ins only) next to the real one.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
       - name: Install Tesseract (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -177,6 +184,9 @@ jobs:
           echo "DEEPSEEK_OCR_UPSTREAM_MODELING_FILE=$MODELING_FILE" >> "$GITHUB_ENV"
 
       - name: Backend unit tests
+        env:
+          # The mock contract test fails instead of skipping when Node.js is missing.
+          DEEPSEEK_OCR_REQUIRE_CONTRACT_TESTS: "1"
         run: python -W error::ResourceWarning -m unittest discover -s tests/backend -v
 
       - name: Backend helper tests

@@ -6,6 +6,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { test, expect } = require('@playwright/test');
 const {
+  PNG_1X1,
   createFixtures,
   createIsolatedProfile,
   getDiscoveryFilePath,
@@ -17,7 +18,8 @@ const {
   removeDirQuietly,
   removeIsolatedProfile,
   waitForConnected,
-  waitForStartupState
+  waitForStartupState,
+  writeFileEnsuringDir
 } = require('./helpers');
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -100,9 +102,12 @@ test.describe('Backend connection contract', () => {
 
   test('backend traffic ignores HTTP(S)_PROXY', async () => {
     const deadProxy = 'http://127.0.0.1:9';
+    const figuresDir = path.join(profile.root, 'figures');
+    writeFileEnsuringDir(path.join(figuresDir, 'figure.png'), PNG_1X1);
     ({ electronApp, window } = await launchApp({
       ...profile,
       env: {
+        MOCK_DOCUMENT_FIGURES_DIR: figuresDir,
         HTTP_PROXY: deadProxy,
         HTTPS_PROXY: deadProxy,
         http_proxy: deadProxy,
@@ -120,13 +125,15 @@ test.describe('Backend connection contract', () => {
       cropMode: true
     });
     expect(ocr.success).toBe(true);
-    const pageImageWidth = await window.evaluate(() => new Promise((resolve) => {
+    // The run's figure comes through the ocr-backend: scheme, which talks to the backend directly too.
+    expect(ocr.data.figures).toEqual(['images/figure.png']);
+    const figureWidth = await window.evaluate((runFolder) => new Promise((resolve) => {
       const image = new Image();
       image.onload = () => resolve(image.naturalWidth);
       image.onerror = () => resolve(-1);
-      image.src = `ocr-backend://local/current_page_image?t=${Date.now()}`;
-    }));
-    expect(pageImageWidth).toBe(1);
+      image.src = `ocr-backend://local/outputs/${runFolder}/images/figure.png?t=${Date.now()}`;
+    }), ocr.data.run_folder);
+    expect(figureWidth).toBe(1);
   });
 
   test('refuses a backend whose /health reports another instance', async () => {
