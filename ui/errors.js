@@ -51,7 +51,7 @@
     },
     {
       pattern: /out of memory|OutOfMemoryError|MemoryError/i,
-      summary: 'The GPU or computer ran out of memory. Try a smaller page or Size setting, or close other apps.'
+      summary: 'The GPU or computer ran out of memory. Close other apps, then try again.'
     },
     {
       pattern: /timeout of \d+ms exceeded|ETIMEDOUT|timed out/i,
@@ -166,7 +166,7 @@
     },
     ocr_failed: {
       generic: true,
-      summary: () => 'OCR failed on this file. Try again; if it keeps failing, choose a smaller Size setting.',
+      summary: () => 'OCR failed on this file. Try again; if it keeps failing, export diagnostics and report an issue.',
       action: EXPORT_DIAGNOSTICS
     },
     queue_failed: {

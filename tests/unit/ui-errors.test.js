@@ -39,7 +39,7 @@ describe('describeError', () => {
       ["ENOENT: no such file or directory, open '/Users/me/scan.png'", 'The file was moved or deleted. Select it again.'],
       ['EACCES: permission denied', "The app isn't allowed to read or write this file (permission denied)."],
       ['ENOSPC: no space left on device', 'The disk is full. Free up some space, then try again.'],
-      ['CUDA error: out of memory', 'The GPU or computer ran out of memory. Try a smaller page or Size setting, or close other apps.'],
+      ['CUDA error: out of memory', 'The GPU or computer ran out of memory. Close other apps, then try again.'],
       ['timeout of 2000ms exceeded', 'The OCR engine did not answer in time. Try again; if it keeps happening, restart the engine.'],
       ['Request failed with status code 500', 'The OCR engine reported an internal error. Export Diagnostics has the details.']
     ];
@@ -135,7 +135,7 @@ describe('describeError with an error_code', () => {
 
   it('lets the text name the cause for generic codes', () => {
     const oom = describeError(failure('ocr_failed', 'CUDA error: out of memory'));
-    assert.equal(oom.summary, 'The GPU or computer ran out of memory. Try a smaller page or Size setting, or close other apps.');
+    assert.equal(oom.summary, 'The GPU or computer ran out of memory. Close other apps, then try again.');
     const auth = describeError(failure('request_failed', 'Request failed with status code 403'));
     assert.equal(auth.action, RESTART_BACKEND);
     // A specific code is not overridden by words in its message.
