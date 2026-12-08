@@ -109,6 +109,7 @@ UPLOAD_TIMEOUT = httpx.Timeout(connect=5.0, read=120.0, write=600.0, pool=5.0)
 QUEUE_PROCESS_TIMEOUT = httpx.Timeout(connect=5.0, read=None, write=60.0, pool=5.0)
 POLL_SECONDS = 2.0
 QUEUE_START_GRACE_SECONDS = 1.0
+RUN_VISIBLE_SECONDS = 5.0
 MODEL_LOAD_SETTLE_SECONDS = 0.5
 DEFAULT_MAX_CHARS = 20000
 
@@ -734,11 +735,84 @@ class QueueRun:
     response: dict | None = None
     error: str | None = None
     finished_at: str | None = None
+    # Queue items already completed or failed when the run started.
+    done_before: frozenset = frozenset()
+    # Set once the queue shows a later run started elsewhere (the app, another client).
+    superseded: bool = False
     task: asyncio.Task | None = field(default=None, repr=False)
 
 
 _last_queue_run: QueueRun | None = None
 _queue_run_tasks: set = set()
+FINISHED_ITEM_STATES = ("completed", "failed")
+
+
+def _finished_item_ids(queue_state: dict) -> frozenset:
+    return frozenset(
+        item.get("id")
+        for item in queue_state.get("items") or []
+        if isinstance(item, dict) and item.get("status") in FINISHED_ITEM_STATES
+    )
+
+
+def note_queue_state(queue_state: dict, run: QueueRun | None = None) -> None:
+    """Mark this server's last run as superseded when the queue shows a later run.
+
+    The backend does not identify runs, so the evidence is: the queue processing
+    while this server's run is over, or (for a finished run) an item finished
+    that the run neither found finished nor processed, or that it processed with
+    another outcome (retried and run again).
+    """
+    run = _last_queue_run if run is None else run
+    if run is None or run.superseded or run.state == "running" or not isinstance(queue_state, dict):
+        return
+    if queue_state.get("is_processing"):
+        run.superseded = True
+        return
+    if run.state != "completed":
+        return  # Without the run's results its own partial work cannot be told apart.
+    outcomes = {
+        entry.get("id"): entry.get("status")
+        for entry in (run.response or {}).get("results") or []
+        if isinstance(entry, dict)
+    }
+    for item in queue_state.get("items") or []:
+        if not isinstance(item, dict) or item.get("status") not in FINISHED_ITEM_STATES:
+            continue
+        item_id = item.get("id")
+        if item_id in outcomes:
+            if outcomes[item_id] != item.get("status"):
+                run.superseded = True
+                return
+        elif item_id not in run.done_before:
+            run.superseded = True
+            return
+
+
+async def _queue_status(target: BackendTarget) -> dict:
+    """GET /queue/status, noting whether a later run replaced this server's last run."""
+    queue_state = await _request("GET", "/queue/status", target=target)
+    note_queue_state(queue_state)
+    return queue_state
+
+
+# One OCR job at a time from this server: the backend runs /ocr requests and
+# queue runs side by side if asked to, and they share process-wide state.
+_job_lock = asyncio.Lock()
+JOB_BUSY_MESSAGE = (
+    "This server is already starting or running an OCR job (another ocr_process_file or "
+    "queue_start_processing call). Wait for it to finish (queue_wait_for_completion for queue runs), "
+    "then try again."
+)
+
+
+@contextlib.asynccontextmanager
+async def _exclusive_job():
+    """Hold the job lock from the busy check until the job is submitted; refuse when it is held."""
+    if _job_lock.locked():
+        raise ToolError(JOB_BUSY_MESSAGE)
+    async with _job_lock:  # Not contended: nothing awaits between the check and the acquire.
+        yield
 
 
 async def _drive_queue_run(run: QueueRun, target: BackendTarget) -> None:
@@ -754,14 +828,35 @@ async def _drive_queue_run(run: QueueRun, target: BackendTarget) -> None:
         run.finished_at = _now_iso()
 
 
-def _start_queue_run(target: BackendTarget) -> QueueRun:
+def _start_queue_run(target: BackendTarget, queue_state: dict) -> QueueRun:
+    """Start POST /queue/process in the background; queue_state is the queue just before."""
     global _last_queue_run
-    run = QueueRun(run_id=uuid.uuid4().hex[:12], started_at=_now_iso())
+    run = QueueRun(
+        run_id=uuid.uuid4().hex[:12],
+        started_at=_now_iso(),
+        done_before=_finished_item_ids(queue_state),
+    )
     run.task = asyncio.get_running_loop().create_task(_drive_queue_run(run, target))
     _queue_run_tasks.add(run.task)
     run.task.add_done_callback(_queue_run_tasks.discard)
     _last_queue_run = run
     return run
+
+
+async def _wait_until_run_visible(run: QueueRun, target: BackendTarget, limit: float = RUN_VISIBLE_SECONDS) -> None:
+    """Wait until the backend reports the queue processing (or the run ended).
+
+    Keeps the job lock until then, so a job-starting call that follows sees the app busy.
+    """
+    deadline = time.monotonic() + limit
+    while run.state == "running" and time.monotonic() < deadline:
+        try:
+            queue_state = await _request("GET", "/queue/status", target=target)
+        except ToolError:
+            return
+        if queue_state.get("is_processing"):
+            return
+        await asyncio.wait({run.task}, timeout=0.1)
 
 
 async def _wait_for_run(run: QueueRun, target: BackendTarget, deadline: float, reporter: ProgressReporter) -> None:
@@ -795,6 +890,7 @@ def describe_queue_run(run: QueueRun | None) -> dict | None:
         "state": run.state,
         "started_at": run.started_at,
         "finished_at": run.finished_at,
+        "superseded_by_later_run": run.superseded,
     }
     if run.error:
         described["error"] = run.error
@@ -1583,41 +1679,44 @@ async def ocr_process_file(
     reporter = ProgressReporter(ctx)
     target = resolve_backend_target()
 
-    queue_state = await _request("GET", "/queue/status", target=target)
-    progress = await _optional_progress(target)
-    if queue_state.get("is_processing") or progress.get("status") == "processing":
-        raise ToolError(
-            "The app is busy with another OCR job. Wait for it (queue_wait_for_completion) or add this file "
-            "with queue_add_files."
-        )
-    is_pdf = path.suffix.lower() == ".pdf"
-    pending = int(queue_state.get("pending") or 0)
-    if is_pdf and pending:
-        raise ToolError(
-            f"{pending} file(s) are already waiting in the app's queue. PDFs are processed through the queue, "
-            "which would process those too; use queue_add_files and queue_start_processing instead."
-        )
+    # From the busy check until the job is submitted, no other job may start here.
+    async with _exclusive_job():
+        queue_state = await _queue_status(target)
+        progress = await _optional_progress(target)
+        if queue_state.get("is_processing") or progress.get("status") == "processing":
+            raise ToolError(
+                "The app is busy with another OCR job. Wait for it (queue_wait_for_completion) or add this file "
+                "with queue_add_files."
+            )
+        is_pdf = path.suffix.lower() == ".pdf"
+        pending = int(queue_state.get("pending") or 0)
+        if is_pdf and pending:
+            raise ToolError(
+                f"{pending} file(s) are already waiting in the app's queue. PDFs are processed through the queue, "
+                "which would process those too; use queue_add_files and queue_start_processing instead."
+            )
 
-    health = await _wait_for_model(target, deadline, reporter)
-    if health is None:
-        return {
-            "status": "model_loading",
+        health = await _wait_for_model(target, deadline, reporter)
+        if health is None:
+            return {
+                "status": "model_loading",
+                "file": str(path),
+                "message": "The OCR model is still loading (the first load downloads several GB). Call "
+                "model_load with wait_seconds, then retry.",
+                "progress": summarize_progress(await _optional_progress(target)),
+            }
+
+        form = _ocr_form(prompt_type, base_size, image_size, crop_mode, pdf_page_range)
+        common = {
             "file": str(path),
-            "message": "The OCR model is still loading (the first load downloads several GB). Call "
-            "model_load with wait_seconds, then retry.",
-            "progress": summarize_progress(await _optional_progress(target)),
+            "prompt_type": prompt_type,
+            "runtime_backend": health.get("runtime_backend"),
+            "requested_settings": {"base_size": base_size, "image_size": image_size, "crop_mode": crop_mode},
         }
-
-    form = _ocr_form(prompt_type, base_size, image_size, crop_mode, pdf_page_range)
-    common = {
-        "file": str(path),
-        "prompt_type": prompt_type,
-        "runtime_backend": health.get("runtime_backend"),
-        "requested_settings": {"base_size": base_size, "image_size": image_size, "crop_mode": crop_mode},
-    }
-    if is_pdf:
-        return await _ocr_pdf_through_queue(path, form, common, target, deadline, reporter, max_chars)
-    return await _ocr_image(path, form, common, target, deadline, reporter, include_raw_tokens)
+        if not is_pdf:
+            return await _ocr_image(path, form, common, target, deadline, reporter, include_raw_tokens)
+        item_id, run = await _start_pdf_run(path, form, target, reporter, queue_state)
+    return await _finish_pdf_run(path, item_id, run, common, target, deadline, reporter, max_chars)
 
 
 async def _ocr_image(path, form, common, target, deadline, reporter, include_raw_tokens) -> dict:
@@ -1650,13 +1749,19 @@ async def _ocr_image(path, form, common, target, deadline, reporter, include_raw
     return result
 
 
-async def _ocr_pdf_through_queue(path, form, common, target, deadline, reporter, max_chars) -> dict:
+async def _start_pdf_run(path, form, target, reporter, queue_state) -> tuple[Any, QueueRun]:
+    """Queue the PDF and start a run for it; returns (queue item id, run)."""
     upload = await _upload_to_queue([path], form, target, reporter)
     if not upload["added"]:
         reason = upload["skipped"][0]["reason"] if upload["skipped"] else "no details"
         raise ToolError(f"The app did not accept {path.name}: {reason}")
     item_id = upload["added"][0]["id"]
-    run = _start_queue_run(target)
+    run = _start_queue_run(target, queue_state)
+    await _wait_until_run_visible(run, target)
+    return item_id, run
+
+
+async def _finish_pdf_run(path, item_id, run, common, target, deadline, reporter, max_chars) -> dict:
     await _wait_for_run(run, target, deadline, reporter)
     result = {"input_type": "pdf", **common, "queue_item_id": item_id, "run_id": run.run_id}
     if run.state == "running":
@@ -1722,7 +1827,7 @@ async def queue_add_files(
             "Choose fewer files or raise max_files."
         )
     target = resolve_backend_target()
-    queue_state = await _request("GET", "/queue/status", target=target)
+    queue_state = await _queue_status(target)
     form = _ocr_form(prompt_type, base_size, image_size, crop_mode, pdf_page_range)
     upload = await _upload_to_queue(collection.files, form, target, ProgressReporter(ctx))
     skipped = collection.skipped + upload["skipped"]
@@ -1754,15 +1859,17 @@ async def queue_start_processing() -> dict:
     processing or nothing is pending.
     """
     target = resolve_backend_target()
-    queue_state = await _request("GET", "/queue/status", target=target)
-    if queue_state.get("is_processing"):
-        raise ToolError("The queue is already processing; use queue_wait_for_completion to follow it.")
-    pending = int(queue_state.get("pending") or 0)
-    if not pending:
-        raise ToolError("No pending items in the queue; add files with queue_add_files first.")
-    run = _start_queue_run(target)
-    # A refusal (for example another start that won the race) comes back at once.
-    await asyncio.wait({run.task}, timeout=QUEUE_START_GRACE_SECONDS)
+    async with _exclusive_job():
+        queue_state = await _queue_status(target)
+        if queue_state.get("is_processing"):
+            raise ToolError("The queue is already processing; use queue_wait_for_completion to follow it.")
+        pending = int(queue_state.get("pending") or 0)
+        if not pending:
+            raise ToolError("No pending items in the queue; add files with queue_add_files first.")
+        run = _start_queue_run(target, queue_state)
+        # A refusal (for example another start that won the race) comes back at once.
+        await asyncio.wait({run.task}, timeout=QUEUE_START_GRACE_SECONDS)
+        await _wait_until_run_visible(run, target)
     if run.state == "failed":
         raise ToolError(f"The queue could not be started: {run.error}")
     if run.state == "completed":
@@ -1787,14 +1894,16 @@ async def queue_wait_for_completion(
     """Wait until the queue stops processing, then report the outcome.
 
     Returns status 'timeout' (with progress) when the limit passes first; the
-    queue keeps running, so call this again. The result of the last run this
-    server started lists its output folder and each file's result file.
+    queue keeps running, so call this again. When the last run was started by
+    this server, the result names its output folder and each file's result
+    file; when a later run was started elsewhere (for example in the app), it
+    says so and the results are found with outputs_list_runs.
     """
     reporter = ProgressReporter(ctx)
     target = resolve_backend_target()
     deadline = time.monotonic() + timeout_seconds
     while True:
-        queue_state = await _request("GET", "/queue/status", target=target)
+        queue_state = await _queue_status(target)
         progress = await _optional_progress(target)
         await reporter.send_backend_progress(progress)
         run = _last_queue_run
@@ -1815,23 +1924,37 @@ async def queue_wait_for_completion(
 
 
 async def _completion_result(queue_state: dict, progress: dict, run: QueueRun | None) -> dict:
+    note_queue_state(queue_state, run)
     described = await anyio.to_thread.run_sync(describe_queue_run, run)
+    # The outcome of this server's run is the outcome of the wait only while no
+    # later run (from the app or another client) has replaced it.
+    own_run = run is not None and not run.superseded
     status = "completed"
-    if run is not None and run.state == "failed":
+    if own_run and run.state == "failed":
         status = "failed"
-    elif run is not None and (run.response or {}).get("canceled"):
+    elif own_run and (run.response or {}).get("canceled"):
         status = "canceled"
     result = {
         "status": status,
         "queue_summary": summarize_queue(queue_state),
         "final_progress": summarize_progress(progress),
         "last_mcp_run": described,
+        "last_run_started_here": own_run,
     }
-    queue_folder = (described or {}).get("queue_folder") or queue_state.get("queue_folder")
+    queue_folder = ((described or {}).get("queue_folder") if own_run else None) or queue_state.get("queue_folder")
     if queue_folder:
         result["queue_folder"] = queue_folder
     if run is None:
-        result["message"] = "This server has not started a queue run; the summary describes the app's queue."
+        result["message"] = (
+            "This server has not started a queue run; the summary describes the app's queue. "
+            "Saved results: outputs_list_runs."
+        )
+    elif not own_run:
+        result["message"] = (
+            "The queue finished a run that was started outside this server (for example in the app), after "
+            "the run started here. Its results are in the newest folder listed by outputs_list_runs; "
+            "last_mcp_run describes the earlier run started here, not this one."
+        )
     elif run.state == "failed":
         result["message"] = f"The last queue run started here failed: {run.error}"
     return result
@@ -1840,7 +1963,7 @@ async def _completion_result(queue_state: dict, progress: dict, run: QueueRun | 
 @mcp.tool(annotations=_annotations("Queue status", read_only=True))
 async def queue_status() -> dict:
     """The app's queue with every item, plus the last run this server started."""
-    status = await _request("GET", "/queue/status")
+    status = await _queue_status(resolve_backend_target())
     status["last_mcp_run"] = await anyio.to_thread.run_sync(describe_queue_run, _last_queue_run)
     return status
 
@@ -1945,7 +2068,7 @@ async def backend_status() -> dict:
         status[key] = health.get(key)
     status["progress"] = summarize_progress(await _optional_progress(target))
     try:
-        status["queue"] = summarize_queue(await _request("GET", "/queue/status", target=target))
+        status["queue"] = summarize_queue(await _queue_status(target))
     except ToolError as exc:
         status["queue"] = {"error": str(exc)}
     status["data_dir"] = str(target.data_dir) if target.data_dir else None
@@ -2155,7 +2278,7 @@ async def get_model_info() -> str:
 @mcp.resource("deepseek-ocr://queue/status")
 async def get_queue_status() -> str:
     """The queue with every item and its state."""
-    return json.dumps(await _request("GET", "/queue/status"), indent=2)
+    return json.dumps(await _queue_status(resolve_backend_target()), indent=2)
 
 
 @mcp.resource("deepseek-ocr://diagnostics")
@@ -2272,6 +2395,8 @@ Steps:
 4. Call queue_start_processing.
 5. Call queue_wait_for_completion; while it returns status "timeout", call it again.
 6. Report: files completed and failed (with errors), the queue_folder and the result files.
+   If last_run_started_here is false, a later run was started in the app; say so and use
+   outputs_list_runs instead of last_mcp_run.
 """
 
 

@@ -597,6 +597,88 @@ class DiagnosticsPrivacyTests(TempDirTestCase):
         self.assertFalse(without_logs["logs_included"])
 
 
+class QueueRunTrackingTests(TempDirTestCase):
+    def run_done(self, **changes):
+        values = {
+            "run_id": "r1",
+            "started_at": "t",
+            "state": "completed",
+            "response": {"queue_folder": "/d/outputs/queue_1", "results": [
+                {"id": 3, "filename": "c.png", "status": "completed", "output_dir": "/d/outputs/queue_1/file_003_c"},
+                {"id": 4, "filename": "d.png", "status": "failed", "error": "bad"},
+            ]},
+            "done_before": frozenset({1, 2}),
+        }
+        values.update(changes)
+        return server.QueueRun(**values)
+
+    @staticmethod
+    def queue(*items, processing=False):
+        return {"is_processing": processing, "items": [{"id": i, "status": s} for i, s in items]}
+
+    def test_the_queue_as_this_run_left_it_is_not_a_later_run(self):
+        run = self.run_done()
+        server.note_queue_state(self.queue((1, "completed"), (2, "failed"), (3, "completed"), (4, "failed"), (5, "pending")), run)
+        self.assertFalse(run.superseded)
+
+    def test_later_runs_are_noticed(self):
+        cases = {
+            "processing after the run": self.queue((3, "completed"), processing=True),
+            "a new item finished": self.queue((3, "completed"), (5, "completed")),
+            "a failed item retried and run again": self.queue((3, "completed"), (4, "completed")),
+        }
+        for label, queue_state in cases.items():
+            with self.subTest(label):
+                run = self.run_done()
+                server.note_queue_state(queue_state, run)
+                self.assertTrue(run.superseded)
+
+    def test_running_and_failed_runs(self):
+        running = self.run_done(state="running", response=None)
+        server.note_queue_state(self.queue((9, "completed"), processing=True), running)
+        self.assertFalse(running.superseded, "the queue processing is this run")
+        failed = self.run_done(state="failed", response=None)
+        server.note_queue_state(self.queue((9, "completed")), failed)
+        self.assertFalse(failed.superseded, "a failed run's own partial work is not a later run")
+        server.note_queue_state(self.queue(processing=True), failed)
+        self.assertTrue(failed.superseded)
+
+    def test_completion_reports_the_own_run_or_says_a_later_run_replaced_it(self):
+        own = asyncio.run(server._completion_result(self.queue((3, "completed"), (4, "failed")), {}, self.run_done()))
+        self.assertEqual(own["status"], "completed")
+        self.assertTrue(own["last_run_started_here"])
+        self.assertEqual(own["queue_folder"], "/d/outputs/queue_1")
+
+        failed_run = self.run_done(state="failed", response=None, error="Model loading failed")
+        failed = asyncio.run(server._completion_result(self.queue(), {}, failed_run))
+        self.assertEqual(failed["status"], "failed")
+
+        later = asyncio.run(server._completion_result(self.queue((3, "completed"), (5, "completed")), {}, self.run_done()))
+        self.assertEqual(later["status"], "completed")
+        self.assertFalse(later["last_run_started_here"])
+        self.assertNotIn("queue_folder", later, "the earlier run's folder is not this run's result")
+        self.assertIn("outputs_list_runs", later["message"])
+        self.assertTrue(later["last_mcp_run"]["superseded_by_later_run"])
+
+        replaced_failure = self.run_done(state="failed", response=None, error="busy", superseded=True)
+        self.assertEqual(asyncio.run(server._completion_result(self.queue(), {}, replaced_failure))["status"], "completed")
+
+
+@unittest.skipIf(server is None, "mcp and httpx are not installed")
+class JobLockTests(unittest.TestCase):
+    def test_a_second_job_is_refused_while_one_is_being_started(self):
+        async def scenario():
+            async with server._exclusive_job():
+                with self.assertRaisesRegex(server.ToolError, "already starting or running"):
+                    async with server._exclusive_job():
+                        self.fail("a second job started")
+            async with server._exclusive_job():  # released again
+                pass
+
+        asyncio.run(scenario())
+        self.assertFalse(server._job_lock.locked())
+
+
 @unittest.skipIf(server is None, "mcp and httpx are not installed")
 class ToolRegistryTests(unittest.TestCase):
     def test_tools_and_annotations(self):

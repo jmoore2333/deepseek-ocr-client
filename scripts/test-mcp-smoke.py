@@ -45,6 +45,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -485,6 +486,7 @@ def check_queue_flow(client, inputs, outputs_dir):
     outcome = tool_data(wait_message["result"])
     check(outcome["status"] == "completed", "queue_wait_for_completion reports completed")
     run = outcome["last_mcp_run"]
+    check(outcome["last_run_started_here"] is True, "the wait reports the run this server started")
     check(run["state"] == "completed" and run["completed"] == len(files), "the run outcome lists every file as completed")
     check(bool(outcome.get("queue_folder")), "the outcome names the queue folder")
     check(all("output_dir" in item for item in run["results"]), "every result names its output folder")
@@ -493,6 +495,76 @@ def check_queue_flow(client, inputs, outputs_dir):
     check(len(tokens) >= 2, f"progress notifications are sent during the wait ({len(tokens)})")
     values = [n["params"]["progress"] for n in tokens]
     check(values == sorted(values) and len(set(values)) == len(values), "progress values strictly increase")
+
+
+def start_external_run(record):
+    """POST /queue/process the way the app's Process button does; returns (thread, response holder)."""
+    response = {}
+
+    def run():
+        request = urllib.request.Request(
+            record["url"] + "/queue/process", method="POST", data=b"", headers={"X-DeepSeek-Token": record["token"]}
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=120) as answer:
+            response.update(json.loads(answer.read()))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, response
+
+
+def own_run_finished_before_the_wait(client, path):
+    ok(client, "queue_add_files", {"file_paths": [str(path)]})
+    ok(client, "queue_start_processing")
+    time.sleep(2.0)  # the run is over before the wait starts
+    own = ok(client, "queue_wait_for_completion", {"timeout_seconds": 30, "poll_interval": 1}, timeout=60)
+    folder = own.get("queue_folder")
+    check(own["last_run_started_here"] is True and bool(folder), "a run that ended before the wait is still reported")
+    return folder
+
+
+def check_run_attribution(client, inputs, record):
+    step("which run a wait reports")
+    own_folder = own_run_finished_before_the_wait(client, inputs["png"])
+
+    ok(client, "queue_add_files", {"file_paths": [str(inputs["pdfs"][1])]})
+    thread, external = start_external_run(record)
+    thread.join(60)
+    check(bool(external.get("queue_folder")), "the external run produced its own folder")
+    before = ok(client, "queue_wait_for_completion", {"timeout_seconds": 30, "poll_interval": 1}, timeout=60)
+    check(before["last_run_started_here"] is False, "a run started and finished elsewhere before the wait is not ours")
+    check(before.get("queue_folder") != own_folder, "the earlier run's folder is not reported as that run's result")
+    check("outputs_list_runs" in before.get("message", ""), "the answer points to outputs_list_runs")
+    check(before["last_mcp_run"]["superseded_by_later_run"] is True, "last_mcp_run is marked as superseded")
+
+    own_folder = own_run_finished_before_the_wait(client, inputs["pdfs"][2])
+    ok(client, "queue_add_files", {"file_paths": [str(inputs["png"])]})
+    thread, external = start_external_run(record)
+    time.sleep(0.3)
+    during = ok(client, "queue_wait_for_completion", {"timeout_seconds": 60, "poll_interval": 1}, timeout=90)
+    thread.join(60)
+    check(during["last_run_started_here"] is False, "a run started elsewhere during the wait is not reported as ours")
+    check(during.get("queue_folder") != own_folder, "the earlier run's folder is not reported as the result")
+    ok(client, "queue_clear")
+
+
+def check_concurrent_jobs(client, inputs, mock_log_path):
+    step("two OCR calls at once")
+    second = inputs["png"].with_name("second.png")
+    second.write_bytes(PNG_BYTES)
+    ids = [client.start_tool_call("ocr_process_file", {"file_path": str(path)}) for path in (inputs["png"], second)]
+    results = [client.wait_response(request_id, 60)[1]["result"] for request_id in ids]
+    errors = [tool_text(result) for result in results if result.get("isError")]
+    check(len(errors) < len(results), "at least one of two simultaneous OCR calls runs")
+    check(all("already starting or running" in text for text in errors), f"the other is refused as busy ({errors})")
+    events = [
+        line.split(" - ")[-1].split(" for ")[0]
+        for line in mock_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if "OCR request for" in line or "OCR finished for" in line
+    ]
+    overlapped = any(events[i] == events[i + 1] == "OCR request" for i in range(len(events) - 1))
+    check(not overlapped, "the backend never had two /ocr requests in flight")
 
 
 def check_single_file(client, inputs):
@@ -839,7 +911,9 @@ def main(argv=None):
         check_status_and_model(client, record, data_dir)
         check_inputs(client, inputs, home)
         check_queue_flow(client, inputs, outputs_dir)
+        check_run_attribution(client, inputs, record)
         check_single_file(client, inputs)
+        check_concurrent_jobs(client, inputs, root / "mock-backend.log")
         check_retention(client, outputs_dir, external_target, user_data / "retention-policy.json")
         check_diagnostics(client, home, data_dir, cwd, record["token"])
         check_failures(client, mock, mock_log, discovery_file, data_dir)
