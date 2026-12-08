@@ -247,7 +247,7 @@ test('buildVenvWithSwap reports a venv in use as venv_in_use and keeps the worki
     assert.equal(error.code, 'venv_in_use');
     assert.equal(error.stage, 'setup');
     assert.match(error.message, /could not be replaced: EPERM/);
-    assert.match(error.hint, /Close those programs, then choose Retry/);
+    assert.match(error.hint, /Close those programs, then choose Restart OCR engine\./);
     return true;
   });
   assert.equal(windows.calls.length, 4, 'first attempt plus three retries');

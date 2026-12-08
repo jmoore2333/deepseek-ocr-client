@@ -825,7 +825,7 @@ test.describe('Queue items, drops, result notes, loading and setup', () => {
     expect(await electronApp.evaluate(() => global.__cancelSetupCalls)).toBe(1);
 
     // What main reports once the setup step stopped.
-    const cancelled = 'Setup was cancelled. Choose Retry to start it again.';
+    const cancelled = 'Setup was cancelled. Choose Restart OCR engine to start it again.';
     await sendFromMain(electronApp, 'backend-state', { state: 'error', message: cancelled, code: 'setup_cancelled', hint: '', stderrTail: '' });
     await sendFromMain(electronApp, 'startup-status', { phase: 'error', message: `Startup failed: ${cancelled}`, progress: 100, state: 'error' });
     await expect(window.locator('#cancel-setup-btn')).toBeHidden();

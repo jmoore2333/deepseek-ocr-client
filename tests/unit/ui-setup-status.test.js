@@ -55,7 +55,7 @@ describe('setup status', () => {
   });
 
   it('says how to start setup again after a cancel', () => {
-    const described = describeSetupError({ code: 'setup_cancelled', hint: 'Choose Retry to start it again.' });
+    const described = describeSetupError({ code: 'setup_cancelled', hint: 'Choose Restart OCR engine to start it again.' });
     assert.equal(described.summary, 'Setup was canceled.');
     assert.equal(described.hint, 'To start it again, choose Restart OCR engine.');
     // The button it names exists in the window.

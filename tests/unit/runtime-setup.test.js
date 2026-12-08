@@ -264,7 +264,7 @@ test('an in-place update that leaves a broken runtime makes the next attempt reb
   fs.writeFileSync(paths.setupMarkerPath, JSON.stringify({ ...marker, lock_hash: 'previous-lock' }));
   await assert.rejects(
     setup(paths, { runner: fakeRunner(paths, MLX, { verify: (report) => { report.packages['mlx-vlm'] = null; } }) }),
-    (error) => error.code === 'runtime_verification_failed' && /Retry to rebuild/.test(error.hint)
+    (error) => error.code === 'runtime_verification_failed' && /Restart OCR engine to rebuild/.test(error.hint)
   );
   assert.equal(JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8')).status, 'needs_repair');
   const { result } = await setup(paths, { runner: fakeRunner(paths, MLX) });
