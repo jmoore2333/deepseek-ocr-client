@@ -63,3 +63,21 @@ test('cancel stops running children and refuses new ones', async () => {
   await assert.rejects(runner.run(NODE, ['-e', '']), (error) => error.code === 'setup_cancelled');
   assert.throws(() => runner.throwIfCancelled(), (error) => error.code === 'setup_cancelled');
 });
+
+test('run reports each child to onSpawn and onExit', async () => {
+  const runner = createProcessRunner();
+  const events = [];
+  await runner.run(NODE, ['-e', ''], {
+    onSpawn: (info) => events.push(['spawn', info.pid, info.command]),
+    onExit: (info) => events.push(['exit', info.pid, info.command])
+  });
+  assert.equal(events.length, 2);
+  assert.equal(events[0][0], 'spawn');
+  assert.equal(events[1][0], 'exit');
+  assert.equal(events[0][1], events[1][1]);
+  assert.ok(Number.isInteger(events[0][1]) && events[0][1] > 0);
+  assert.equal(events[0][2], NODE);
+  // A throwing hook does not break the run.
+  const result = await runner.run(NODE, ['-e', 'process.stdout.write("ok")'], { onSpawn: () => { throw new Error('hook'); } });
+  assert.equal(result.stdout, 'ok');
+});

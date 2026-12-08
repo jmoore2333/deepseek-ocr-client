@@ -82,6 +82,9 @@ function fakeRunner(paths, target, options = {}) {
     cancel() {},
     async run(command, args, runOptions = {}) {
       calls.push({ command, args, env: runOptions.env });
+      if (options.onRun) {
+        options.onRun(command, args, runOptions);
+      }
       const out = (stdout) => ({ code: 0, stdout, stderr: '', output: stdout });
       if (command === paths.uvBinary) {
         const [first, second] = args;
@@ -575,6 +578,28 @@ test('an in-place update that replaces torch checks for the download size first'
   writeInstalledPins(paths.venvDir, CU124_LINUX, { certifi: '2026.5.20', transformers: null });
   const { result } = await setup(paths, { runner: fakeRunner(paths, CU124_LINUX), ...linux, getFreeBytes: () => 2e9 });
   assert.equal(result.action, 'sync');
+});
+
+test('setup records its running children in the setup lock', async (t) => {
+  const paths = makePaths(t);
+  const seen = [];
+  let nextPid = 7000;
+  const onRun = (command, args, runOptions) => {
+    if (args[0] !== 'pip') {
+      return;
+    }
+    const pid = nextPid++;
+    if (runOptions.onSpawn) {
+      runOptions.onSpawn({ pid, command });
+      seen.push(JSON.parse(fs.readFileSync(path.join(paths.pythonEnvRoot, '.setup.lock'), 'utf-8')).children);
+      runOptions.onExit({ pid, command });
+    } else {
+      seen.push(null);
+    }
+  };
+  await setup(paths, { runner: fakeRunner(paths, MLX, { onRun }) });
+  assert.deepEqual(seen, [[{ pid: 7000, command: paths.uvBinary }]]);
+  assert.equal(fs.existsSync(path.join(paths.pythonEnvRoot, '.setup.lock')), false, 'released');
 });
 
 test('estimateSyncBytes', () => {

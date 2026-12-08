@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { spawn } = require('node:child_process');
 
 const {
   SETUP_LOCK_STALE_MS,
@@ -13,6 +14,7 @@ const {
   findStandalonePython,
   readInstalledVersions,
   readVenvHome,
+  reapOrphanedSetupChildren,
   recoverInterruptedSwap,
   removeLegacyPythonEnv,
   removeStalePythonInstalls
@@ -279,4 +281,105 @@ test('readInstalledVersions reads dist-info folders without running Python', (t)
   fs.mkdirSync(path.join(windowsVenv, 'Lib', 'site-packages', 'certifi-2026.11.20.dist-info'), { recursive: true });
   assert.equal(readInstalledVersions(windowsVenv, { platform: 'win32' }).get('certifi'), '2026.11.20');
   assert.equal(readInstalledVersions(path.join(tempDir(t), 'missing'), { platform: 'darwin' }), null);
+});
+
+test('acquireSetupLock records the running setup children in the lock file', (t) => {
+  const root = tempDir(t);
+  const lockPath = path.join(root, '.setup.lock');
+  const lock = acquireSetupLock(root);
+  lock.trackChild({ pid: 4242, command: '/app/runtime/uv' });
+  lock.trackChild({ pid: 4343, command: '/data/python_env/venv/bin/python' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(lockPath, 'utf-8')).children.map((child) => child.pid), [4242, 4343]);
+  lock.untrackChild(4242);
+  const record = JSON.parse(fs.readFileSync(lockPath, 'utf-8'));
+  assert.equal(record.pid, process.pid);
+  assert.deepEqual(record.children, [{ pid: 4343, command: '/data/python_env/venv/bin/python' }]);
+  lock.release();
+  assert.equal(fs.existsSync(lockPath), false);
+});
+
+test('reapOrphanedSetupChildren stops only identified children of a dead holder', async (t) => {
+  const root = tempDir(t);
+  const pythonEnvRoot = path.join(root, 'python_env');
+  fs.mkdirSync(pythonEnvRoot);
+  const uv = '/Applications/DeepSeek OCR.app/Contents/Resources/runtime/uv';
+  const writeLock = (holderPid, children) => fs.writeFileSync(path.join(pythonEnvRoot, '.setup.lock'), JSON.stringify({ pid: holderPid, children }));
+  const commandLines = {
+    101: `${uv} pip sync /app/locks/mlx.txt --python ${pythonEnvRoot}/venv.new/bin/python --require-hashes`,
+    102: '/usr/bin/vim notes.txt', // the pid was reused by something else
+    103: `${uv} cache prune --no-config` // no python_env path: not provably ours
+  };
+  const alive = new Set([101, 102, 103]);
+  const killed = [];
+  const options = {
+    platform: 'darwin',
+    isAlive: (pid) => alive.has(pid),
+    readCommand: async (pid) => commandLines[pid] || null,
+    kill: (pid) => { killed.push(pid); alive.delete(pid); },
+    waitMs: 100
+  };
+  const children = [101, 102, 103].map((pid) => ({ pid, command: uv }));
+  writeLock(999999, children);
+  assert.deepEqual(await reapOrphanedSetupChildren(pythonEnvRoot, options), [101]);
+  assert.deepEqual(killed, [101]);
+  // A live, fresh holder still owns its children.
+  alive.add(101);
+  alive.add(999999);
+  killed.length = 0;
+  assert.deepEqual(await reapOrphanedSetupChildren(pythonEnvRoot, options), []);
+  // Windows kills them with the app (job object); no lock, nothing to do.
+  assert.deepEqual(await reapOrphanedSetupChildren(pythonEnvRoot, { ...options, platform: 'win32' }), []);
+  fs.rmSync(path.join(pythonEnvRoot, '.setup.lock'));
+  assert.deepEqual(await reapOrphanedSetupChildren(pythonEnvRoot, options), []);
+  assert.deepEqual(killed, []);
+});
+
+test('a setup child that outlived a killed app is stopped before the next setup', { skip: process.platform === 'win32' }, async (t) => {
+  const root = tempDir(t);
+  const pythonEnvRoot = path.join(root, 'python_env');
+  const libDir = path.resolve(__dirname, '..', '..', 'lib');
+  const parentScript = path.join(root, 'parent.js');
+  // Stands in for the app during setup: holds the lock and runs a long,
+  // silent child (like a uv download) through the setup runner.
+  fs.writeFileSync(parentScript, `
+    const path = require('path');
+    const { acquireSetupLock } = require(${JSON.stringify(path.join(libDir, 'python-env'))});
+    const { createProcessRunner } = require(${JSON.stringify(path.join(libDir, 'setup-process'))});
+    const pythonEnvRoot = process.argv[2];
+    const lock = acquireSetupLock(pythonEnvRoot);
+    createProcessRunner().run(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', pythonEnvRoot], {
+      onSpawn: (info) => { lock.trackChild(info); console.log('child ' + info.pid); }
+    }).catch(() => {});
+    setInterval(() => {}, 1000);
+  `);
+  const parent = spawn(process.execPath, [parentScript, pythonEnvRoot], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let childPid = null;
+  t.after(() => {
+    for (const pid of [parent.pid, childPid]) {
+      try { process.kill(pid, 'SIGKILL'); } catch (error) { /* gone */ }
+    }
+  });
+  childPid = await new Promise((resolve, reject) => {
+    let text = '';
+    parent.stdout.on('data', (chunk) => {
+      text += chunk;
+      const match = /child (\d+)/.exec(text);
+      if (match) {
+        resolve(Number(match[1]));
+      }
+    });
+    parent.on('exit', () => reject(new Error('parent exited early')));
+  });
+  parent.removeAllListeners('exit');
+  const parentExited = new Promise((resolve) => parent.once('exit', resolve));
+  parent.kill('SIGKILL');
+  await parentExited;
+  const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
+  assert.equal(isAlive(childPid), true, 'the detached child survives its parent');
+
+  const stopped = await reapOrphanedSetupChildren(pythonEnvRoot, { platform: process.platform });
+  assert.deepEqual(stopped, [childPid]);
+  assert.equal(isAlive(childPid), false);
+  // The dead holder's lock can then be taken over as before.
+  acquireSetupLock(pythonEnvRoot).release();
 });
