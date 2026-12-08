@@ -1,9 +1,10 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, session, protocol } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, net, shell, session, protocol } = require('electron');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
+const { pathToFileURL } = require('url');
 const JSZip = require('jszip');
 const {
   PYTHON_ENV_SETUP_MARKER,
@@ -43,7 +44,15 @@ const {
   sanitizeBackendDiagnostics
 } = require('./lib/diagnostics-privacy');
 const { createIpcGuard } = require('./lib/ipc-guard');
-const { isDevToolsUrl, isTrustedExternalUrl, toSafeExternalUrl } = require('./lib/window-security');
+const {
+  CONTENT_SECURITY_POLICY,
+  classifyFileRequest,
+  isDevToolsUrl,
+  isPermissionAllowed,
+  isTrustedExternalUrl,
+  toSafeExternalUrl
+} = require('./lib/window-security');
+const { buildApplicationMenuTemplate } = require('./lib/app-menu');
 
 let mainWindow;
 const TORCH_PRIMARY_PACKAGES = ['torch>=2.6.0', 'torchvision>=0.21.0', 'torchaudio>=2.6.0'];
@@ -210,19 +219,6 @@ protocol.registerSchemesAsPrivileged([
   { scheme: BACKEND_PROTOCOL_SCHEME, privileges: { ...BACKEND_PROTOCOL_PRIVILEGES } }
 ]);
 
-// Applied to the app's own file: pages only. The renderer reaches the backend
-// solely through IPC and the ocr-backend: image scheme.
-const CONTENT_SECURITY_POLICY = [
-  "default-src 'self'",
-  "script-src 'self'",
-  "style-src 'self' 'unsafe-inline'",
-  `img-src 'self' data: blob: ${BACKEND_PROTOCOL_SCHEME}:`,
-  "connect-src 'self'",
-  "object-src 'none'",
-  "base-uri 'none'",
-  "form-action 'none'",
-  "frame-src 'none'"
-].join('; ');
 const DISCOVERY_FILE_NAME = 'backend.json';
 const BACKEND_READY_POLL_MS = 300;
 const BACKEND_HEALTH_TIMEOUT_MS = 2000;
@@ -823,9 +819,22 @@ function createWindow() {
     height: 800,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
-      nodeIntegration: false,
+      // No Node in the renderer, an isolated preload world and Chromium's
+      // OS-level sandbox; the preload needs nothing but 'electron'.
+      sandbox: true,
       contextIsolation: true,
-      sandbox: false
+      nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
+      nodeIntegrationInWorker: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      webviewTag: false,
+      navigateOnDragDrop: false,
+      // The only text field takes page numbers; on Linux the checker would
+      // also download dictionaries from Google.
+      spellcheck: false,
+      devTools: !app.isPackaged,
+      safeDialogs: true
     },
     icon: path.join(__dirname, 'assets', 'icon.png')
   });
@@ -941,22 +950,48 @@ async function handleBackendProtocolRequest(request) {
   }
 }
 
+/**
+ * Every file: request of every page. Served: the app's own UI files
+ * (index.html, renderer.js, styles.css, assets/, ui/, vendor/) and local
+ * files the user chose in the app (plus the backend's queue page previews).
+ * Anything else, e.g. a script from another folder or a file:// UNC share,
+ * gets 404, because in a file: page the CSP's 'self' matches every file: URL.
+ * The Content-Security-Policy is set on these responses (as a header, not an
+ * HTML meta tag, which Windows Defender heuristics flagged).
+ */
+async function handleFileProtocolRequest(request) {
+  const target = request.method === 'GET' ? classifyFileRequest(request.url, __dirname) : null;
+  if (!target || (target.kind !== 'app' && !ipcGuard.approvedPaths.isViewable(target.filePath))) {
+    return protocolResponse(404, 'Not found');
+  }
+  let response;
+  try {
+    response = await net.fetch(pathToFileURL(target.filePath).href, { bypassCustomProtocolHandlers: true });
+  } catch (error) {
+    return protocolResponse(404, 'Not found');
+  }
+  const headers = new Headers(response.headers);
+  headers.set('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  return new Response(response.body, { status: response.status, headers });
+}
+
 // One-time setup of the default session, before the first window loads.
 function configureDefaultSession() {
-  // Set as a response header (not an HTML meta tag) to avoid false-positive
-  // AV heuristic matches on index.html.
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    if (!details.url.startsWith('file:')) {
-      callback({});
-      return;
-    }
-    callback({
-      responseHeaders: {
-        ...details.responseHeaders,
-        'Content-Security-Policy': [CONTENT_SECURITY_POLICY]
-      }
-    });
+  const defaultSession = session.defaultSession;
+  defaultSession.setSpellCheckerEnabled(false);
+  // Web content gets no permission except clipboard writes (the Copy
+  // buttons) from the app document: no camera, microphone, geolocation,
+  // notifications, clipboard reads, external protocol launches or devices.
+  defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    callback(isPermissionAllowed({ permission, requestingUrl: details && details.requestingUrl, appRoot: __dirname }));
   });
+  defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+    const requestingUrl = (details && details.requestingUrl) || (webContents ? webContents.getURL() : '');
+    return isPermissionAllowed({ permission, requestingUrl, appRoot: __dirname });
+  });
+  defaultSession.setDevicePermissionHandler(() => false);
+  protocol.handle('file', handleFileProtocolRequest);
   protocol.handle(BACKEND_PROTOCOL_SCHEME, handleBackendProtocolRequest);
 }
 
@@ -2078,7 +2113,18 @@ app.on('activate', reopenMainWindow);
 app.on('web-contents-created', (event, contents) => lockNavigation(contents));
 
 app.whenReady().then(async () => {
+  // First, before any web contents exists: with no spellchecker languages
+  // Chromium never downloads Hunspell dictionaries (it would on Linux).
+  session.defaultSession.setSpellCheckerLanguages([]);
   configureDefaultSession();
+  Menu.setApplicationMenu(Menu.buildFromTemplate(buildApplicationMenuTemplate({
+    appName: app.name,
+    isPackaged: app.isPackaged,
+    platform: process.platform,
+    openUrl: (url) => {
+      openExternalSafe(url).catch((error) => appendMainLog('warn', 'navigation', `Could not open ${url}: ${error.message}`));
+    }
+  })));
   // Drop document pages cached by the previous session; window creation does not wait for it.
   void clearChromiumHttpCache('startup');
   createWindow();
