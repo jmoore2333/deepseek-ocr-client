@@ -101,12 +101,16 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
   that output itself and never evaluates it.
 - The app window is locked down: its pages run in Chromium's sandbox, it loads
   only the app's own files and the files you chose, and it cannot open other
-  pages or windows.
+  pages or windows. OCR text cannot add buttons, forms or labels that act on
+  the app.
+- On macOS and Linux, the data folder the app creates and everything the OCR
+  engine writes (copies of your documents, results, the model) are readable
+  only by you, even when the data folder is a shared one.
 - Links open only when you click them and only for https addresses. The app
   asks first unless they point to GitHub or Hugging Face.
 - The app can read only the files and folders you choose or drop on the window.
-- The packaged app cannot be started as a plain Node.js runtime or with a
-  debugger, and it checks its own code archive for changes.
+- The packaged app cannot be started as a plain Node.js runtime or with the
+  Node.js inspector, and it checks its own code archive for changes.
 - Electron moved from 28, which no longer gets security fixes, to 45.
 - Python packages have minimum versions that include known security fixes,
   among them Pillow 13, pypdf, Werkzeug, urllib3 and certifi.
@@ -224,8 +228,10 @@ request. See [docs/mcp-server.md](docs/mcp-server.md) for the new setup.
 - Setup and model downloads use the system proxy settings (including automatic
   proxy configuration) and the certificates the system trusts. Your own `uv`
   and Python settings no longer change what setup installs.
-- Setup checks free disk space first, can be cancelled with Cancel Setup, and
-  keeps the working environment until a new one passes its checks.
+- Setup checks free disk space first and can be cancelled with Cancel Setup.
+  A new runtime is built beside the old one and replaces it only after it
+  passes its checks. An update of an existing runtime (new package versions)
+  happens in place; if it fails its checks, Restart OCR engine rebuilds it.
 - Setup errors say what went wrong: a missing Visual C++ runtime on Windows, a
   full disk, a certificate or proxy problem, or a failed download. Details and
   Export Diagnostics are one click away.
