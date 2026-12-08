@@ -344,12 +344,32 @@ describe('createIpcGuard calls', () => {
     }
   });
 
-  it('ignores the open-folder argument', async () => {
+  it('opens a recorded run folder by target, never a path', async () => {
     const harness = createHarness();
     const calls = harness.register('open-folder');
-    await harness.call('open-folder', '/');
-    await harness.call('open-folder', 'C:\\Windows\\System32\\calc.exe');
-    assert.deepEqual(calls, [[], []]);
+    assert.equal((await harness.call('open-folder', { target: 'queue' })).success, true);
+    assert.equal((await harness.call('open-folder', { target: 'single' })).success, true);
+    for (const payload of [undefined, '/', 'queue', 'C:\\Windows\\System32\\calc.exe', { target: '/' },
+      { target: 'outputs' }, { target: ['queue'] }, { path: '/', target: 'nothing' }, []]) {
+      assert.deepEqual(await harness.call('open-folder', payload), { success: false, error: 'Unknown folder.' },
+        JSON.stringify(payload));
+    }
+    assert.deepEqual(calls, [['queue'], ['single']]);
+  });
+
+  it('takes a queue item by its id for the per-item actions', async () => {
+    const harness = createHarness();
+    for (const channel of ['retry-queue-item', 'open-queue-item-folder', 'show-queue-item-result', 'copy-queue-item-result']) {
+      const calls = harness.register(channel);
+      for (const itemId of [0, 7, Number.MAX_SAFE_INTEGER]) {
+        assert.equal((await harness.call(channel, itemId)).success, true, `${channel} ${itemId}`);
+      }
+      for (const itemId of [undefined, null, -1, 1.5, NaN, Infinity, 2 ** 60, '7', '/tmp', { id: 7 }, [7]]) {
+        assert.deepEqual(await harness.call(channel, itemId), { success: false, error: 'Invalid queue item.' },
+          `${channel} ${String(itemId)}`);
+      }
+      assert.deepEqual(calls, [[0], [7], [Number.MAX_SAFE_INTEGER]], channel);
+    }
   });
 
   it('records the queue folder only when it lies inside the outputs folder', async () => {

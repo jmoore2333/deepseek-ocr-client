@@ -682,6 +682,9 @@ async function processQueueItem(item, queueFolder, position, total) {
   const rawTokens = buildMockRawTokens();
   item.status = 'processing';
   item.error = null;
+  // Like ocr_server.process_queue_item: the folder exists, and is reported, from the start.
+  fs.mkdirSync(itemDir, { recursive: true });
+  item.output_dir = itemDir;
   log('INFO', `Processing [${position + 1}/${total}] ${item.filename}`);
 
   for (let pageNum = 1; pageNum <= pageCount; pageNum += 1) {
@@ -691,7 +694,9 @@ async function processQueueItem(item, queueFolder, position, total) {
     }
     if (queueCancelRequested && pageNum > 1) {
       writeItemMetadata(itemDir, item, null, 'canceled');
-      Object.assign(item, { status: 'pending', progress: 0, progress_detail: null, current_image_path: null });
+      Object.assign(item, {
+        status: 'pending', progress: 0, progress_detail: null, current_image_path: null, output_dir: null, result_files: []
+      });
       return null;
     }
     item.progress_detail = `Page ${pageNum}/${pageCount}`;

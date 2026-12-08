@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, net, shell, session, protocol } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, net, shell, session, protocol, screen, clipboard } = require('electron');
 const path = require('path');
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -23,6 +23,14 @@ const {
   runStartupCleanup
 } = require('./lib/retention');
 const { classifyFolderEntries } = require('./lib/folder-inputs');
+const {
+  INPUT_EXTENSIONS,
+  describeSupportedInputTypes,
+  getInputDialogFilters,
+  getInputMimeType
+} = require('./lib/input-types');
+const { findQueueItem, resolveQueueItemResult } = require('./lib/queue-item-results');
+const { windowSizeFor } = require('./lib/window-size');
 const { describeStartupFailure } = require('./ui/errors');
 const {
   BIND_ERROR_EXIT_CODE,
@@ -87,15 +95,6 @@ if (BACKGROUND_WINDOW && process.platform === 'darwin') {
 }
 
 let mainWindow;
-const INPUT_MIME_TYPES = {
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.png': 'image/png',
-  '.gif': 'image/gif',
-  '.bmp': 'image/bmp',
-  '.webp': 'image/webp',
-  '.pdf': 'application/pdf'
-};
 const RETENTION_POLICY_FILE = 'retention-policy.json';
 // Written into ./venv by start.py: which lock the development venv was installed from.
 const DEV_VENV_STAMP_FILE = '.deepseek-ocr-runtime.json';
@@ -265,7 +264,7 @@ let backendLaunchSpec = null;
 let backendRun = null;
 // In-flight start or restart, shared by every caller.
 let backendStartPromise = null;
-let backendState = { state: 'starting', message: 'Starting OCR backend...', code: null, stderrTail: '' };
+let backendState = { state: 'starting', message: 'Starting OCR backend...', code: null, hint: '', stderrTail: '' };
 let isQuitting = false;
 // Base names of documents sent to the backend this session, hashed in diagnostics.
 const sessionDocumentNames = new Set();
@@ -303,9 +302,10 @@ function emitBackendState() {
   }
 }
 
-// state: 'starting' | 'ready' | 'exited' | 'restarting' | 'error'
-function setBackendState(state, { message = '', code = null, stderrTail = '' } = {}) {
-  backendState = { state, message, code, stderrTail };
+// state: 'starting' | 'ready' | 'exited' | 'restarting' | 'error'. A failed
+// setup adds its error code and the hint on what to do (also part of message).
+function setBackendState(state, { message = '', code = null, hint = '', stderrTail = '' } = {}) {
+  backendState = { state, message, code, hint, stderrTail };
   const level = state === 'error' || state === 'exited' ? 'warn' : 'info';
   appendMainLog(level, 'backend', `State ${state}${message ? `: ${message}` : ''}`);
   emitBackendState();
@@ -316,11 +316,6 @@ function getVenvPythonPath(venvDir) {
     return path.join(venvDir, 'Scripts', 'python.exe');
   }
   return path.join(venvDir, 'bin', 'python');
-}
-
-function getMimeTypeForFile(filePath) {
-  const ext = path.extname(filePath).toLowerCase();
-  return INPUT_MIME_TYPES[ext] || 'application/octet-stream';
 }
 
 function getAppPaths() {
@@ -754,10 +749,19 @@ function noteRuntimeImportFailure(error) {
   }
 }
 
+// The primary display's work area, or null before the screen module is ready.
+function getPrimaryWorkArea() {
+  try {
+    return screen.getPrimaryDisplay().workAreaSize;
+  } catch (error) {
+    return null;
+  }
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
+    // 1440x900, at least 1024x700; both fit the screen (lib/window-size.js).
+    ...windowSizeFor(getPrimaryWorkArea()),
     show: !BACKGROUND_WINDOW,
     webPreferences: {
       // A window that is never shown still runs its timers at full speed.
@@ -1327,6 +1331,7 @@ function startBackend({ initial }) {
       setBackendState('error', {
         message: getStartupErrorMessage(error),
         code: getStartupErrorCode(error),
+        hint: typeof error.hint === 'string' ? error.hint : '',
         stderrTail: error.stderrTail || ''
       });
       setStartupStatus('error', `Startup failed: ${error.message}`, 100, 'error');
@@ -1713,7 +1718,7 @@ const ipcGuard = createIpcGuard({
   getTrustedWebContents: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null),
   appRoot: __dirname,
   getOutputsDir: () => getAppPaths().outputsDir,
-  inputExtensions: Object.keys(INPUT_MIME_TYPES),
+  inputExtensions: INPUT_EXTENSIONS,
   log: (level, message) => appendMainLog(level, 'ipc', message)
 });
 const handleIpc = ipcGuard.handle;
@@ -1785,12 +1790,13 @@ handleIpc('get-model-info', async () => {
   }
 });
 
+// The file types the app takes (lib/input-types.js), for drop checks and messages.
+handleIpc('get-supported-input-types', async () => ({ success: true, ...describeSupportedInputTypes() }));
+
 handleIpc('select-image', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openFile'],
-    filters: [
-      { name: 'Images and PDFs', extensions: ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'pdf'] }
-    ]
+    filters: getInputDialogFilters()
   });
 
   if (!result.canceled && result.filePaths.length > 0) {
@@ -1802,9 +1808,7 @@ handleIpc('select-image', async () => {
 handleIpc('select-images', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openFile', 'multiSelections'],
-    filters: [
-      { name: 'Images and PDFs', extensions: ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'pdf'] }
-    ]
+    filters: getInputDialogFilters()
   });
 
   if (!result.canceled && result.filePaths.length > 0) {
@@ -1830,7 +1834,7 @@ handleIpc('list-folder-inputs', async (event, folderPath) => {
       return { success: false, error: 'Folder does not exist' };
     }
     const entries = fs.readdirSync(folderPath, { withFileTypes: true });
-    const { files, skipped, skippedFolders } = classifyFolderEntries(entries, Object.keys(INPUT_MIME_TYPES));
+    const { files, skipped, skippedFolders } = classifyFolderEntries(entries, INPUT_EXTENSIONS);
     return {
       success: true,
       filePaths: files.map((name) => path.join(folderPath, name)),
@@ -1842,27 +1846,30 @@ handleIpc('list-folder-inputs', async (event, folderPath) => {
   }
 });
 
-// Opens the folder of the last queue run (as main recorded it from the
-// backend's answer) or else the outputs folder; never a path from the renderer.
-handleIpc('open-folder', async () => {
+// Opens the folder of the last queue run (target 'queue') or the last single
+// OCR run (target 'single'), as main recorded it from the backend's answer,
+// or else the outputs folder; never a path from the renderer.
+handleIpc('open-folder', async (event, target) => {
   try {
     const { outputsDir } = getAppPaths();
-    const queueFolder = ipcGuard.getRecordedQueueFolder();
-    let target = outputsDir;
-    if (queueFolder) {
+    const runFolder = target === 'single'
+      ? ipcGuard.getRecordedSingleRunFolder()
+      : ipcGuard.getRecordedQueueFolder();
+    let folder = outputsDir;
+    if (runFolder) {
       try {
         // lstat: a folder that was replaced by a link is not followed.
-        if (fs.lstatSync(queueFolder).isDirectory()) {
-          target = queueFolder;
+        if (fs.lstatSync(runFolder).isDirectory()) {
+          folder = runFolder;
         }
       } catch (error) {
         // Removed since (e.g. by retention cleanup): open the outputs folder.
       }
     }
-    if (target === outputsDir) {
+    if (folder === outputsDir) {
       ensureDirectory(outputsDir);
     }
-    const openError = await shell.openPath(target);
+    const openError = await shell.openPath(folder);
     return openError ? { success: false, error: openError } : { success: true };
   } catch (error) {
     return { success: false, error: error.message };
@@ -1905,7 +1912,7 @@ handleIpc('perform-ocr', async (event, {
     const formData = new FormData();
     formData.append('image', fs.createReadStream(imagePath), {
       filename: path.basename(imagePath),
-      contentType: getMimeTypeForFile(imagePath)
+      contentType: getInputMimeType(imagePath)
     });
     formData.append('prompt_type', promptType || 'document');
     formData.append('base_size', String(baseSize || 1024));
@@ -1957,7 +1964,7 @@ handleIpc('add-to-queue', async (event, {
       for (const file of batch) {
         formData.append('files', fs.createReadStream(file.path), {
           filename: file.name,
-          contentType: getMimeTypeForFile(file.path)
+          contentType: getInputMimeType(file.path)
         });
       }
       formData.append('prompt_type', promptType || 'document');
@@ -2072,6 +2079,99 @@ handleIpc('retry-failed-queue', async () => {
   } catch (error) {
     return backendFailure(error);
   }
+});
+
+handleIpc('retry-queue-item', async (event, itemId) => {
+  try {
+    const response = await getBackendClient().post(`/queue/retry/${itemId}`);
+    return { success: true, data: response.data };
+  } catch (error) {
+    return backendFailure(error);
+  }
+});
+
+// Per-item queue actions. The renderer names the item by id; its folder and
+// result file come from the backend's /queue/status answer and must lie inside
+// the outputs folder (lib/queue-item-results.js).
+const MAX_COPIED_RESULT_BYTES = 32 * 1024 * 1024;
+
+async function resolveQueueItem(itemId, { needFile = false } = {}) {
+  const response = await getBackendClient().get('/queue/status');
+  const item = findQueueItem(response.data, itemId);
+  return resolveQueueItemResult(item, { outputsDir: getAppPaths().outputsDir, needFile });
+}
+
+function queueItemFailure(resolved) {
+  return { success: false, error: resolved.error, error_code: resolved.errorCode };
+}
+
+handleIpc('open-queue-item-folder', async (event, itemId) => {
+  try {
+    const resolved = await resolveQueueItem(itemId);
+    if (resolved.error) {
+      return queueItemFailure(resolved);
+    }
+    const openError = await shell.openPath(resolved.folder);
+    return openError ? { success: false, error: openError } : { success: true };
+  } catch (error) {
+    return backendFailure(error);
+  }
+});
+
+handleIpc('show-queue-item-result', async (event, itemId) => {
+  try {
+    const resolved = await resolveQueueItem(itemId, { needFile: true });
+    if (resolved.error) {
+      return queueItemFailure(resolved);
+    }
+    shell.showItemInFolder(resolved.file);
+    return { success: true };
+  } catch (error) {
+    return backendFailure(error);
+  }
+});
+
+// The text of a resolved result file. O_NOFOLLOW (where the OS has it): a
+// link put in place of the file since it was checked is not followed.
+async function readResultText(file) {
+  const handle = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      return { error: 'The result file of this item was moved or deleted.', errorCode: 'file_missing' };
+    }
+    if (stats.size > MAX_COPIED_RESULT_BYTES) {
+      return { error: 'This result is too large to copy. Open its folder instead.', errorCode: 'result_too_large' };
+    }
+    return { text: await handle.readFile({ encoding: 'utf8' }) };
+  } finally {
+    await handle.close();
+  }
+}
+
+// main writes the clipboard: the renderer never reads result files itself.
+handleIpc('copy-queue-item-result', async (event, itemId) => {
+  let resolved;
+  try {
+    resolved = await resolveQueueItem(itemId, { needFile: true });
+  } catch (error) {
+    return backendFailure(error);
+  }
+  if (resolved.error) {
+    return queueItemFailure(resolved);
+  }
+  let outcome;
+  try {
+    outcome = await readResultText(resolved.file);
+  } catch (error) {
+    appendMainLog('warn', 'queue', `Could not read a queue result: ${error.code || error.message}`);
+    outcome = { error: 'The result file of this item could not be read.', errorCode: 'file_unreadable' };
+  }
+  if (outcome.error) {
+    return queueItemFailure(outcome);
+  }
+  clipboard.writeText(outcome.text);
+  return { success: true, characters: outcome.text.length };
 });
 
 handleIpc('run-preflight-check', async () => {
