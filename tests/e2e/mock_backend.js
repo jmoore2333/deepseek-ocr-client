@@ -208,7 +208,7 @@ function appliedSizes(options, isPdf) {
     ? { base_size: options.base_size <= 768 ? 768 : 1024, image_size: 768, crop_mode: true }
     : { base_size: 1024, image_size: 1024, crop_mode: false };
   const warnings = [];
-  if (isPdf && options.crop_mode) {
+  if (isPdf && (options.crop_mode || options.base_size !== 1024)) {
     warnings.push('PDF fast mode: each page is read as one 1024 px view with Crop mode off (DEEPSEEK_OCR_PDF_FAST_MODE=0 uses your settings).');
   }
   const changes = [];
@@ -219,7 +219,7 @@ function appliedSizes(options, isPdf) {
     changes.push(`image_size ${options.image_size} -> ${applied.image_size}`);
   }
   if (changes.length) {
-    warnings.push(`Adjusted to sizes DeepSeek-OCR-2 can encode: ${changes.join(', ')}.`);
+    warnings.push(`Adjusted to sizes the model can encode: ${changes.join(', ')}.`);
   }
   return { applied, warnings };
 }
@@ -256,8 +256,9 @@ function requestedSettings(options) {
   return { base_size: options.base_size, image_size: options.image_size, crop_mode: options.crop_mode };
 }
 
-function truncationWarning(label) {
-  return `${label ? `${label}: ` : ''}The output reached the ${MOCK_TOKEN_CAP}-token limit, so its text may be incomplete (raise DEEPSEEK_OCR_MAX_NEW_TOKENS or DEEPSEEK_OCR_PDF_MAX_NEW_TOKENS).`;
+function truncationWarning(pageLabel) {
+  const where = pageLabel === undefined ? 'The output' : `Page ${pageLabel}`;
+  return `${where} reached the ${MOCK_TOKEN_CAP}-token limit, so its text may be incomplete (raise DEEPSEEK_OCR_MAX_NEW_TOKENS or DEEPSEEK_OCR_PDF_MAX_NEW_TOKENS).`;
 }
 
 // Simulated inference for one upload: the fields every OCR result carries.
@@ -279,7 +280,7 @@ function mockOcrResult(filename, options) {
     result.page_truncated = pageTruncated;
     result.truncated = pageTruncated.some(Boolean);
     if (truncated) {
-      warnings.push(truncationWarning(`Page ${MOCK_PDF_PAGES}`));
+      warnings.push(truncationWarning(MOCK_PDF_PAGES));
     }
     result.result = options.prompt_type === 'document'
       ? readDocumentMarkdownOverride() ?? labels.map((label) => `## Page ${label}\n\nMock PDF OCR output.`).join('\n\n')
@@ -287,7 +288,7 @@ function mockOcrResult(filename, options) {
   } else {
     result.truncated = truncated;
     if (truncated) {
-      warnings.push(truncationWarning(''));
+      warnings.push(truncationWarning());
     }
     result.result = options.prompt_type === 'document'
       ? readDocumentMarkdownOverride() ?? '# Mock OCR Output\n\nThis is a mock markdown OCR result.'
@@ -603,7 +604,7 @@ function createQueueFolder() {
 
 // One item; returns its results entry, or null when it was canceled between pages (back to pending).
 async function processQueueItem(item, queueFolder, position, total) {
-  const itemDir = path.join(queueFolder, `file_${String(position).padStart(3, '0')}_${safeStem(item.filename)}`);
+  const itemDir = path.join(queueFolder, `file_${String(item.id).padStart(3, '0')}_${safeStem(item.filename)}`);
   const pageCount = item.input_type === 'pdf' ? MOCK_PDF_PAGES : 1;
   const rawTokens = buildMockRawTokens();
   item.status = 'processing';
