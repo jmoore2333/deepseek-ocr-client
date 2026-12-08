@@ -9,6 +9,8 @@ const {
   CHANNEL_RULES,
   FILE_NOT_CHOSEN_ERROR,
   FOLDER_NOT_CHOSEN_ERROR,
+  MAX_PATHS_PER_CALL,
+  NO_FILES_ERROR,
   createApprovedPaths,
   createIpcGuard,
   describeUntrustedSender
@@ -264,11 +266,16 @@ describe('createIpcGuard calls', () => {
 
   it('checks the size and type of add-to-queue file lists', async () => {
     const harness = createHarness();
-    harness.register('add-to-queue');
-    for (const payload of [undefined, null, [], {}, { filePaths: [] }, { filePaths: '/Users/a/one.png' },
-      { filePaths: new Array(10001).fill('/Users/a/one.png') }]) {
-      assert.equal((await harness.call('add-to-queue', payload)).success, false);
+    const calls = harness.register('add-to-queue');
+    for (const payload of [undefined, null, [], {}, { filePaths: [] }, { filePaths: '/Users/a/one.png' }]) {
+      assert.deepEqual(await harness.call('add-to-queue', payload), { success: false, error: NO_FILES_ERROR });
     }
+    // Too many files is its own error, not "no files" (review R5).
+    const tooMany = await harness.call('add-to-queue', { filePaths: new Array(MAX_PATHS_PER_CALL + 1).fill('/Users/a/one.png') });
+    assert.equal(tooMany.success, false);
+    assert.notEqual(tooMany.error, NO_FILES_ERROR);
+    assert.match(tooMany.error, new RegExp(`^Too many files at once: ${MAX_PATHS_PER_CALL + 1} were chosen, but at most ${MAX_PATHS_PER_CALL} `));
+    assert.equal(calls.length, 0);
   });
 
   it('compares Windows paths case- and separator-insensitively', async () => {
