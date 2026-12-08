@@ -64,6 +64,8 @@ named below.
 | `not_processing` | 409 | Pause, resume or cancel without a queue run. |
 | `not_loading` | 409 | `/load_model/cancel` without a load in progress. |
 | `not_found` | 404 | Unknown queue item or route. |
+| `not_retryable` | 409 | `POST /queue/retry/<id>` for an item that is not failed or canceled; adds `item_status`. |
+| `input_missing` | 409 | `POST /queue/retry/<id>` for an item whose uploaded copy is gone. |
 | `unsupported_hardware` | 422 | See Supported hardware. |
 | `offline_model_missing` | 503 | Model files are missing and huggingface.co cannot be reached (or downloads are switched off). |
 | `download_failed` | 502 | The download started but failed (stall, TLS or proxy problem, disk full, a file failed its checksum). |
@@ -316,10 +318,14 @@ Item life cycle:
 
 `total`, `pending`, `processing`, `completed`, `failed`, `paused`,
 `cancel_requested`, `is_processing`, `can_retry_failed`, `current_file`
-(`id`, `filename`, `image_path`, `progress`, `progress_detail`) and `items`;
-each item has `id`, `filename`, `input_type`, `status`, `progress`,
-`progress_detail`, `error`, `truncated`, `warnings`, and for PDFs
-`page_truncated`.
+(`id`, `filename`, `prompt_type`, `image_path`, `progress`,
+`progress_detail`) and `items`; each item has `id`, `filename`, `input_type`,
+`status`, `progress`, `progress_detail`, `error`, `truncated`, `warnings`,
+`output_dir` (the item's folder in its queue run, full path; `null` while
+the item is pending), `result_files` (file names in `output_dir`, as in the
+`/queue/process` results; empty until the item completes), and for PDFs
+`page_truncated`. `GET /diagnostics` leaves out `output_dir` and
+`result_files`, because the folder names come from the document names.
 
 ### Queue controls
 
@@ -327,6 +333,7 @@ each item has `id`, `filename`, `input_type`, `status`, `progress`,
 | --- | --- |
 | `POST /queue/pause`, `/queue/resume`, `/queue/cancel` | `{"success": true, "message": …}`; `409 not_processing` without a run. |
 | `POST /queue/retry_failed` | `{"success": true, "retried": 1, "missing": 0, "missing_items": []}`; failed items whose uploaded copy is gone stay failed and are listed in `missing_items`. `409 busy` during a run. |
+| `POST /queue/retry/<id>` | Moves one failed or canceled item back to `pending`: `{"success": true, "item": {…}}` with the item as `/queue/status` lists it. `404 not_found` for an unknown id, `409 not_retryable` for an item in another state, `409 input_missing` when its uploaded copy is gone (the item stays failed), `409 busy` during a run. |
 | `POST /queue/clear` | Removes all items and their uploaded copies; `409 busy` during a run. Result folders are kept. |
 | `DELETE /queue/remove/<id>` | Removes one item and its uploaded copy; `404 not_found`, or `409 busy` for the item being processed. |
 
