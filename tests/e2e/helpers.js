@@ -76,7 +76,10 @@ function buildLaunchEnv(dataDir, extraEnv = {}) {
   const env = {
     ...process.env,
     DEEPSEEK_MOCK_BACKEND: '1',
-    ELECTRON_DISABLE_SECURITY_WARNINGS: 'true'
+    ELECTRON_DISABLE_SECURITY_WARNINGS: 'true',
+    // The window stays hidden and never takes the keyboard (main.js);
+    // DEEPSEEK_OCR_E2E_SHOW_WINDOW=1 shows it, to watch a test run.
+    DEEPSEEK_OCR_BACKGROUND_WINDOW: process.env.DEEPSEEK_OCR_E2E_SHOW_WINDOW === '1' ? '' : '1'
   };
   // Some CI environments leak this variable, which makes Electron exit as Node.
   delete env.ELECTRON_RUN_AS_NODE;

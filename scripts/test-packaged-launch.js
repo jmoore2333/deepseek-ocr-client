@@ -58,7 +58,14 @@ function isolatedEnv(userDataDir, dataDir) {
     if (/^(DEEPSEEK_|HF_|ELECTRON_|TRANSFORMERS_|PYTORCH_)/.test(key)) continue;
     env[key] = value;
   }
-  return { ...env, DEEPSEEK_OCR_DATA_DIR: dataDir, DEEPSEEK_MOCK_BACKEND: '1', ELECTRON_ENABLE_LOGGING: '1' };
+  return {
+    ...env,
+    DEEPSEEK_OCR_DATA_DIR: dataDir,
+    DEEPSEEK_MOCK_BACKEND: '1',
+    ELECTRON_ENABLE_LOGGING: '1',
+    // Never shown or focused (main.js), so the check does not take over the screen.
+    DEEPSEEK_OCR_BACKGROUND_WINDOW: '1'
+  };
 }
 
 function getJson(port, pathname) {

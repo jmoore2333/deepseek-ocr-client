@@ -46,6 +46,21 @@ test.describe('DeepSeek OCR Electron E2E', () => {
     }
   });
 
+  test('test runs keep the window hidden and never take the keyboard', async () => {
+    test.skip(process.env.DEEPSEEK_OCR_E2E_SHOW_WINDOW === '1', 'the window was asked to be shown');
+    const state = await electronApp.evaluate(({ app, BrowserWindow }) => ({
+      windows: BrowserWindow.getAllWindows().map((win) => ({ visible: win.isVisible(), focused: win.isFocused() })),
+      // On macOS the app runs as an accessory: no Dock icon, never the active app.
+      dockVisible: process.platform === 'darwin' ? app.dock.isVisible() : null
+    }));
+    expect(state).toEqual({
+      windows: [{ visible: false, focused: false }],
+      dockVisible: process.platform === 'darwin' ? false : null
+    });
+    // The page still lays out and runs: Playwright drives it without a visible window.
+    await expect(window.locator('#load-model-btn')).toBeVisible();
+  });
+
   test('loads model from UI and reflects status', async () => {
     await window.locator('#load-model-btn').click();
     await expect

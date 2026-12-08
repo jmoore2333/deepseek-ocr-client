@@ -77,6 +77,15 @@ const {
 } = require('./lib/window-security');
 const { buildApplicationMenuTemplate } = require('./lib/app-menu');
 
+// For automated tests: DEEPSEEK_OCR_BACKGROUND_WINDOW=1 keeps the app out of
+// the way of whoever uses the machine. The window is never shown or focused,
+// and on macOS the app gets no Dock icon and never becomes the active app.
+// Tests drive the page through the DevTools protocol, which needs neither.
+const BACKGROUND_WINDOW = process.env.DEEPSEEK_OCR_BACKGROUND_WINDOW === '1';
+if (BACKGROUND_WINDOW && process.platform === 'darwin') {
+  app.setActivationPolicy('accessory');
+}
+
 let mainWindow;
 const INPUT_MIME_TYPES = {
   '.jpg': 'image/jpeg',
@@ -158,6 +167,9 @@ function focusMainWindow() {
     if (app.isReady()) {
       createWindow();
     }
+    return;
+  }
+  if (BACKGROUND_WINDOW) {
     return;
   }
   if (mainWindow.isMinimized()) {
@@ -746,7 +758,10 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
+    show: !BACKGROUND_WINDOW,
     webPreferences: {
+      // A window that is never shown still runs its timers at full speed.
+      ...(BACKGROUND_WINDOW ? { backgroundThrottling: false } : {}),
       preload: path.join(__dirname, 'preload.js'),
       // No Node in the renderer, an isolated preload world and Chromium's
       // OS-level sandbox; the preload needs nothing but 'electron'.
