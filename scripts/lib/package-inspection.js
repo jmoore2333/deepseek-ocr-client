@@ -36,7 +36,7 @@ function readTextIfExists(filePath) {
 }
 
 // The uv version the download scripts pin. Windows builds use download-uv.ps1,
-// everything else download-uv.sh. Never hard-coded here: WS-5 owns the pin.
+// everything else download-uv.sh. Never hard-coded here: those scripts own the pin.
 function readPinnedUvVersion(projectRoot, platform) {
   const shellText = readTextIfExists(path.join(projectRoot, 'scripts', 'download-uv.sh'));
   const psText = readTextIfExists(path.join(projectRoot, 'scripts', 'download-uv.ps1'));
@@ -155,7 +155,7 @@ function findPythonBytecode(rootDir) {
 }
 
 // Lock files the app must ship: every *.txt in locks/ or requirements/ when those
-// folders exist in the repository (WS-5 decides which exist).
+// folders exist in the repository.
 function findLockFiles(projectRoot) {
   const files = [];
   for (const directory of LOCK_DIRECTORIES) {
