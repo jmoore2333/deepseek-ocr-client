@@ -1,0 +1,17 @@
+{
+  "name": "deepseek-ocr-local",
+  "owner": {
+    "name": "Jeremy Moore",
+    "url": "https://github.com/jmoore2333"
+  },
+  "metadata": {
+    "description": "Local marketplace for installing the DeepSeek OCR plugin from a copy of this folder."
+  },
+  "plugins": [
+    {
+      "name": "deepseek-ocr",
+      "source": "./",
+      "description": "Control the DeepSeek OCR desktop app from Claude Code over MCP."
+    }
+  ]
+}
