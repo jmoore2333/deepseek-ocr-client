@@ -23,6 +23,7 @@ const {
   runStartupCleanup
 } = require('./lib/retention');
 const { classifyFolderEntries } = require('./lib/folder-inputs');
+const { describeStartupFailure } = require('./ui/errors');
 const {
   BIND_ERROR_EXIT_CODE,
   buildBackendEnv,
@@ -1426,7 +1427,12 @@ function capDialogText(text, maxChars) {
 
 // The dialog stays small: the full log is in the window's Details and in Export Diagnostics.
 function showStartupError(error) {
-  const detail = [capDialogText(error.message, 600)];
+  // The same one-line summary as the window's startup panel, then the raw text.
+  const described = describeStartupFailure(error.message);
+  const detail = [described.summary];
+  if (described.details) {
+    detail.push('', 'Details:', capDialogText(described.details, 600));
+  }
   if (error.stage === 'setup') {
     detail.push('', 'Ensure internet access is available for first-run dependency setup and try again.');
   } else if (error.stderrTail) {
