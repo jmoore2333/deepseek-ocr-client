@@ -52,6 +52,10 @@
 //   MOCK_TESSERACT_FAILURE=1             searchable PDF export fails like a
 //                                        crashing Tesseract (500 tesseract_failed)
 //   MOCK_STARTUP_DELAY_MS=<ms>           wait this long before binding (slow start)
+//   MOCK_DISCOVERY_DELAY_MS=<ms>         listen this long before writing the discovery
+//                                        file (like any other program on the port)
+//   MOCK_EARLY_REQUEST_LOG_FILE=<file>   append "<method> <path>" of every request that
+//                                        arrives before the discovery file is written
 //   MOCK_MODEL_LOAD_HOLD_FILE=<file>     model loading stays at 'loading' while
 //                                        <file> exists (a stuck first load)
 //   MOCK_INFERENCE_HOLD_FILE=<file>      every inference call (one per image, one
@@ -182,6 +186,8 @@ const CONTENT_TYPES = {
 };
 
 let boundPort = null;
+// Set once the discovery file names this instance (MOCK_DISCOVERY_DELAY_MS).
+let discoveryWritten = false;
 let modelLoaded = false;
 let modelLoading = false;
 let loadPromise = null;
@@ -2308,6 +2314,9 @@ async function handleSearchablePdf(req, res) {
 }
 
 async function handleRequest(req, res) {
+  if (!discoveryWritten && process.env.MOCK_EARLY_REQUEST_LOG_FILE) {
+    fs.appendFileSync(process.env.MOCK_EARLY_REQUEST_LOG_FILE, `${req.method} ${String(req.url || '/').split('?')[0]}\n`);
+  }
   if (rejectUnauthorized(req, res)) {
     return;
   }
@@ -2525,8 +2534,11 @@ server.on('error', (error) => {
 setTimeout(() => {
   server.listen({ port: REQUESTED_PORT, host: HOST, exclusive: true }, () => {
     boundPort = server.address().port;
-    writeDiscoveryFile();
-    log('INFO', `Mock backend listening on http://${HOST}:${boundPort}`);
+    setTimeout(() => {
+      writeDiscoveryFile();
+      discoveryWritten = true;
+      log('INFO', `Mock backend listening on http://${HOST}:${boundPort}`);
+    }, Math.max(0, Number(process.env.MOCK_DISCOVERY_DELAY_MS) || 0));
   });
 }, Math.max(0, Number(process.env.MOCK_STARTUP_DELAY_MS) || 0));
 

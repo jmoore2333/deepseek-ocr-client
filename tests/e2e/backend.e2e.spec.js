@@ -150,6 +150,19 @@ test.describe('Backend connection contract', () => {
     expect(fs.existsSync(getDiscoveryFilePath(profile.userDataDir))).toBe(false);
   });
 
+  test('sends nothing to the port until the backend has announced it owns it', async () => {
+    // Something listens on the port before the backend's discovery file names it: that could be
+    // another program that took the port first, and it must never see the token.
+    const earlyLog = path.join(profile.root, 'early-requests.log');
+    ({ electronApp, window } = await launchApp({
+      ...profile,
+      env: { MOCK_DISCOVERY_DELAY_MS: '2000', MOCK_EARLY_REQUEST_LOG_FILE: earlyLog }
+    }));
+
+    expect((await window.evaluate(() => window.appAPI.checkServerStatus())).success).toBe(true);
+    expect(fs.existsSync(earlyLog) ? fs.readFileSync(earlyLog, 'utf-8') : '').toBe('');
+  });
+
   test('explains an early backend exit at once, and a restart recovers', async () => {
     const marker = path.join(profile.root, 'import-error-once');
     const startedAt = Date.now();

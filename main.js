@@ -1224,6 +1224,14 @@ function handleBackendExit(run) {
   setStartupStatus('backend-exited', message, 100, 'error');
 }
 
+// The backend writes the discovery file only after it has bound its port. Until
+// the file names this launch, whatever listens on the port may be another
+// program that took it first, so it must not be sent the token.
+function backendAnnouncedPort(run) {
+  const record = readJsonFile(getDiscoveryFilePath());
+  return Boolean(record) && record.instance === run.instance && record.port === run.port;
+}
+
 // Ready means /health answers 'ok' with this launch's instance id while the
 // process is alive. There is no fixed deadline while it is alive (first loads
 // can be slow), only a hard cap; an exit fails the start at once.
@@ -1251,11 +1259,13 @@ async function waitForBackendReady(run) {
     }
 
     let verdict = 'starting';
-    try {
-      const response = await run.client.get('/health', { timeout: BACKEND_HEALTH_TIMEOUT_MS });
-      verdict = evaluateHealth(response.data, run.instance);
-    } catch (error) {
-      // Not listening yet, or still importing its dependencies.
+    if (backendAnnouncedPort(run)) {
+      try {
+        const response = await run.client.get('/health', { timeout: BACKEND_HEALTH_TIMEOUT_MS });
+        verdict = evaluateHealth(response.data, run.instance);
+      } catch (error) {
+        // Not answering yet.
+      }
     }
     if (verdict === 'ready' && !run.exited) {
       return;
