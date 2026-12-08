@@ -1,0 +1,49 @@
+# Weekly dependency version updates, grouped so each ecosystem opens at most a
+# couple of pull requests a week. New releases wait a week before they are
+# proposed, which keeps freshly published (and possibly compromised) versions out
+# of the queue. Every update still has to pass CI before it is merged.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    ignore:
+      # DeepSeek-OCR-2's remote model code is only known to work with the pinned
+      # transformers release; move it deliberately, with a model test run.
+      - dependency-name: transformers
+    groups:
+      python-minor-and-patch:
+        update-types:
+          - minor
+          - patch

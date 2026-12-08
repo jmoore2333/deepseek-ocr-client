@@ -1,0 +1,371 @@
+# Checks every pull request and every push to main: unit, backend and MCP tests,
+# e2e tests against the mock backend on macOS, Linux and Windows, an unpacked build
+# of each platform and an installed Linux package that is launched.
+#
+# Third-party actions are pinned to full commit SHAs (the comment names the
+# release); Dependabot keeps them current. The workflow only reads the repository.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NODE_VERSION: "22"
+  # Hugging Face revision of deepseek-ai/DeepSeek-OCR-2 whose modeling file the
+  # backend's eval() guard is tested against (tests/backend/test_eval_shadow.py).
+  UPSTREAM_MODEL_REVISION: aaa02f3811945a91062062994c5c4a3f4c0af2b0
+  UPSTREAM_MODELING_SHA256: 4166e8f014250143e257f48fb4eaa57a2ef49fa6ad375ecc016bc7d262fc7160
+  PYTHONDONTWRITEBYTECODE: "1"
+  CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+jobs:
+  static:
+    name: Unit tests and static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      - name: Vendored renderer libraries match package-lock.json
+        run: npm run vendor:check
+
+      - name: JavaScript syntax
+        run: |
+          for file in main.js preload.js renderer.js lib/*.js scripts/*.js scripts/lib/*.js tests/e2e/*.js; do
+            node --check "$file"
+          done
+
+      - name: Python syntax
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
+        run: python -m compileall -q backend start.py scripts tests/backend
+
+  # Separate job so a newly published advisory shows up on its own instead of
+  # hiding the test results. Only the packages shipped in the app are audited.
+  npm-audit:
+    name: Audit production dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: npm audit (high and critical)
+        run: npm audit --omit=dev --audit-level=high
+
+  backend:
+    name: Backend tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # torch (CPU build) only where it is cheap to install: it enables the
+          # model-loader tests, the rest of the suite needs only the packages below.
+          - { os: ubuntu-24.04, python: "3.11", torch: true }
+          - { os: ubuntu-24.04, python: "3.12", torch: false }
+          - { os: macos-15, python: "3.11", torch: false }
+          - { os: windows-2025, python: "3.11", torch: false }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install Tesseract (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      - name: Install Tesseract (macOS)
+        if: runner.os == 'macOS'
+        run: brew install tesseract
+
+      - name: Install minimal backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "flask>=3.0.0" "Pillow>=10.0.0" numpy "pypdfium2>=4.30.0" "pypdf>=4.0.0"
+
+      - name: Install torch (CPU)
+        if: matrix.torch
+        run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Download the upstream modeling file
+        env:
+          MODELING_FILE: ${{ runner.temp }}/modeling_deepseekocr2.py
+        run: |
+          curl -fsSL --retry 3 -o "$MODELING_FILE" \
+            "https://huggingface.co/deepseek-ai/DeepSeek-OCR-2/resolve/${UPSTREAM_MODEL_REVISION}/modeling_deepseekocr2.py"
+          python -c "import hashlib, os, sys; digest = hashlib.sha256(open(os.environ['MODELING_FILE'], 'rb').read()).hexdigest(); sys.exit(0 if digest == os.environ['UPSTREAM_MODELING_SHA256'] else f'sha256 mismatch: {digest}')"
+          echo "DEEPSEEK_OCR_UPSTREAM_MODELING_FILE=$MODELING_FILE" >> "$GITHUB_ENV"
+
+      - name: Backend unit tests
+        run: python -W error::ResourceWarning -m unittest discover -s tests/backend -v
+
+      - name: Backend helper tests
+        run: python scripts/test-backend-helpers.py
+
+  mcp:
+    name: MCP server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install MCP dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "mcp[cli]>=1.25,<2" "httpx>=0.27.0" "flask>=3.0.0" "Pillow>=10.0.0" numpy "pypdfium2>=4.30.0" "pypdf>=4.0.0"
+
+      - name: MCP server loads and registers its tools
+        env:
+          DEEPSEEK_OCR_DISCOVERY_FILE: ${{ runner.temp }}/mcp/backend.json
+          DEEPSEEK_OCR_DATA_DIR: ${{ runner.temp }}/mcp/data
+        run: |
+          python - <<'PY'
+          import asyncio
+          import runpy
+
+          namespace = runpy.run_path('backend/mcp_server.py', run_name='mcp_import_check')
+          tools = asyncio.run(namespace['mcp'].list_tools())
+          names = sorted(tool.name for tool in tools)
+          assert names, 'the MCP server registered no tools'
+          print(f'{len(names)} MCP tools: ' + ', '.join(names))
+          PY
+
+      - name: MCP smoke test
+        if: hashFiles('scripts/test-mcp-smoke.py') != ''
+        env:
+          DEEPSEEK_OCR_DISCOVERY_FILE: ${{ runner.temp }}/mcp/backend.json
+          DEEPSEEK_OCR_DATA_DIR: ${{ runner.temp }}/mcp/data
+        run: python scripts/test-mcp-smoke.py
+
+  e2e:
+    name: E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      # The tests drive Electron, not a Playwright browser: only the system
+      # libraries Chromium needs (and a virtual display) are installed.
+      - name: Install Electron system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          npx playwright install-deps chromium
+          sudo apt-get install -y --no-install-recommends xvfb
+
+      - name: E2E tests against the mock backend (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm run test:e2e
+
+      - name: E2E tests against the mock backend
+        if: runner.os != 'Linux'
+        run: npm run test:e2e
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-results-${{ matrix.os }}
+          path: |
+            test-results/
+            playwright-report/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  build-smoke:
+    name: Build smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            exe: dist/linux-unpacked/deepseek-ocr-client
+            resources: dist/linux-unpacked/resources
+          - os: macos-15
+            exe: "dist/mac-arm64/DeepSeek-OCR-2 Client.app/Contents/MacOS/DeepSeek-OCR-2 Client"
+            resources: "dist/mac-arm64/DeepSeek-OCR-2 Client.app/Contents/Resources"
+          - os: windows-2025
+            exe: "dist/win-unpacked/DeepSeek-OCR-2 Client.exe"
+            resources: dist/win-unpacked/resources
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Stage the pinned uv (macOS/Linux)
+        if: runner.os != 'Windows'
+        env:
+          FORCE_UV_DOWNLOAD: "1"
+        run: bash scripts/download-uv.sh
+
+      - name: Stage the pinned uv (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/download-uv.ps1
+
+      - name: Build smoke test (unpacked build)
+        run: npm run test:build:smoke
+
+      - name: Install Electron system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          npx playwright install-deps chromium
+          sudo apt-get install -y --no-install-recommends xvfb
+
+      - name: Launch the unpacked build (Linux)
+        if: runner.os == 'Linux'
+        # The unpacked build has no setuid chrome-sandbox; the installed package
+        # (linux-package job) is launched with the sandbox.
+        env:
+          APP_EXE: ${{ matrix.exe }}
+          APP_RESOURCES: ${{ matrix.resources }}
+        run: xvfb-run -a node scripts/test-packaged-launch.js --exe "$APP_EXE" --resources "$APP_RESOURCES" --no-sandbox
+
+      - name: Launch the unpacked build
+        if: runner.os != 'Linux'
+        env:
+          APP_EXE: ${{ matrix.exe }}
+          APP_RESOURCES: ${{ matrix.resources }}
+        run: node scripts/test-packaged-launch.js --exe "$APP_EXE" --resources "$APP_RESOURCES"
+
+  linux-package:
+    name: Linux packages (deb, AppImage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Stage the pinned uv
+        env:
+          FORCE_UV_DOWNLOAD: "1"
+        run: bash scripts/download-uv.sh
+
+      - name: Build the deb and AppImage
+        run: npm run test:dist:host
+
+      - name: Install the deb and its runtime dependencies
+        run: |
+          sudo apt-get update
+          npx playwright install-deps chromium
+          sudo apt-get install -y --no-install-recommends xvfb libfuse2t64
+          dpkg-deb --info dist/*.deb
+          sudo apt-get install -y ./dist/*.deb
+
+      - name: Launch the installed deb (with the Chromium sandbox)
+        run: |
+          xvfb-run -a node scripts/test-packaged-launch.js \
+            --exe "/opt/DeepSeek-OCR-2 Client/deepseek-ocr-client" \
+            --resources "/opt/DeepSeek-OCR-2 Client/resources"
+
+      - name: Launch the AppImage
+        # Informational: on Ubuntu 23.10+ AppArmor blocks the unprivileged user
+        # namespaces an AppImage's sandbox needs; docs/install.md covers the workaround.
+        continue-on-error: true
+        run: |
+          appimages=(dist/*.AppImage)
+          chmod +x "${appimages[0]}"
+          xvfb-run -a node scripts/test-packaged-launch.js --exe "${appimages[0]}" \
+            || { echo "::warning title=AppImage::The AppImage did not launch with the Chromium sandbox on Ubuntu 24.04 (see docs/install.md)"; exit 1; }
+
+      - name: Uninstall the deb
+        if: always()
+        run: sudo apt-get remove -y deepseek-ocr-client || true
