@@ -170,7 +170,7 @@ open the repository. Start the app (`npm start`, or the installed app) first.
 
 Without uv, use an environment that has `mcp>=1.25,<2` and `httpx>=0.27,<1`.
 If you set up the repository with `start.py`, its `./venv` already has them
-(from `requirements.txt`):
+(every runtime lock in `requirements/locks/` includes the MCP dependencies):
 
 ```bash
 claude mcp add deepseek-ocr -- "$(pwd)/venv/bin/python" "$(pwd)/backend/mcp_server.py"
