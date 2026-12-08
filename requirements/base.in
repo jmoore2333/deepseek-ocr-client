@@ -13,6 +13,11 @@ requests>=2.32.5
 urllib3>=2.8.0
 # 2026.10.19+ no longer trusts the compromised emSign roots (GHSA-6q48-6c7w-9gw2).
 certifi>=2026.10.19
+# Verifies TLS against the operating system's certificate store once the
+# backend calls truststore.inject_into_ssl(): the model download then works on
+# networks that inspect HTTPS with a root CA installed in the OS, as setup's uv
+# does with UV_SYSTEM_CERTS. Pure Python, no dependencies.
+truststore>=0.10.1
 numpy>=2.0
 packaging>=24.0
 
