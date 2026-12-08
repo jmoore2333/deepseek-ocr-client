@@ -491,6 +491,11 @@ test('a backend import failure triggers at most one repair rebuild per lock', as
   fs.writeFileSync(paths.setupMarkerPath, JSON.stringify({ ...repaired, uv_version: '0.13.12' }));
   await setup(paths, { runner: fakeRunner(paths, MLX) });
   assert.equal(JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8')).repaired_lock_hash, lockHash(MLX));
+  // The forced rebuild the error suggests (delete the venv) keeps it too.
+  fs.rmSync(paths.venvDir, { recursive: true, force: true });
+  const forced = await setup(paths, { runner: fakeRunner(paths, MLX) });
+  assert.equal(forced.result.action, 'rebuild');
+  assert.equal(JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8')).repaired_lock_hash, lockHash(MLX));
   // A new lock (app update) may be repaired once again.
   const marker = JSON.parse(fs.readFileSync(paths.setupMarkerPath, 'utf-8'));
   fs.writeFileSync(paths.setupMarkerPath, JSON.stringify({ ...marker, lock_hash: 'next-lock' }));
