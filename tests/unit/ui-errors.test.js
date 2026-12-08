@@ -88,4 +88,81 @@ describe('describeStartupFailure', () => {
     const unknown = describeStartupFailure(`Something odd happened while preparing\n${'w'.repeat(400)}`);
     assert.equal(unknown.summary, 'Something odd happened while preparing');
   });
+
+  // main.js runCommand: `Command failed (${code}): ${command} ${args}\n${stderr}`.
+  const UV = '/Users/me/Library/Application Support/deepseek-ocr-client/ocr-data/python_env/uv/uv';
+  const PY = '/Users/me/Library/Application Support/deepseek-ocr-client/ocr-data/python_env/venv/bin/python';
+
+  it('never shows a failed setup command line as the summary', () => {
+    const cases = [
+      `Startup failed: Command failed (1): ${UV} pip install --python ${PY} -r /app/requirements.txt\n  × Something uv did not expect\n  ╰─▶ details`,
+      `Startup failed: Command failed (2): ${UV} pip install --python ${PY} flask`,
+      `Startup failed: Command failed to start: ${UV} pip install --python ${PY} flask (spawn EACCES)`,
+      'Startup failed: Could not locate standalone Python under /app/python',
+      'Startup failed: Python install directory not found: /app/python'
+    ];
+    for (const message of cases) {
+      const described = describeStartupFailure(message);
+      assert.equal(
+        described.summary,
+        "Setup couldn't finish preparing the OCR engine's Python environment. Open Details or export diagnostics, then restart the OCR engine.",
+        message
+      );
+      assert.equal(described.details, message.replace(/^Startup failed: /, ''));
+      assert.doesNotMatch(described.summary, /\//);
+    }
+  });
+
+  it('names hash mismatches, unsolvable requirements and certificate errors', () => {
+    const hash = describeStartupFailure([
+      `Startup failed: Command failed (2): ${UV} pip sync --require-hashes /app/locks/macos-arm64.txt`,
+      'error: Failed to download `torch==2.6.0`',
+      '  Caused by: Hash mismatch for `torch==2.6.0`',
+      '',
+      'Expected:',
+      '  sha256:aaaa',
+      '',
+      'Computed:',
+      '  sha256:bbbb'
+    ].join('\n'));
+    assert.match(hash.summary, /failed its integrity check/);
+    assert.match(hash.details, /Hash mismatch/);
+
+    const pipHash = describeStartupFailure(`Command failed (1): ${PY} -m pip install\nERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE.`);
+    assert.match(pipHash.summary, /failed its integrity check/);
+
+    const unsolvable = describeStartupFailure([
+      `Startup failed: Command failed (1): ${UV} pip install --python ${PY} -r /app/requirements.txt`,
+      '  × No solution found when resolving dependencies:',
+      '  ╰─▶ Because only torch<2.4 is available and you require torch>=2.6.0, we can conclude that your requirements are unsatisfiable.'
+    ].join('\n'));
+    assert.match(unsolvable.summary, /couldn't find versions/);
+
+    const certificate = describeStartupFailure([
+      `Startup failed: Command failed (2): ${UV} pip install --python ${PY} flask`,
+      'error: Failed to fetch: `https://pypi.org/simple/flask/`',
+      '  Caused by: Request failed after 3 retries',
+      '  Caused by: error sending request for url (https://pypi.org/simple/flask/)',
+      '  Caused by: client error (Connect)',
+      '  Caused by: invalid peer certificate: UnknownIssuer'
+    ].join('\n'));
+    assert.match(certificate.summary, /certificate problem/);
+
+    const offline = describeStartupFailure([
+      `Startup failed: Command failed (2): ${UV} pip install --python ${PY} flask`,
+      'error: Failed to fetch: `https://pypi.org/simple/flask/`',
+      '  Caused by: dns error: failed to lookup address information'
+    ].join('\n'));
+    assert.match(offline.summary, /required Python packages\. Check your internet connection/);
+  });
+
+  it('keeps short backend messages that are not setup steps as they are', () => {
+    for (const message of [
+      'The OCR backend exited during startup (exit code 1).',
+      'The OCR backend could not listen on a local port (127.0.0.1:0: [Errno 48] Address already in use).',
+      'The OCR backend answered with an unexpected instance id.'
+    ]) {
+      assert.deepEqual(describeStartupFailure(`Startup failed: ${message}`), { summary: message, details: '' });
+    }
+  });
 });
