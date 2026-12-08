@@ -1,0 +1,8 @@
+# Windows/Linux x64 with an NVIDIA Blackwell GPU (compute capability 10.x-12.x,
+# e.g. RTX 50 series): PyTorch 2.7.1 built for CUDA 12.8, the first release
+# with sm_100/sm_120 kernels. CUDA 12.8 builds dropped Maxwell, Pascal and
+# Volta, so older GPUs stay on the cu124 lock.
+-r torch-common.in
+
+torch==2.7.1+cu128
+torchvision==0.22.1+cu128

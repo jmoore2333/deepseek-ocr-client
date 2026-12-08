@@ -1,0 +1,7 @@
+# Windows/Linux x64 with an NVIDIA GPU of compute capability 5.0-9.x
+# (Maxwell through Hopper/Ada): PyTorch 2.6.0 built for CUDA 12.4, the
+# version DeepSeek-OCR-2's remote code is published with.
+-r torch-common.in
+
+torch==2.6.0+cu124
+torchvision==0.21.0+cu124

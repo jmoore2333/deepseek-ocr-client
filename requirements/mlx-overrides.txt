@@ -1,0 +1,12 @@
+# uv overrides for the MLX lock only (`uv pip compile --override`).
+#
+# mlx-vlm 0.5.0, mlx-lm 0.31.3 and mlx-audio 0.4.3 declare transformers>=5 and
+# (mlx-audio) huggingface_hub>=1.0, but the code paths the app uses (mlx_vlm
+# load/generate/stream_generate, apply_chat_template and the deepseekocr_2
+# model) run with transformers 4.46.3 and huggingface-hub 0.36.x: this is the
+# combination of the app's known-good MLX runtime, and setup verifies it by
+# importing mlx_vlm.models.deepseekocr_2. The override replaces those declared
+# requirements, so `uv pip check` reports them as conflicts by design.
+# Moving to transformers 5 needs a separate qualification of the torch path.
+transformers==4.46.3
+huggingface-hub>=0.36.2,<1.0
