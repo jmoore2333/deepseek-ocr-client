@@ -1,436 +1,503 @@
 #!/usr/bin/env python3
-"""
-DeepSeek OCR Client Launcher
-Handles all installation, GPU detection, and startup logic
+"""DeepSeek OCR development launcher.
+
+Builds ./venv from the same hash locks the packaged app installs on first
+launch (requirements/runtime.json, requirements/locks/), using the pinned uv
+in runtime/ and a pinned Python that uv installs under ./cache, then starts
+the app with `npm start`.
+
+    python start.py                 set up (if needed) and start the app
+    python start.py --setup-only    set up ./venv and node_modules, do not start
+    python start.py --target ID     use this runtime target (e.g. cuda-cu128)
+    python start.py --rebuild       rebuild ./venv from scratch
+
+Only the standard library is used, so any Python 3.9+ can run this script;
+the venv itself always gets the pinned Python version. Supported machines are
+the ones the app supports: Apple Silicon Macs on macOS 14+ (MLX) and Windows or
+Linux x64 PCs with an NVIDIA GPU (CUDA). To work on the UI elsewhere, run
+`npm start` with DEEPSEEK_MOCK_BACKEND=1.
 """
 
+import argparse
+import hashlib
+import json
 import os
-import sys
-import subprocess
+import platform
 import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
 
-# Use ASCII-safe symbols for Windows compatibility (avoids encoding issues)
-CHECK = "+"
-CROSS = "X"
+ROOT = Path(__file__).resolve().parent
+REQUIREMENTS_DIR = ROOT / 'requirements'
+VENV_DIR = ROOT / 'venv'
+CACHE_DIR = ROOT / 'cache'
+UV_CACHE_DIR = CACHE_DIR / 'uv'
+PYTHON_INSTALL_DIR = CACHE_DIR / 'dev-runtime' / 'python'
+# Read by main.js in development mode to warn about an outdated ./venv.
+STAMP_FILE = '.deepseek-ocr-runtime.json'
+MIN_NODE_MAJOR = 22
+NVIDIA_SMI_TIMEOUT = 10
+VC_REDIST_URL = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
 
-def print_header():
-    """Print the application header."""
-    print("=" * 38, flush=True)
-    print("DeepSeek OCR Client", flush=True)
-    print("=" * 38, flush=True)
-    print(flush=True)
+# Same rules as lib/uv-env.js: the venv must be exactly the lock, whatever the
+# user's own uv configuration says.
+UV_ENV_ALLOWLIST = {
+    'UV_HTTP_TIMEOUT', 'UV_HTTP_CONNECT_TIMEOUT', 'UV_HTTP_RETRIES',
+    'UV_CONCURRENT_DOWNLOADS', 'UV_PYTHON_INSTALL_MIRROR',
+}
+STRIPPED_ENV_VARS = {
+    'PYTHONHOME', 'PYTHONPATH', 'PYTHONSTARTUP', 'PYTHONUSERBASE', 'VIRTUAL_ENV',
+    'CONDA_PREFIX', 'CONDA_DEFAULT_ENV', 'TRANSFORMERS_CACHE',
+}
 
-def check_command(command):
-    """Check if a command exists in PATH."""
-    return shutil.which(command) is not None
 
-def run_command(command, shell=None, check=True):
-    """Run a command and return the result."""
-    # On Windows, we need shell=True for batch files like npm
-    if shell is None:
-        shell = sys.platform == "win32"
+class LauncherError(Exception):
+    """A problem the user has to fix; printed without a traceback."""
 
+
+def say(message=''):
+    print(message, flush=True)
+
+
+def run(command, *, env=None, timeout=None, capture=False, cwd=ROOT):
+    """Run an argument list (never through a shell)."""
     try:
-        result = subprocess.run(
-            command,
-            shell=shell,
-            capture_output=True,
-            text=True,
-            check=check
+        return subprocess.run(
+            [str(part) for part in command],
+            env=env,
+            cwd=str(cwd),
+            timeout=timeout,
+            check=False,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.STDOUT if capture else None,
+            universal_newlines=True if capture else None,
         )
-        return result
-    except subprocess.CalledProcessError as e:
-        if check:
-            print(f"{CROSS} Command failed: {' '.join(command) if isinstance(command, list) else command}")
-            print(f"Error: {e.stderr}")
-            sys.exit(1)
-        return e
-    except FileNotFoundError as e:
-        print(f"{CROSS} Command not found: {command[0] if isinstance(command, list) else command}")
-        print("  Make sure the command is installed and in your PATH")
-        sys.exit(1)
-
-def find_compatible_python():
-    """Find a compatible Python version (3.10-3.12) on the system.
-    
-    Returns:
-        str: Path to compatible Python executable, or None if not found
-    """
-    # Try to find Python using the py launcher (Windows) or python3 command (Unix)
-    preferred_versions = ['3.10', '3.11', '3.12']
-    
-    for version in preferred_versions:
-        # Try Windows py launcher first
-        try:
-            result = subprocess.run(
-                ['py', f'-{version}', '--version'],
-                capture_output=True,
-                text=True,
-                check=False,
-                shell=(sys.platform == "win32")
-            )
-            if result.returncode == 0:
-                # Found it!
-                py_exe = subprocess.run(
-                    ['py', f'-{version}', '-c', 'import sys; print(sys.executable)'],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    shell=(sys.platform == "win32")
-                ).stdout.strip()
-                return (py_exe, version, result.stdout.strip())
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            pass
-        
-        # Try python3.X command (Unix/Linux)
-        try:
-            cmd = f'python{version}'
-            result = subprocess.run(
-                [cmd, '--version'],
-                capture_output=True,
-                text=True,
-                check=False
-            )
-            if result.returncode == 0:
-                py_exe = subprocess.run(
-                    [cmd, '-c', 'import sys; print(sys.executable)'],
-                    capture_output=True,
-                    text=True,
-                    check=True
-                ).stdout.strip()
-                return (py_exe, version, result.stdout.strip())
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            pass
-    
-    return None
-
-def check_prerequisites():
-    """Check if Node.js and Python are installed."""
-    print("Checking prerequisites...", flush=True)
-
-    # Check Node.js
-    if not check_command("node"):
-        print(f"{CROSS} Node.js is not installed")
-        print("Please install Node.js from https://nodejs.org/")
-        input("Press Enter to exit...")
-        sys.exit(1)
-    print(f"{CHECK} Node.js found")
-
-    # Find compatible Python version
-    python_info = find_compatible_python()
-    
-    if python_info is None:
-        print(f"{CROSS} No compatible Python version found!")
-        print("")
-        print("PyTorch requires Python 3.10, 3.11, or 3.12")
-        print("Please install one of these versions:")
-        print("  - Python 3.10 (recommended for CUDA): https://www.python.org/downloads/release/python-31014/")
-        print("  - Python 3.11: https://www.python.org/downloads/release/python-3119/")
-        print("  - Python 3.12: https://www.python.org/downloads/release/python-3126/")
-        print("")
-        print("After installing, run this script again.")
-        input("Press Enter to exit...")
-        sys.exit(1)
-    
-    python_exe, version, version_string = python_info
-    
-    # Report found Python
-    if version == '3.10':
-        print(f"{CHECK} Python {version_string} found (optimal for CUDA)")
-    elif version == '3.11':
-        print(f"{CHECK} Python {version_string} found (good for CUDA)")
-    else:  # 3.12
-        print(f"{CHECK} Python {version_string} found")
-        print("  Note: Python 3.10 is recommended for best CUDA compatibility")
-    
-    return python_exe
-
-def install_node_dependencies():
-    """Install Node.js dependencies if needed."""
-    if not Path("node_modules").exists():
-        print("\nInstalling Node.js dependencies...")
-        result = run_command(["npm", "install"])
-        if result.returncode == 0:
-            print(f"{CHECK} Node.js dependencies installed")
-        else:
-            print(f"{CROSS} Failed to install Node.js dependencies")
-            sys.exit(1)
-    else:
-        print(f"{CHECK} Node.js dependencies already installed")
-
-def get_gpu_compute_capability():
-    """Get GPU compute capability using nvidia-smi."""
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            check=True,
-            shell=(sys.platform == "win32")
-        )
-        compute_cap = result.stdout.strip()
-        if compute_cap:
-            # Also get GPU name for display
-            name_result = subprocess.run(
-                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                capture_output=True,
-                text=True,
-                check=True,
-                shell=(sys.platform == "win32")
-            )
-            gpu_name = name_result.stdout.strip()
-
-            major = int(compute_cap.split('.')[0])
-            print(f"{CHECK} NVIDIA GPU detected: {gpu_name}")
-            print(f"  Compute Capability: {compute_cap}")
-            return major
-    except (subprocess.CalledProcessError, FileNotFoundError, ValueError):
-        pass
-
-    print("! No NVIDIA GPU detected")
-    return None
-
-def determine_cuda_version(compute_major):
-    """Determine which CUDA version to use based on compute capability.
-    
-    Compute Capability Guide:
-    - 3.x: Kepler (GTX 600/700 series) - CUDA 11.8
-    - 5.x-6.x: Maxwell/Pascal (GTX 900/1000 series) - CUDA 12.4
-    - 7.x: Volta/Turing (GTX 1600/RTX 20 series) - CUDA 12.4
-    - 8.x: Ampere (RTX 30 series) - CUDA 12.4 (optimal with flash-attn)
-    - 9.x: Hopper/Ada Lovelace (RTX 40/50 series) - CUDA 12.4 (optimal)
-    """
-    if compute_major is None:
-        print("  No CUDA GPU detected - will use CPU mode")
-        return "cpu"
-    elif compute_major < 5:
-        print("  Using CUDA 11.8 for older GPU (compute capability < 5.0)")
-        return "cu118"  # CUDA 11.8 for Kepler and older
-    elif compute_major >= 8:
-        print("  Using CUDA 12.4 for modern GPU (optimal for flash-attention)")
-        return "cu124"  # CUDA 12.4 optimal for Ampere+ (supports flash-attn)
-    else:
-        print("  Using CUDA 12.4 for GPU (compute capability >= 5.0)")
-        return "cu124"  # CUDA 12.4 for Maxwell, Pascal, Turing
-
-def setup_python_environment(python_executable):
-    """Set up Python virtual environment and install dependencies.
-    
-    Args:
-        python_executable: Path to the Python executable to use for venv
-    """
-    venv_path = Path("venv")
-
-    # Create virtual environment if it doesn't exist
-    if not venv_path.exists():
-        print(f"\nCreating Python virtual environment with {python_executable}...")
-        run_command([python_executable, "-m", "venv", "venv"])
-        print(f"{CHECK} Virtual environment created")
-    else:
-        print(f"{CHECK} Virtual environment already exists")
-
-    # Determine the pip executable path
-    if sys.platform == "win32":
-        pip_path = venv_path / "Scripts" / "pip.exe"
-        python_path = venv_path / "Scripts" / "python.exe"
-    else:
-        pip_path = venv_path / "bin" / "pip"
-        python_path = venv_path / "bin" / "python"
-
-    # Check if PyTorch is already installed
-    pytorch_check = subprocess.run(
-        [str(python_path), "-c", "import torch; print(torch.__version__)"],
-        capture_output=True,
-        text=True,
-        check=False
-    )
-
-    if pytorch_check.returncode != 0:
-        # PyTorch not installed, detect GPU and install appropriate version
-        print("\nDetecting GPU for PyTorch installation...")
-        compute_major = get_gpu_compute_capability()
-        cuda_version = determine_cuda_version(compute_major)
-
-        print(f"\nInstalling PyTorch...")
-        if cuda_version == "cpu":
-            print("  Installing CPU-only version...")
-            index_url = "https://download.pytorch.org/whl/cpu"
-        elif cuda_version == "cu118":
-            print("  Installing with CUDA 11.8 support (for older GPUs)...")
-            index_url = "https://download.pytorch.org/whl/cu118"
-        else:  # cu124
-            print("  Installing with CUDA 12.4 support...")
-            index_url = "https://download.pytorch.org/whl/cu124"
-
-        # Install PyTorch (with custom temp dir for downloads)
-        env_with_temp = os.environ.copy()
-        if 'LOCAL_TEMP_DIR' in os.environ:
-            temp_dir = os.environ['LOCAL_TEMP_DIR']
-            env_with_temp['TMPDIR'] = temp_dir
-            env_with_temp['TEMP'] = temp_dir
-            env_with_temp['TMP'] = temp_dir
-
-        # Try installing PyTorch with version constraints first
-        try:
-            subprocess.run([
-                str(pip_path), "install",
-                "torch>=2.6.0", "torchvision>=0.21.0", "torchaudio>=2.6.0",
-                "--index-url", index_url
-            ], env=env_with_temp, check=True, shell=(sys.platform == "win32"))
-            print(f"{CHECK} PyTorch installed")
-        except subprocess.CalledProcessError:
-            print("! PyTorch 2.6.0+ not available, trying PyTorch 2.4.0...")
-            try:
-                # Fallback to PyTorch 2.4.0 (supports Python 3.8-3.12)
-                subprocess.run([
-                    str(pip_path), "install",
-                    "torch>=2.4.0", "torchvision>=0.19.0", "torchaudio>=2.4.0",
-                    "--index-url", index_url
-                ], env=env_with_temp, check=True, shell=(sys.platform == "win32"))
-                print(f"{CHECK} PyTorch 2.4.0 installed (compatible version)")
-            except subprocess.CalledProcessError as e:
-                print(f"{CROSS} Failed to install PyTorch")
-                print(f"Error: {e}")
-                print("")
-                print("PyTorch installation failed. This usually means:")
-                print("  1. Your Python version is not supported (use 3.10-3.12)")
-                print("  2. CUDA version mismatch")
-                print("  3. Network connectivity issues")
-                print("")
-                print("Please try manually installing PyTorch:")
-                print(f"  {pip_path} install torch torchvision torchaudio --index-url {index_url}")
-                input("Press Enter to exit...")
-                sys.exit(1)
-    else:
-        print(f"{CHECK} PyTorch already installed: {pytorch_check.stdout.strip()}")
-
-    # Check if other dependencies are installed
-    deps_check = subprocess.run(
-        [str(python_path), "-c", "import flask, PIL, transformers"],
-        capture_output=True,
-        text=True,
-        check=False
-    )
-
-    if deps_check.returncode != 0:
-        # Install other Python dependencies
-        print("\nInstalling Python dependencies...")
-        requirements_file = Path("requirements.txt")
-        if requirements_file.exists():
-            # Read requirements and filter out torch packages (already installed)
-            with open(requirements_file) as f:
-                requirements = [line.strip() for line in f if line.strip() and not line.startswith('#')]
-                requirements = [req for req in requirements if not any(req.startswith(pkg) for pkg in ['torch', 'torchvision', 'torchaudio'])]
-
-            if requirements:
-                # Write filtered requirements to temp file
-                temp_req = Path(".requirements.tmp")
-                with open(temp_req, 'w') as f:
-                    f.write('\n'.join(requirements))
-
-                # Install from temp file (with custom temp dir for downloads)
-                env_with_temp = os.environ.copy()
-                if 'LOCAL_TEMP_DIR' in os.environ:
-                    temp_dir = os.environ['LOCAL_TEMP_DIR']
-                    env_with_temp['TMPDIR'] = temp_dir
-                    env_with_temp['TEMP'] = temp_dir
-                    env_with_temp['TMP'] = temp_dir
-
-                subprocess.run(
-                    [str(pip_path), "install", "-r", str(temp_req)],
-                    env=env_with_temp,
-                    check=True,
-                    shell=(sys.platform == "win32")
-                )
-                temp_req.unlink()  # Remove temp file
-
-        print(f"{CHECK} Python dependencies installed")
-    else:
-        print(f"{CHECK} Python dependencies already installed")
-
-    # Try to install flash-attn as optional optimization (may fail on some systems)
-    print("\nChecking for flash-attention optimization...")
-    flash_attn_check = subprocess.run(
-        [str(python_path), "-c", "import flash_attn"],
-        capture_output=True,
-        text=True,
-        check=False
-    )
-    
-    if flash_attn_check.returncode != 0:
-        # flash-attn not installed, check if we should try to install it
-        # Get GPU compute capability from earlier detection
-        compute_major = get_gpu_compute_capability()
-        
-        # flash-attn requires Ampere+ (compute 8.0+) and is very difficult to compile
-        if compute_major and compute_major >= 8:
-            print("  Your GPU supports flash-attn (Ampere+ architecture)")
-            print("  flash-attn installation requires Visual Studio Build Tools")
-            print("  Skipping flash-attn for now - you can install manually if needed")
-            print("  See: https://github.com/Dao-AILab/flash-attention#installation-and-features")
-        elif compute_major:
-            print(f"  flash-attn skipped (requires Ampere+ GPU, you have compute {compute_major}.x)")
-            print("  Your GPU will still benefit from torch.compile and dtype optimizations!")
-        else:
-            print("  flash-attn skipped (requires CUDA GPU)")
-    else:
-        print(f"{CHECK} flash-attn already installed")
-
-    # Do not patch model source files in Hugging Face cache.
-    print("\nSkipping model source patching (not required).")
-
-    return python_path
-
-def start_application(python_path):
-    """Start the Electron application."""
-    print("\nStarting DeepSeek OCR Client...")
-
-    # Set environment variable for the backend to use the venv Python
-    env = os.environ.copy()
-    env['PYTHON_PATH'] = str(python_path)
-
-    # Run npm start
-    try:
-        subprocess.run(["npm", "start"], env=env, check=True, shell=(sys.platform == "win32"))
-    except subprocess.CalledProcessError:
-        print(f"\n{CROSS} Application exited with an error")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        print(f"\n{CHECK} Application closed")
-        sys.exit(0)
     except FileNotFoundError:
-        print(f"\n{CROSS} npm not found. Make sure Node.js is installed and in your PATH")
-        sys.exit(1)
+        raise LauncherError(f'{command[0]} was not found.')
 
-def main():
-    """Main entry point."""
-    print_header()
 
-    # Change to script directory
-    script_dir = Path(__file__).parent
-    os.chdir(script_dir)
+def version_tuple(text):
+    parts = []
+    for part in str(text).split('+', 1)[0].split('.'):
+        digits = ''.join(ch for ch in part if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
 
-    # Set up local cache directories (but don't set TEMP globally - it breaks npm)
-    cache_dir = Path("cache")
-    python_temp_dir = cache_dir / "python-temp"
-    python_temp_dir.mkdir(parents=True, exist_ok=True)
 
-    # Set pip cache to local directory
-    pip_cache_dir = cache_dir / "pip"
-    pip_cache_dir.mkdir(parents=True, exist_ok=True)
-    os.environ['PIP_CACHE_DIR'] = str(pip_cache_dir)
+def compare_versions(left, right):
+    a, b = version_tuple(left), version_tuple(right)
+    width = max(len(a), len(b))
+    a += (0,) * (width - len(a))
+    b += (0,) * (width - len(b))
+    return (a > b) - (a < b)
 
-    # Store temp dir path for use in pip commands
-    os.environ['LOCAL_TEMP_DIR'] = str(python_temp_dir)
 
-    print(f"Using local cache directory: {cache_dir}", flush=True)
+def sha256_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
-    # Run setup steps
-    python_exe = check_prerequisites()
-    install_node_dependencies()
-    python_path = setup_python_environment(python_exe)
-    start_application(python_path)
 
-if __name__ == "__main__":
-    main()
+def load_manifest():
+    path = REQUIREMENTS_DIR / 'runtime.json'
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise LauncherError(f'Cannot read {path}: {error}')
+
+
+# --- Hardware -----------------------------------------------------------------
+
+def host_platform():
+    if sys.platform == 'darwin':
+        return 'darwin'
+    if sys.platform == 'win32':
+        return 'win32'
+    if sys.platform.startswith('linux'):
+        return 'linux'
+    return sys.platform
+
+
+def host_arch():
+    machine = platform.machine().lower()
+    if machine in ('arm64', 'aarch64'):
+        return 'arm64'
+    if machine in ('x86_64', 'amd64', 'x64'):
+        return 'x64'
+    return machine
+
+
+def targets_for(manifest, plat, arch):
+    return [t for t in manifest['targets'] if t['platform'] == plat and t['arch'] == arch]
+
+
+def supported_systems_text():
+    return ('DeepSeek OCR supports Apple Silicon Macs on macOS 14 or later, and Windows or Linux x64 '
+            'PCs with an NVIDIA GPU (see README.md for the GPU and driver requirements).')
+
+
+def check_mac():
+    try:
+        translated = subprocess.run(['sysctl', '-in', 'sysctl.proc_translated'], stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, universal_newlines=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        translated = ''
+    if translated == '1':
+        raise LauncherError('This Python runs under Rosetta. Run start.py with an Apple Silicon (arm64) Python, '
+                            'for example /usr/bin/python3.')
+    if host_arch() != 'arm64':
+        raise LauncherError(f'This Mac has an Intel processor. {supported_systems_text()}')
+    darwin_major = version_tuple(platform.release())[0]
+    if darwin_major < 23:
+        raise LauncherError(f'This Mac runs macOS {platform.mac_ver()[0] or "13 or older"}. '
+                            'The MLX runtime needs macOS 14 (Sonoma) or later.')
+
+
+def nvidia_smi_candidates():
+    names = ['nvidia-smi']
+    if sys.platform == 'win32':
+        system_root = os.environ.get('SystemRoot', r'C:\Windows')
+        names.append(os.path.join(system_root, 'System32', 'nvidia-smi.exe'))
+        program_files = os.environ.get('ProgramW6432') or os.environ.get('ProgramFiles') or r'C:\Program Files'
+        names.append(os.path.join(program_files, 'NVIDIA Corporation', 'NVSMI', 'nvidia-smi.exe'))
+    else:
+        names += ['/usr/bin/nvidia-smi', '/usr/local/bin/nvidia-smi']
+    return names
+
+
+def query_gpus():
+    """[(name, driver, compute_cap or None)], [] if there is no nvidia-smi, None if it failed."""
+    queries = (['--query-gpu=name,driver_version,compute_cap', '--format=csv,noheader,nounits'],
+               ['--query-gpu=name,driver_version', '--format=csv,noheader,nounits'])
+    found_tool = False
+    for candidate in nvidia_smi_candidates():
+        if os.path.isabs(candidate) and not os.path.exists(candidate):
+            continue
+        for query in queries:
+            try:
+                result = subprocess.run([candidate] + query, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        universal_newlines=True, timeout=NVIDIA_SMI_TIMEOUT)
+            except FileNotFoundError:
+                break
+            except (OSError, subprocess.SubprocessError):
+                return None
+            found_tool = True
+            if result.returncode != 0:
+                continue  # Old drivers reject compute_cap: try the fallback query.
+            gpus = []
+            for line in result.stdout.splitlines():
+                fields = [field.strip() for field in line.split(',')]
+                if len(fields) >= 2 and fields[0]:
+                    cap = fields[2] if len(fields) > 2 and fields[2] not in ('', '[N/A]', 'N/A') else None
+                    gpus.append((fields[0], fields[1], cap))
+            if gpus:
+                return gpus
+        if found_tool:
+            return None
+    return []
+
+
+def select_cuda_target(manifest, plat, arch):
+    targets = sorted((t for t in targets_for(manifest, plat, arch) if t['runtime_backend'] == 'torch'),
+                     key=lambda t: version_tuple(t['min_compute_capability']))
+    gpus = query_gpus()
+    if gpus is None:
+        raise LauncherError('nvidia-smi did not answer. Check the NVIDIA driver (nvidia-smi should list the GPU), '
+                            'or choose the runtime with --target.')
+    if not gpus or not targets:
+        raise LauncherError(f'No NVIDIA GPU was found. {supported_systems_text()}')
+    known = [gpu for gpu in gpus if gpu[2]]
+    name, driver, cap = max(known, key=lambda gpu: version_tuple(gpu[2])) if known else gpus[0]
+    if cap is None:
+        target = targets[0]
+        say(f'! The compute capability of {name} could not be read (driver {driver}).')
+    else:
+        if compare_versions(cap, targets[0]['min_compute_capability']) < 0:
+            raise LauncherError(f'{name} (compute capability {cap}) is too old: current PyTorch builds need '
+                                f'{targets[0]["min_compute_capability"]} or higher.')
+        matching = [t for t in targets if compare_versions(cap, t['min_compute_capability']) >= 0
+                    and compare_versions(cap, t['max_compute_capability']) < 0]
+        if not matching:
+            raise LauncherError(f'{name} (compute capability {cap}) is newer than this version supports.')
+        target = matching[0]
+    if compare_versions(driver, target['min_driver_version']) < 0:
+        raise LauncherError(f'NVIDIA driver {driver} is too old for {name}: the {target["display_name"]} runtime '
+                            f'needs driver {target["min_driver_version"]} or newer.')
+    say(f'+ NVIDIA GPU: {name} (compute capability {cap or "unknown"}, driver {driver})')
+    return target
+
+
+def choose_target(manifest, requested):
+    plat, arch = host_platform(), host_arch()
+    candidates = targets_for(manifest, plat, arch)
+    if requested:
+        for target in candidates:
+            if target['id'] == requested:
+                return target
+        ids = ', '.join(t['id'] for t in candidates) or 'none'
+        raise LauncherError(f'Unknown target {requested!r} for {plat}/{arch} (available: {ids}).')
+    if plat == 'darwin':
+        check_mac()
+    elif plat not in ('win32', 'linux') or arch != 'x64':
+        raise LauncherError(f'{plat}/{arch} is not supported. {supported_systems_text()}')
+    if plat == 'darwin':
+        return candidates[0]
+    return select_cuda_target(manifest, plat, arch)
+
+
+# --- Node ---------------------------------------------------------------------
+
+def ensure_node():
+    node = shutil.which('node')
+    npm = shutil.which('npm')
+    if not node or not npm:
+        raise LauncherError(f'Node.js {MIN_NODE_MAJOR} or newer is required: https://nodejs.org/')
+    version = run([node, '--version'], capture=True).stdout.strip()
+    if version_tuple(version.lstrip('v'))[0] < MIN_NODE_MAJOR:
+        say(f'! Node.js {version} is older than {MIN_NODE_MAJOR}; please upgrade (https://nodejs.org/).')
+    else:
+        say(f'+ Node.js {version}')
+
+    lock = ROOT / 'package-lock.json'
+    installed = ROOT / 'node_modules' / '.package-lock.json'
+    if not installed.exists() or (lock.exists() and lock.stat().st_mtime > installed.stat().st_mtime):
+        say('Installing Node.js dependencies (npm ci)...')
+        if run([npm, 'ci']).returncode != 0:
+            raise LauncherError('npm ci failed.')
+    electron_marker = ROOT / 'node_modules' / 'electron' / 'path.txt'
+    if not electron_marker.exists():
+        # npm can be configured not to run install scripts.
+        say('Downloading Electron...')
+        run([node, str(ROOT / 'node_modules' / 'electron' / 'install.js')])
+        if not electron_marker.exists():
+            raise LauncherError('Electron did not install completely (node_modules/electron/path.txt is missing). '
+                                'Delete node_modules/electron and run `npm ci` again.')
+    return npm
+
+
+# --- uv and Python ------------------------------------------------------------
+
+def uv_path():
+    return ROOT / 'runtime' / ('uv.exe' if sys.platform == 'win32' else 'uv')
+
+
+def uv_version_ok(uv, expected):
+    if not uv.exists():
+        return False
+    result = run([uv, '--version', '--no-config'], capture=True, timeout=60)
+    return result.returncode == 0 and result.stdout.split()[1:2] == [expected]
+
+
+def ensure_uv(manifest):
+    uv = uv_path()
+    if not uv_version_ok(uv, manifest['uv_version']):
+        say(f'Downloading uv {manifest["uv_version"]} (verified by SHA-256)...')
+        if sys.platform == 'win32':
+            command = ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                       ROOT / 'scripts' / 'download-uv.ps1']
+        else:
+            command = ['bash', ROOT / 'scripts' / 'download-uv.sh']
+        if run(command).returncode != 0 or not uv_version_ok(uv, manifest['uv_version']):
+            raise LauncherError(f'Could not stage uv {manifest["uv_version"]} in {uv}.')
+    say(f'+ uv {manifest["uv_version"]}')
+    return uv
+
+
+def uv_env():
+    env = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if upper.startswith('UV_') and upper not in UV_ENV_ALLOWLIST:
+            continue
+        if upper in STRIPPED_ENV_VARS:
+            continue
+        env[key] = value
+    env.update({
+        'UV_NO_CONFIG': '1',
+        'UV_CACHE_DIR': str(UV_CACHE_DIR),
+        'UV_PYTHON_INSTALL_DIR': str(PYTHON_INSTALL_DIR),
+        # Never put python3.11 into ~/.local/bin or the Windows registry.
+        'UV_PYTHON_INSTALL_BIN': '0',
+        'UV_PYTHON_INSTALL_REGISTRY': '0',
+        'UV_PYTHON_DOWNLOADS': 'manual',
+        'UV_SYSTEM_CERTS': '1',
+        'PYTHONUTF8': '1',
+    })
+    env.setdefault('UV_HTTP_TIMEOUT', '180')
+    return env
+
+
+def find_python(version):
+    if PYTHON_INSTALL_DIR.is_dir():
+        for root in sorted(PYTHON_INSTALL_DIR.glob(f'cpython-{version}-*')):
+            for binary in ([root / 'python.exe'] if sys.platform == 'win32'
+                           else [root / 'bin' / 'python3', root / 'bin' / 'python']):
+                if binary.exists():
+                    return binary
+    return None
+
+
+def ensure_python(uv, env, version):
+    python = find_python(version)
+    if python is None:
+        say(f'Installing Python {version} into {PYTHON_INSTALL_DIR.relative_to(ROOT)}...')
+        result = run([uv, 'python', 'install', version, '--install-dir', PYTHON_INSTALL_DIR,
+                      '--no-bin', '--no-registry', '--no-config'], env=env)
+        python = find_python(version)
+        if result.returncode != 0 or python is None:
+            raise LauncherError(f'uv could not install Python {version}.')
+    return python
+
+
+# --- ./venv -------------------------------------------------------------------
+
+def venv_python(venv_dir):
+    if sys.platform == 'win32':
+        return venv_dir / 'Scripts' / 'python.exe'
+    return venv_dir / 'bin' / 'python3'
+
+
+def probe_python(python):
+    """The interpreter's version, or None if it does not start."""
+    if not python.exists():
+        return None
+    try:
+        result = run([python, '-I', '-c', 'import sys; print("%d.%d.%d" % sys.version_info[:3])'],
+                     capture=True, timeout=60)
+    except (LauncherError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def read_stamp():
+    try:
+        return json.loads((VENV_DIR / STAMP_FILE).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def sync(uv, env, lock, python, target):
+    command = [uv, 'pip', 'sync', lock, '--python', python, '--require-hashes', '--no-build',
+               '--link-mode', 'clone' if sys.platform == 'darwin' else 'hardlink', '--no-config']
+    if target.get('torch_backend'):
+        command += ['--torch-backend', target['torch_backend']]
+    if run(command, env=env).returncode != 0:
+        raise LauncherError(f'Installing {lock.relative_to(ROOT)} failed (see the uv output above).')
+
+
+def check_imports(python, target):
+    if target['runtime_backend'] == 'mlx':
+        code = 'import flask, transformers, mcp, mlx.core, mlx_vlm; print("mlx_vlm", mlx_vlm.__version__)'
+    else:
+        code = ('import flask, transformers, mcp, torch; '
+                'print("torch", torch.__version__, "cuda available:", torch.cuda.is_available())')
+    # transformers touches its cache on import; keep that out of ~/.cache.
+    env = dict(os.environ, HF_HOME=str(CACHE_DIR / 'huggingface'), HF_HUB_OFFLINE='1', HF_HUB_DISABLE_TELEMETRY='1')
+    result = run([python, '-I', '-c', code], capture=True, timeout=600, env=env)
+    if result.returncode != 0:
+        raise LauncherError(f'The new environment does not import its packages:\n{result.stdout.strip()}')
+    say(f'+ {result.stdout.strip().splitlines()[-1]}')
+
+
+def remove_tree(path):
+    if path.exists():
+        shutil.rmtree(path)
+
+
+def setup_venv(manifest, target, rebuild):
+    version = manifest['python_version']
+    lock = REQUIREMENTS_DIR / target['lock']
+    lock_hash = sha256_file(lock)
+    stamp = read_stamp()
+    current = probe_python(venv_python(VENV_DIR))
+    wanted = {'gpu_target': target['id'], 'lock_hash': lock_hash, 'python_version': version,
+              'uv_version': manifest['uv_version']}
+    if not rebuild and current == version and stamp and all(stamp.get(k) == v for k, v in wanted.items()):
+        say(f'+ ./venv is up to date ({target["display_name"]}, {target["lock"]})')
+        return venv_python(VENV_DIR)
+
+    if sys.platform == 'win32' and target['runtime_backend'] == 'torch':
+        system_root = os.environ.get('SystemRoot', r'C:\Windows')
+        if not os.path.exists(os.path.join(system_root, 'System32', 'msvcp140.dll')):
+            raise LauncherError(f'PyTorch needs the Microsoft Visual C++ Redistributable (x64): {VC_REDIST_URL}')
+
+    uv = ensure_uv(manifest)
+    env = uv_env()
+    python = ensure_python(uv, env, version)
+    started = time.time()
+    if current == version and not rebuild:
+        # Same interpreter: bring the packages in line with the lock in place.
+        # (A venv made by `uv venv` has no pip; uv does not need one.)
+        say(f'Updating ./venv from {target["lock"]}...')
+        sync(uv, env, lock, venv_python(VENV_DIR), target)
+        check_imports(venv_python(VENV_DIR), target)
+    else:
+        staging = VENV_DIR.with_name(VENV_DIR.name + '.new')
+        backup = VENV_DIR.with_name(VENV_DIR.name + '.old')
+        remove_tree(staging)
+        if VENV_DIR.exists():
+            reason = 'a rebuild was requested' if rebuild else f'it has Python {current or "that does not start"}'
+            say(f'Replacing ./venv ({reason}) with a Python {version} environment...')
+        else:
+            say(f'Creating ./venv with Python {version}...')
+        if run([uv, 'venv', staging, '--python', python, '--relocatable', '--no-project', '--no-config'],
+               env=env).returncode != 0:
+            raise LauncherError('uv could not create the virtual environment.')
+        try:
+            sync(uv, env, lock, venv_python(staging), target)
+            check_imports(venv_python(staging), target)
+        except BaseException:
+            remove_tree(staging)
+            raise
+        # The old ./venv stays until the new one works.
+        remove_tree(backup)
+        if VENV_DIR.exists():
+            VENV_DIR.rename(backup)
+        try:
+            staging.rename(VENV_DIR)
+        except OSError as error:
+            if backup.exists() and not VENV_DIR.exists():
+                backup.rename(VENV_DIR)
+            raise LauncherError(f'Could not move the new environment into ./venv ({error}). '
+                                'Close programs that use ./venv and try again.')
+        remove_tree(backup)
+    stamp = dict(wanted, schema=1, lock=target['lock'], updated_at=time.strftime('%Y-%m-%dT%H:%M:%S'))
+    (VENV_DIR / STAMP_FILE).write_text(json.dumps(stamp, indent=2) + '\n', encoding='utf-8')
+    say(f'+ ./venv ready in {time.time() - started:.0f}s ({target["display_name"]})')
+    return venv_python(VENV_DIR)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Set up and start DeepSeek OCR from a checkout.')
+    parser.add_argument('--setup-only', action='store_true', help='set up ./venv and node_modules, do not start')
+    parser.add_argument('--target', help='runtime target id from requirements/runtime.json (e.g. cuda-cu128)')
+    parser.add_argument('--rebuild', action='store_true', help='rebuild ./venv from scratch')
+    args = parser.parse_args(argv)
+
+    say('=' * 38)
+    say('DeepSeek OCR Client (development)')
+    say('=' * 38)
+    try:
+        manifest = load_manifest()
+        target = choose_target(manifest, args.target)
+        say(f'+ Runtime target: {target["display_name"]} ({target["id"]})')
+        npm = ensure_node()
+        setup_venv(manifest, target, args.rebuild)
+    except LauncherError as error:
+        say(f'X {error}')
+        return 1
+    except KeyboardInterrupt:
+        say('\nX Setup interrupted.')
+        return 130
+    if args.setup_only:
+        return 0
+
+    say('\nStarting DeepSeek OCR...')
+    try:
+        return subprocess.run([npm, 'start'], cwd=str(ROOT), check=False).returncode
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
