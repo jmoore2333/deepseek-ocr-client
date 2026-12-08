@@ -74,6 +74,9 @@ class OcrPdfTests(StubbedEngineTestCase):
         self.assertTrue(any('Page 2' in warning and 'token limit' in warning for warning in body['warnings']))
         self.assertEqual(body['page_texts'][1], 'Cut off')
         self.assertIn('<|ref|>', body['page_raw_tokens'][0])
+        self.assertEqual(len(body['page_raw_tokens']), 2)
+        # The renderer draws boxes from raw_tokens over the page it shows, so a PDF never sends all pages there.
+        self.assertIsNone(body['raw_tokens'])
         self.assertTrue(body['result'].startswith('## Page 1\n\n# Title'))
         self.assertIn('## Page 2\n\nCut off', body['result'])
         self.assertEqual(body['figures'], ['images/p1_0.jpg'])
@@ -84,6 +87,16 @@ class OcrPdfTests(StubbedEngineTestCase):
         self.assertEqual((OUTPUT_DIR / 'result.mmd').read_text(encoding='utf-8'), body['result'])
         self.assertIn('--- Page 2 ---', (OUTPUT_DIR / 'raw_tokens.txt').read_text(encoding='utf-8'))
         self.assertEqual(self.scratch_entries('ocr-'), [])
+
+    def test_plain_text_prompts_keep_the_page_separators(self):
+        self.responses += [Response('<|ref|>First<|/ref|><|det|>[[1, 1, 5, 5]]<|/det|>'),
+                           Response('<|ref|>Second<|/ref|><|det|>[[1, 1, 5, 5]]<|/det|>')]
+        body = self.post('/ocr', {'image': self.upload(raster_pdf_bytes(2), 'two.pdf'),
+                                  'prompt_type': 'ocr'}).get_json()
+        self.assertEqual(body['result'], '--- Page 1 ---\nFirst\n\n--- Page 2 ---\nSecond')
+        self.assertIsNone(body['raw_tokens'])
+        self.assertEqual([('<|ref|>' in tokens) for tokens in body['page_raw_tokens']], [True, True])
+        self.assertEqual((OUTPUT_DIR / 'result.txt').read_text(encoding='utf-8'), body['result'])
 
     def test_page_range(self):
         body = self.post('/ocr', {'image': self.upload(raster_pdf_bytes(3), 'three.pdf'),

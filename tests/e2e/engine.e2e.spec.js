@@ -91,6 +91,31 @@ test.describe('OCR engine contract', () => {
     expect(unsupported).toMatchObject({ success: false, error_code: 'unsupported_file', http_status: 400 });
   });
 
+  test('a PDF read as plain text shows every page separator in the results panel', async () => {
+    await start();
+    const pdf = await api(window, 'performOCR', { imagePath: fixtures.pdfPath, promptType: 'ocr' });
+    expect(pdf.success).toBe(true);
+    // The renderer draws raw_tokens over the one page it previews, so PDFs send per-page tokens only.
+    expect(pdf.data.raw_tokens).toBeNull();
+    expect(pdf.data.page_raw_tokens).toHaveLength(3);
+    expect(pdf.data.result).toMatch(/^--- Page 1 ---\n[\s\S]*\n\n--- Page 2 ---\n[\s\S]*\n\n--- Page 3 ---\n/);
+    const rawFile = fs.readFileSync(path.join(profile.dataDir, 'outputs', 'raw_tokens.txt'), 'utf-8');
+    expect(rawFile).toContain('--- Page 3 ---');
+
+    await window.evaluate((pdfPath) => window.loadImage(pdfPath), fixtures.pdfPath);
+    await window.evaluate(() => {
+      const select = document.getElementById('prompt-type');
+      select.value = 'ocr';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await window.locator('#ocr-btn').click();
+    const results = window.locator('#results-content');
+    for (const page of [1, 2, 3]) {
+      await expect(results).toContainText(`--- Page ${page} ---`);
+    }
+    expect(await results.textContent()).toBe(pdf.data.result);
+  });
+
   test('queue batches large selections, writes results, refuses a second job and retries failures', async () => {
     await start();
     const many = Array.from({ length: 120 }, (_, index) =>

@@ -276,15 +276,20 @@ function mockOcrResult(filename, options) {
     result.page_count = labels.length;
     result.page_labels = labels;
     result.page_texts = labels.map((label) => `Mock PDF OCR output page ${label}.`);
+    // Like the real backend: raw_tokens is null for a PDF (the renderer draws raw_tokens over the one page it
+    // shows); each page's tokens are in page_raw_tokens.
+    result.raw_tokens = null;
     result.page_raw_tokens = labels.map(() => rawTokens);
     result.page_truncated = pageTruncated;
     result.truncated = pageTruncated.some(Boolean);
     if (truncated) {
       warnings.push(truncationWarning(MOCK_PDF_PAGES));
     }
+    // Pages joined like ocr_postprocess.combine_page_texts.
     result.result = options.prompt_type === 'document'
-      ? readDocumentMarkdownOverride() ?? labels.map((label) => `## Page ${label}\n\nMock PDF OCR output.`).join('\n\n')
-      : 'Mock plain-text OCR output for PDF input.';
+      ? readDocumentMarkdownOverride()
+        ?? labels.map((label, index) => `## Page ${label}\n\n${result.page_texts[index]}`).join('\n\n')
+      : labels.map((label, index) => `--- Page ${label} ---\n${result.page_texts[index]}`).join('\n\n');
   } else {
     result.truncated = truncated;
     if (truncated) {
@@ -297,7 +302,8 @@ function mockOcrResult(filename, options) {
   return result;
 }
 
-// result.mmd (document) or result.txt, plus raw_tokens.txt; returns the file names.
+// result.mmd (document) or result.txt, plus raw_tokens.txt for the grounding prompts (document, ocr), with
+// '--- Page N ---' sections for a PDF, like ocr_postprocess.write_result_files; returns the file names.
 function writeResultFiles(folder, promptType, result) {
   fs.mkdirSync(folder, { recursive: true });
   for (const name of ['result.mmd', 'result.txt', 'raw_tokens.txt']) {
@@ -305,7 +311,13 @@ function writeResultFiles(folder, promptType, result) {
   }
   const resultName = promptType === 'document' ? 'result.mmd' : 'result.txt';
   fs.writeFileSync(path.join(folder, resultName), result.result, 'utf-8');
-  fs.writeFileSync(path.join(folder, 'raw_tokens.txt'), result.raw_tokens, 'utf-8');
+  if (!['document', 'ocr'].includes(promptType)) {
+    return [resultName];
+  }
+  const rawTokens = result.is_pdf
+    ? result.page_raw_tokens.map((tokens, index) => `--- Page ${result.page_labels[index]} ---\n${tokens}`).join('\n\n')
+    : result.raw_tokens;
+  fs.writeFileSync(path.join(folder, 'raw_tokens.txt'), rawTokens, 'utf-8');
   return [resultName, 'raw_tokens.txt'];
 }
 

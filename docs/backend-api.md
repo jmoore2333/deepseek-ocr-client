@@ -194,11 +194,21 @@ The answer for an image:
  "boxes_image_path": null}
 ```
 
+`raw_tokens` is the model's raw output with its grounding tokens (`<|ref|>`,
+`<|det|>` boxes in 0–999 page coordinates), or `null` when the output has
+none (usually `free`, `figure` and `describe`).
+
 A PDF adds `page_count`, `source_page_count`, `page_labels` (1-based page
-numbers), `page_texts`, `page_raw_tokens` and `page_truncated` (one boolean per
-page), and `applied_settings` adds `pdf_fast_mode`, `render_dpi` and
+numbers), `page_texts`, `page_raw_tokens` (one entry per page, `null` for a
+page without grounding tokens) and `page_truncated` (one boolean per page),
+and `applied_settings` adds `pdf_fast_mode`, `render_dpi` and
 `render_max_side`. A PDF's `result` joins the pages with `## Page N` headings
-(`--- Page N ---` for plain-text prompts).
+(`--- Page N ---` lines for plain-text prompts). For a PDF, `raw_tokens` is
+always `null`: a client that draws boxes must take them from the
+`page_raw_tokens` entry of the page it shows (the desktop app draws
+`raw_tokens` over its single preview image, and shows the `ocr` prompt's
+text from `raw_tokens` when present, so all pages there would draw every
+page's boxes on one page and lose the page separators).
 
 `truncated` is true when generation reached its token cap without an end
 token (for a PDF: when any page did). The text may then be incomplete, a
@@ -207,9 +217,13 @@ Caps: 4096 new tokens per image and per PDF page (`DEEPSEEK_OCR_MAX_NEW_TOKENS`,
 `DEEPSEEK_OCR_PDF_MAX_NEW_TOKENS`, up to upstream's 8192).
 
 The result is also written to `<data root>/outputs/`: `result.mmd`
-(`document`) or `result.txt` (other prompts), `raw_tokens.txt`, and cropped
-figures in `images/` (PDF figures are named `p<page>_<n>.jpg`). The previous
-single result's files are removed first; queue folders are never touched.
+(`document`) or `result.txt` (other prompts), `raw_tokens.txt` (`document` and
+`ocr` prompts with grounding output; for a PDF all pages under
+`--- Page N ---` lines), and cropped figures in `images/` (PDF figures are
+named `p<page>_<n>.jpg`). These files are the single "current result": each
+single OCR first deletes the previous single result's `result.mmd`,
+`result.txt`, `raw_tokens.txt`, `result_with_boxes.jpg` and every file in
+`outputs/images/`, as earlier versions did. Queue folders are never touched.
 
 Model output is post-processed by the backend itself
 (`backend/ocr_postprocess.py`): coordinates are parsed as integers and nothing

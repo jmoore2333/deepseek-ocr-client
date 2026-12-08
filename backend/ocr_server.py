@@ -1504,7 +1504,9 @@ def ocr_pdf_file(input_path, options, *, output_dir, work_dir, on_page=None, on_
         files = ocr_postprocess.write_result_files(output_dir, options.prompt_type, combined, combined_raw)
     return {
         'result': combined,
-        'raw_tokens': combined_raw,
+        # null for PDFs, as before 2.1.0: the renderer treats raw_tokens as the token stream of the one page it
+        # shows (boxes, 'ocr' text). Per-page tokens are in page_raw_tokens; raw_tokens.txt holds all pages.
+        'raw_tokens': None,
         'is_pdf': True,
         'stopped': stopped,
         'page_count': len(processed_pages),
