@@ -60,7 +60,7 @@ named below.
 | `pdf_invalid` | 400 | Not a readable PDF, or password-protected. |
 | `invalid_input` | 400 | An uploaded file could not be stored or read (for example a full disk). |
 | `too_large` | 413 | Over a limit: upload size, image pixels, PDF pages, queue length or queue size (see Limits). |
-| `busy` | 409 | Another job runs (see Jobs); adds `running_job` and `requested_job`. Also: clearing, retrying or removing the processing item during a queue run. |
+| `busy` | 409 | Another job runs (see Jobs); adds `running_job` and `requested_job` (not for a second `/queue/process` during a queue run). Also: clearing, retrying or removing the processing item during a queue run. |
 | `not_processing` | 409 | Pause, resume or cancel without a queue run. |
 | `not_loading` | 409 | `/load_model/cancel` without a load in progress. |
 | `not_found` | 404 | Unknown queue item, a missing `/outputs` file, no page being read (`/current_page_image`), or an unknown route: an unknown path, a known path with another method, or `//` in a route's fixed part (`//health`, `/queue//status`; below `/outputs/` it is part of the file path). |
@@ -358,7 +358,8 @@ system folders, and on Windows in the UB Mannheim installer folders.
 
 Multipart form: `pdf` (the source PDF), optional `language` (`eng`,
 `eng+deu`, …; default as above) and optional `page_labels_json` (a JSON list of
-1-based pages to export; default all pages).
+1-based pages to export; default all pages; a page outside the PDF gives
+`pdf_invalid`).
 
 The answer is the PDF (`application/pdf`, attachment
 `<name>-searchable.pdf`) with headers `X-Text-Layer-Pages` (pages that got a
@@ -379,7 +380,7 @@ rotation. Pages that already contain text are copied unchanged. Errors:
 | --- | --- |
 | `GET /health` | `status: "ok"`, `instance`, `app_version`, `runtime_backend` (`mlx`, `torch` or `unavailable`), `model_name`, `model_revision`, `model_loaded`, `loading_in_progress`, `active_job`, device fields. |
 | `GET /model_info` | Model name, revision, `model_pinned`, `model_download_bytes`, cache folder and device fields. |
-| `GET /diagnostics` | Runtime, model (`last_load_error` included), cache sizes, disk space, queue, progress and the log tail. Cache sizes come from a walk bounded to 2 seconds and 200,000 entries per folder; `sizes_complete` is false when a walk stopped early. `total_cache_bytes` is models plus outputs. |
+| `GET /diagnostics` | Runtime, model (`last_load_error` included), cache sizes, disk space, queue, progress and the log tail. Cache sizes come from walks bounded to 3 seconds for both folders together and 200,000 entries per folder; `sizes_complete` is false when a walk stopped early. `total_cache_bytes` is models plus outputs. |
 | `GET /current_page_image` | The page image being processed; `404 not_found` when no page is being read. |
 
 ## Data folders
