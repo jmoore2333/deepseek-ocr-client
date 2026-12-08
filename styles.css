@@ -1094,6 +1094,7 @@ input[aria-invalid="true"] {
 
 .message-card {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
     justify-content: space-between;
     gap: 8px;
@@ -1106,6 +1107,8 @@ input[aria-invalid="true"] {
 
 .message-body {
     display: flex;
+    /* At least ~14rem of text per line: in a narrow column the actions wrap below instead. */
+    flex: 1 1 14rem;
     flex-direction: column;
     gap: 3px;
     min-width: 0;
@@ -1140,6 +1143,7 @@ input[aria-invalid="true"] {
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+    margin-inline-start: auto;
 }
 
 .message-close {
