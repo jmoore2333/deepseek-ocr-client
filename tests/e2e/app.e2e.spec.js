@@ -4,6 +4,7 @@ const { test, expect } = require('@playwright/test');
 const {
   buildLaunchArgs,
   buildLaunchEnv,
+  chooseFilesInApp,
   createFixtures,
   createIsolatedProfile,
   invokeIpc,
@@ -82,6 +83,7 @@ test.describe('DeepSeek OCR Electron E2E', () => {
   });
 
   test('shows searchable PDF save action after PDF OCR', async () => {
+    await chooseFilesInApp(electronApp, window, [fixtures.pdfPath]);
     await window.evaluate(async (pdfPath) => {
       if (typeof window.loadImage !== 'function') {
         throw new Error('Renderer loadImage helper is unavailable');

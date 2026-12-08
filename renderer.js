@@ -202,10 +202,18 @@ function renderMarkdownInto(container, markdownText) {
     container.replaceChildren(template.content);
 }
 
-// Links in results never navigate the app window.
+// Links in results never navigate the app window. A real click on an https
+// link asks main to open it in the browser (main re-checks the URL and asks
+// the user before opening an unknown site).
 function blockResultLinkNavigation(event) {
-    if (event.target instanceof Element && event.target.closest('a[href], area[href]')) {
-        event.preventDefault();
+    const link = event.target instanceof Element ? event.target.closest('a[href], area[href]') : null;
+    if (!link) {
+        return;
+    }
+    event.preventDefault();
+    const isOpenClick = event.isTrusted && event.button === (event.type === 'auxclick' ? 1 : 0);
+    if (isOpenClick && /^https:/i.test(link.href)) {
+        api.openExternal(link.href).catch(() => {});
     }
 }
 resultsContent.addEventListener('click', blockResultLinkNavigation);

@@ -42,6 +42,8 @@ const {
   createRedactor,
   sanitizeBackendDiagnostics
 } = require('./lib/diagnostics-privacy');
+const { createIpcGuard } = require('./lib/ipc-guard');
+const { isDevToolsUrl, isTrustedExternalUrl, toSafeExternalUrl } = require('./lib/window-security');
 
 let mainWindow;
 const TORCH_PRIMARY_PACKAGES = ['torch>=2.6.0', 'torchvision>=0.21.0', 'torchaudio>=2.6.0'];
@@ -828,29 +830,14 @@ function createWindow() {
     icon: path.join(__dirname, 'assets', 'icon.png')
   });
 
+  // Navigation and new windows are locked for every web contents in
+  // 'web-contents-created' (lockNavigation), this window included.
   mainWindow.loadFile('index.html');
   mainWindow.webContents.on('did-finish-load', () => {
     emitStartupStatus();
     emitBackendState();
   });
   confirmCloseWhileBusy(mainWindow);
-
-  // Open external links in browser instead of Electron window
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
-    return { action: 'deny' };
-  });
-
-  // Handle navigation to external URLs
-  mainWindow.webContents.on('will-navigate', (event, url) => {
-    // Allow navigation to local files only
-    if (url.startsWith('file://')) {
-      return;
-    }
-    // Open external URLs in browser
-    event.preventDefault();
-    shell.openExternal(url);
-  });
 
   // Open DevTools in development mode
   if (process.argv.includes('--dev')) {
@@ -859,7 +846,69 @@ function createWindow() {
 
   mainWindow.on('closed', function () {
     mainWindow = null;
+    // A new window is a new renderer: it gets only what it is given again.
+    ipcGuard.reset();
   });
+}
+
+/**
+ * The app never navigates: its single document is index.html, loaded by
+ * main. Links, form posts, meta refreshes, dropped files, redirects and
+ * frame navigations are stopped in every web contents, new windows and
+ * <webview>s are denied. Links reach the browser only through
+ * openExternalSafe() (the 'open-external' IPC channel).
+ */
+function lockNavigation(contents) {
+  const blockNavigation = (event) => {
+    if (event.isSameDocument || isDevToolsUrl(event.url)) {
+      return;
+    }
+    event.preventDefault();
+    let scheme = 'invalid URL';
+    try {
+      scheme = new URL(event.url).protocol;
+    } catch (error) {
+      // Logged as an invalid URL.
+    }
+    appendMainLog('warn', 'navigation', `Blocked a ${event.isMainFrame === false ? 'frame' : 'page'} navigation (${scheme})`);
+  };
+  contents.on('will-navigate', blockNavigation);
+  contents.on('will-frame-navigate', blockNavigation);
+  contents.on('will-redirect', blockNavigation);
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  contents.on('will-attach-webview', (event) => event.preventDefault());
+}
+
+/**
+ * The one way a URL leaves the app. Only https links without a user name or
+ * password are opened; a link to any site but the project's own asks first
+ * and shows the full address. Resolves 'opened', 'refused' or 'canceled'.
+ */
+async function openExternalSafe(rawUrl) {
+  const url = toSafeExternalUrl(rawUrl);
+  if (!url) {
+    appendMainLog('warn', 'navigation', 'Refused to open a link that is not a plain https URL');
+    return 'refused';
+  }
+  if (!isTrustedExternalUrl(url)) {
+    const options = {
+      type: 'question',
+      title: 'Open Link',
+      message: 'Open this link in your web browser?',
+      detail: url,
+      buttons: ['Open Link', 'Cancel'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true
+    };
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+    const { response } = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options);
+    if (response !== 0) {
+      return 'canceled';
+    }
+  }
+  await shell.openExternal(url);
+  return 'opened';
 }
 
 function protocolResponse(status, body = null, contentType = 'text/plain; charset=utf-8') {
@@ -1603,8 +1652,21 @@ async function saveSearchablePdf({ sourcePdfPath, pageLabels }) {
   return { success: true, filePath: saveResult.filePath };
 }
 
-// IPC Handlers
-ipcMain.handle('check-server-status', async () => {
+// IPC Handlers. Every channel is registered through handleIpc, which accepts
+// calls only from the app document in the main window, checks each channel's
+// arguments (paths must have been chosen by the user in the app) and records
+// what main handed out: see lib/ipc-guard.js. A new channel needs a rule there.
+const ipcGuard = createIpcGuard({
+  ipcMain,
+  getTrustedWebContents: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null),
+  appRoot: __dirname,
+  getOutputsDir: () => getAppPaths().outputsDir,
+  inputExtensions: Object.keys(INPUT_MIME_TYPES),
+  log: (level, message) => appendMainLog(level, 'ipc', message)
+});
+const handleIpc = ipcGuard.handle;
+
+handleIpc('check-server-status', async () => {
   try {
     const response = await getBackendClient().get('/health', { timeout: 2000 });
     return { success: true, data: response.data };
@@ -1613,11 +1675,11 @@ ipcMain.handle('check-server-status', async () => {
   }
 });
 
-ipcMain.handle('get-startup-status', async () => startupStatus);
+handleIpc('get-startup-status', async () => startupStatus);
 
-ipcMain.handle('get-backend-state', async () => backendState);
+handleIpc('get-backend-state', async () => backendState);
 
-ipcMain.handle('restart-backend', async () => {
+handleIpc('restart-backend', async () => {
   try {
     await restartBackend();
     return { success: true, data: backendState };
@@ -1627,7 +1689,7 @@ ipcMain.handle('restart-backend', async () => {
 });
 
 // The renderer's only view of /progress (it never talks to the backend itself).
-ipcMain.handle('get-progress', async () => {
+handleIpc('get-progress', async () => {
   try {
     const response = await getBackendClient().get('/progress', { timeout: BACKEND_HEALTH_TIMEOUT_MS });
     const data = response.data;
@@ -1640,7 +1702,7 @@ ipcMain.handle('get-progress', async () => {
   }
 });
 
-ipcMain.handle('load-model', async () => {
+handleIpc('load-model', async () => {
   try {
     const response = await getBackendClient().post('/load_model');
     return { success: true, data: response.data };
@@ -1649,7 +1711,7 @@ ipcMain.handle('load-model', async () => {
   }
 });
 
-ipcMain.handle('get-model-info', async () => {
+handleIpc('get-model-info', async () => {
   try {
     const response = await getBackendClient().get('/model_info');
     return { success: true, data: response.data };
@@ -1658,7 +1720,7 @@ ipcMain.handle('get-model-info', async () => {
   }
 });
 
-ipcMain.handle('select-image', async () => {
+handleIpc('select-image', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openFile'],
     filters: [
@@ -1672,7 +1734,7 @@ ipcMain.handle('select-image', async () => {
   return { success: false };
 });
 
-ipcMain.handle('select-images', async () => {
+handleIpc('select-images', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openFile', 'multiSelections'],
     filters: [
@@ -1686,7 +1748,7 @@ ipcMain.handle('select-images', async () => {
   return { success: false };
 });
 
-ipcMain.handle('select-folder', async () => {
+handleIpc('select-folder', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openDirectory']
   });
@@ -1697,7 +1759,7 @@ ipcMain.handle('select-folder', async () => {
   return { success: false };
 });
 
-ipcMain.handle('list-folder-inputs', async (event, folderPath) => {
+handleIpc('list-folder-inputs', async (event, folderPath) => {
   try {
     if (!folderPath || !fs.existsSync(folderPath)) {
       return { success: false, error: 'Folder does not exist' };
@@ -1715,16 +1777,52 @@ ipcMain.handle('list-folder-inputs', async (event, folderPath) => {
   }
 });
 
-ipcMain.handle('open-folder', async (event, folderPath) => {
+// Opens the folder of the last queue run (as main recorded it from the
+// backend's answer) or else the outputs folder; never a path from the renderer.
+handleIpc('open-folder', async () => {
   try {
-    shell.openPath(folderPath);
-    return { success: true };
+    const { outputsDir } = getAppPaths();
+    const queueFolder = ipcGuard.getRecordedQueueFolder();
+    let target = outputsDir;
+    if (queueFolder) {
+      try {
+        // lstat: a folder that was replaced by a link is not followed.
+        if (fs.lstatSync(queueFolder).isDirectory()) {
+          target = queueFolder;
+        }
+      } catch (error) {
+        // Removed since (e.g. by retention cleanup): open the outputs folder.
+      }
+    }
+    if (target === outputsDir) {
+      ensureDirectory(outputsDir);
+    }
+    const openError = await shell.openPath(target);
+    return openError ? { success: false, error: openError } : { success: true };
   } catch (error) {
     return { success: false, error: error.message };
   }
 });
 
-ipcMain.handle('perform-ocr', async (event, {
+// Links the user clicks in OCR results; see openExternalSafe().
+handleIpc('open-external', async (event, url) => {
+  try {
+    const outcome = await openExternalSafe(url);
+    if (outcome === 'refused') {
+      return { success: false, error: 'Only https links can be opened.' };
+    }
+    return { success: outcome === 'opened', canceled: outcome === 'canceled' };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+// Called by preload.js only, with the path of a File the user dropped
+// (webUtils.getPathForFile). The guard checks it is an existing image or PDF
+// and approves it, like a file picked in the dialog.
+handleIpc('approve-dropped-file', async (event, filePath) => ({ success: true, filePath }));
+
+handleIpc('perform-ocr', async (event, {
   imagePath,
   promptType,
   baseSize,
@@ -1769,7 +1867,7 @@ ipcMain.handle('perform-ocr', async (event, {
 });
 
 // Queue operations
-ipcMain.handle('add-to-queue', async (event, {
+handleIpc('add-to-queue', async (event, {
   filePaths,
   promptType,
   baseSize,
@@ -1815,7 +1913,7 @@ ipcMain.handle('add-to-queue', async (event, {
   }
 });
 
-ipcMain.handle('get-queue-status', async () => {
+handleIpc('get-queue-status', async () => {
   try {
     const response = await getBackendClient().get('/queue/status');
     return { success: true, data: response.data };
@@ -1824,7 +1922,7 @@ ipcMain.handle('get-queue-status', async () => {
   }
 });
 
-ipcMain.handle('process-queue', async () => {
+handleIpc('process-queue', async () => {
   try {
     const response = await getBackendClient().post('/queue/process', {}, {
       timeout: 0 // No timeout for queue processing
@@ -1839,7 +1937,7 @@ ipcMain.handle('process-queue', async () => {
   }
 });
 
-ipcMain.handle('clear-queue', async () => {
+handleIpc('clear-queue', async () => {
   try {
     const response = await getBackendClient().post('/queue/clear');
     return { success: true, data: response.data };
@@ -1848,7 +1946,7 @@ ipcMain.handle('clear-queue', async () => {
   }
 });
 
-ipcMain.handle('remove-from-queue', async (event, itemId) => {
+handleIpc('remove-from-queue', async (event, itemId) => {
   try {
     const response = await getBackendClient().delete(`/queue/remove/${encodeURIComponent(String(itemId))}`);
     return { success: true, data: response.data };
@@ -1857,7 +1955,7 @@ ipcMain.handle('remove-from-queue', async (event, itemId) => {
   }
 });
 
-ipcMain.handle('pause-queue', async () => {
+handleIpc('pause-queue', async () => {
   try {
     const response = await getBackendClient().post('/queue/pause');
     return { success: true, data: response.data };
@@ -1869,7 +1967,7 @@ ipcMain.handle('pause-queue', async () => {
   }
 });
 
-ipcMain.handle('resume-queue', async () => {
+handleIpc('resume-queue', async () => {
   try {
     const response = await getBackendClient().post('/queue/resume');
     return { success: true, data: response.data };
@@ -1881,7 +1979,7 @@ ipcMain.handle('resume-queue', async () => {
   }
 });
 
-ipcMain.handle('cancel-queue', async () => {
+handleIpc('cancel-queue', async () => {
   try {
     const response = await getBackendClient().post('/queue/cancel');
     return { success: true, data: response.data };
@@ -1893,7 +1991,7 @@ ipcMain.handle('cancel-queue', async () => {
   }
 });
 
-ipcMain.handle('retry-failed-queue', async () => {
+handleIpc('retry-failed-queue', async () => {
   try {
     const response = await getBackendClient().post('/queue/retry_failed');
     return { success: true, data: response.data };
@@ -1905,7 +2003,7 @@ ipcMain.handle('retry-failed-queue', async () => {
   }
 });
 
-ipcMain.handle('run-preflight-check', async () => {
+handleIpc('run-preflight-check', async () => {
   try {
     const paths = getAppPaths();
     const report = buildPreflightReport(paths);
@@ -1921,7 +2019,7 @@ ipcMain.handle('run-preflight-check', async () => {
   }
 });
 
-ipcMain.handle('export-diagnostics', async () => {
+handleIpc('export-diagnostics', async () => {
   try {
     return await exportDiagnosticsBundle();
   } catch (error) {
@@ -1929,7 +2027,7 @@ ipcMain.handle('export-diagnostics', async () => {
   }
 });
 
-ipcMain.handle('save-document-zip', async (event, { markdownText }) => {
+handleIpc('save-document-zip', async (event, { markdownText }) => {
   try {
     return await saveDocumentZip(markdownText || '');
   } catch (error) {
@@ -1937,7 +2035,7 @@ ipcMain.handle('save-document-zip', async (event, { markdownText }) => {
   }
 });
 
-ipcMain.handle('save-searchable-pdf', async (event, payload) => {
+handleIpc('save-searchable-pdf', async (event, payload) => {
   try {
     return await saveSearchablePdf(payload || {});
   } catch (error) {
@@ -1945,7 +2043,7 @@ ipcMain.handle('save-searchable-pdf', async (event, payload) => {
   }
 });
 
-ipcMain.handle('get-retention-policy', async () => {
+handleIpc('get-retention-policy', async () => {
   try {
     return { success: true, data: loadRetentionPolicy() };
   } catch (error) {
@@ -1953,7 +2051,7 @@ ipcMain.handle('get-retention-policy', async () => {
   }
 });
 
-ipcMain.handle('update-retention-policy', async (event, policy) => {
+handleIpc('update-retention-policy', async (event, policy) => {
   try {
     const savedPolicy = saveRetentionPolicy(policy || {});
     return { success: true, data: savedPolicy };
@@ -1962,7 +2060,7 @@ ipcMain.handle('update-retention-policy', async (event, policy) => {
   }
 });
 
-ipcMain.handle('apply-retention-cleanup', async () => {
+handleIpc('apply-retention-cleanup', async () => {
   try {
     const paths = getAppPaths();
     const policy = loadRetentionPolicy();
@@ -1977,6 +2075,7 @@ ipcMain.handle('apply-retention-cleanup', async () => {
 // App lifecycle
 // Registered before 'ready' so a Dock click works even during first-run setup.
 app.on('activate', reopenMainWindow);
+app.on('web-contents-created', (event, contents) => lockNavigation(contents));
 
 app.whenReady().then(async () => {
   configureDefaultSession();

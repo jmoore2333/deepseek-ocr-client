@@ -115,6 +115,10 @@ async function waitForConnected(window) {
   });
 }
 
+// The ElectronApplication of each launched window, for helpers that need the
+// main process but are handed only the window (invokeIpc).
+const electronAppByWindow = new WeakMap();
+
 // env: extra environment for the app (and so for the mock backend).
 async function launchApp({ userDataDir, dataDir, env = {}, waitForReady = true }) {
   const electronApp = await electron.launch({
@@ -124,6 +128,7 @@ async function launchApp({ userDataDir, dataDir, env = {}, waitForReady = true }
   });
   try {
     const window = await electronApp.firstWindow();
+    electronAppByWindow.set(window, electronApp);
     if (waitForReady) {
       await waitForConnected(window);
     }
@@ -190,6 +195,39 @@ function writeFileEnsuringDir(filePath, content) {
   fs.writeFileSync(filePath, content);
 }
 
+/**
+ * Choose `filePaths` in the app the way a user does: main's file dialog is
+ * stubbed for one "Add Files" call, so the app approves exactly these paths
+ * (main reads only files the user chose; see lib/ipc-guard.js). Use it before
+ * window.loadImage(path) or any IPC call that takes paths.
+ */
+async function chooseFilesInApp(electronApp, window, filePaths) {
+  await electronApp.evaluate(({ dialog }, paths) => {
+    const showOpenDialog = dialog.showOpenDialog;
+    dialog.showOpenDialog = async () => {
+      dialog.showOpenDialog = showOpenDialog;
+      return { canceled: false, filePaths: paths };
+    };
+  }, filePaths);
+  const result = await window.evaluate(() => window.appAPI.selectImages());
+  if (!result || !result.success) {
+    throw new Error(`The app did not accept the chosen files: ${JSON.stringify(result)}`);
+  }
+}
+
+// Paths a payload hands to main, which the user must have chosen first.
+function payloadPaths(channel, payload) {
+  if (channel === 'perform-ocr' && payload && payload.imagePath) {
+    return [payload.imagePath];
+  }
+  if (channel === 'add-to-queue' && payload && Array.isArray(payload.filePaths)) {
+    return payload.filePaths;
+  }
+  return [];
+}
+
+// Calls an appAPI method as the renderer would. Paths in the payload are
+// chosen in the app first (chooseFilesInApp), as a user would have done.
 async function invokeIpc(window, channel, payload) {
   const channelToMethod = {
     'load-model': 'loadModel',
@@ -201,6 +239,15 @@ async function invokeIpc(window, channel, payload) {
   const methodName = channelToMethod[channel];
   if (!methodName) {
     throw new Error(`Unsupported channel in E2E helper: ${channel}`);
+  }
+
+  const paths = payloadPaths(channel, payload);
+  if (paths.length > 0) {
+    const electronApp = electronAppByWindow.get(window);
+    if (!electronApp) {
+      throw new Error('invokeIpc with paths needs a window opened by launchApp()');
+    }
+    await chooseFilesInApp(electronApp, window, paths);
   }
 
   return window.evaluate(
@@ -286,6 +333,7 @@ module.exports = {
   PNG_1X1,
   buildLaunchArgs,
   buildLaunchEnv,
+  chooseFilesInApp,
   createFixtures,
   createIsolatedProfile,
   getDiscoveryFilePath,

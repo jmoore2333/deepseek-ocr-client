@@ -27,17 +27,27 @@ contextBridge.exposeInMainWorld('appAPI', {
   selectImage: () => ipcRenderer.invoke('select-image'),
   selectImages: () => ipcRenderer.invoke('select-images'),
   selectFolder: () => ipcRenderer.invoke('select-folder'),
-  // Path of a File the user dropped (File.path no longer exists); null for a
-  // File that does not come from the file system.
+  // Path of a File the user dropped (File.path no longer exists), approved in
+  // main for OCR like a file chosen in the dialog. null for a File that does
+  // not come from the file system or is not an image or PDF.
   getPathForFile: async (file) => {
+    let filePath = '';
     try {
-      return webUtils.getPathForFile(file) || null;
+      filePath = webUtils.getPathForFile(file);
     } catch (error) {
       return null;
     }
+    if (!filePath) {
+      return null;
+    }
+    const result = await ipcRenderer.invoke('approve-dropped-file', filePath);
+    return result && result.success ? result.filePath : null;
   },
   listFolderInputs: (folderPath) => ipcRenderer.invoke('list-folder-inputs', folderPath),
-  openFolder: (folderPath) => ipcRenderer.invoke('open-folder', folderPath),
+  // Opens the last queue run's folder (or the outputs folder); main decides which.
+  openFolder: () => ipcRenderer.invoke('open-folder'),
+  // https links only; other sites ask the user first.
+  openExternal: (url) => ipcRenderer.invoke('open-external', url),
 
   performOCR: (payload) => ipcRenderer.invoke('perform-ocr', payload),
 
