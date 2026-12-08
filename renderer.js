@@ -631,11 +631,26 @@ function renderGpuStatus(data) {
     }
 }
 
+// The backend keeps the queue in memory, so a stopped engine comes back with an empty one.
+let unfinishedQueueItemsAtStop = 0;
+
+async function reportQueueLostWithTheEngine() {
+    const lost = unfinishedQueueItemsAtStop;
+    unfinishedQueueItemsAtStop = 0;
+    await updateQueueDisplay();
+    if (lost > 0 && appState.backend.state === 'ready' && queueItems.length === 0) {
+        showMessage(`The OCR engine restarted with an empty queue. Add the ${lost} unfinished ${lost === 1 ? 'file' : 'files'} again.`, 'warning');
+    }
+}
+
 function applyBackendState(payload) {
     if (!payload || typeof payload !== 'object') {
         return;
     }
     const previous = appState.backend.state;
+    if (previous === 'ready' && payload.state !== 'ready') {
+        unfinishedQueueItemsAtStop = queueItems.filter((item) => item.status !== 'completed').length;
+    }
     appState.backend = {
         state: payload.state || 'starting',
         message: payload.message || '',
@@ -652,7 +667,7 @@ function applyBackendState(payload) {
     }
     if (appState.backend.state === 'ready' && previous !== 'ready') {
         refreshStatus();
-        updateQueueDisplay();
+        reportQueueLostWithTheEngine();
     }
 }
 
@@ -2276,12 +2291,12 @@ async function openResultFolder() {
     }
 }
 
-function showRunError(error) {
+function showRunError(error, title = 'OCR failed') {
     clearOverlay();
     clearOutput();
-    const described = showError(error, { title: 'OCR failed' });
+    const described = showError(error, { title });
     const box = createElement('div', { className: 'result-error', attrs: { role: 'note' } });
-    box.appendChild(createElement('p', { className: 'result-error-title', text: 'OCR failed' }));
+    box.appendChild(createElement('p', { className: 'result-error-title', text: title }));
     box.appendChild(createElement('p', { text: described.summary, attrs: { dir: 'auto' } }));
     if (described.details) {
         // The OCR engine's own words, kept in view after the message is dismissed.
@@ -2691,10 +2706,28 @@ function createQueueItemElement(item) {
 // rows that stay are never moved: a click or key press on a row's button must
 // not be lost to the 500 ms poll replacing the button under it. Keyboard focus
 // stays on the same item's same button when its row is rebuilt.
+// After a re-render took the focused button away (Retry and Remove change or remove its row): the same
+// action on the same row, else another button of that row, else the row now in its place or the one
+// before it, else the list, so keyboard focus never falls back to the start of the page.
+function restoreQueueFocus(itemId, action, index) {
+    const rows = Array.from(queueList.querySelectorAll(':scope > .queue-item'));
+    const firstButton = (row) => (row ? row.querySelector('button[data-action]:not(:disabled)') : null);
+    const row = rows.find((element) => element.dataset.id === itemId);
+    const target = (row && row.querySelector(`[data-action="${action}"]:not(:disabled)`))
+        || firstButton(row)
+        || firstButton(rows[index])
+        || firstButton(rows[index - 1])
+        || queueList;
+    target.focus();
+}
+
 function renderQueueItems() {
     const focused = document.activeElement;
     const focusedButton = focused && queueList.contains(focused) && focused.dataset ? focused.dataset.action : null;
     const focusedItem = focusedButton ? focused.closest('.queue-item')?.dataset.id : null;
+    const focusedIndex = focusedItem
+        ? Array.from(queueList.querySelectorAll(':scope > .queue-item')).findIndex((element) => element.dataset.id === focusedItem)
+        : -1;
     if (queueItems.length === 0) {
         if (!(queueList.childElementCount === 1 && queueList.firstElementChild.classList.contains('queue-empty'))) {
             queueList.replaceChildren(createElement('p', { className: 'queue-empty', text: 'Queue is empty. Add files or drop them here.' }));
@@ -2731,12 +2764,7 @@ function renderQueueItems() {
         });
     }
     if (focusedButton && focusedItem && !queueList.contains(document.activeElement)) {
-        const again = Array.from(queueList.querySelectorAll('.queue-item'))
-            .find((element) => element.dataset.id === focusedItem)
-            ?.querySelector(`[data-action="${focusedButton}"]`);
-        if (again) {
-            again.focus();
-        }
+        restoreQueueFocus(focusedItem, focusedButton, focusedIndex);
     }
 }
 
@@ -2845,10 +2873,13 @@ async function processQueue() {
             output = { source: 'queue', runId: ++runCounter, queueFolder: currentQueueFolder };
             clearStage();
         } else {
-            showError(result, { title: 'The queue could not run' });
+            // Not the live preview: it would keep showing "Processing…" and the last page.
+            clearStage();
+            showRunError(result, 'The queue could not run');
         }
     } catch (error) {
-        showError(error, { title: 'The queue could not run' });
+        clearStage();
+        showRunError(error, 'The queue could not run');
     } finally {
         stopQueuePolling();
         appState.queueRunInFlight = false;
@@ -2866,6 +2897,10 @@ let queuePollBusy = false;
 async function pollQueueOnce() {
     await updateQueueDisplay();
     const progressData = await fetchProgress();
+    // The run can end while this poll waits: then the summary or the error is on screen, not a preview.
+    if (!appState.queueRunInFlight) {
+        return;
+    }
 
     if (progressData.status === 'loading') {
         progressStatus.textContent = uiModelLoad.describeLoadProgress(progressData, {
@@ -2879,6 +2914,9 @@ async function pollQueueOnce() {
     const queueStatusResult = await api.getQueueStatus();
     if (!queueStatusResult.success) {
         throw new Error(queueStatusResult.error || 'Failed to fetch queue status');
+    }
+    if (!appState.queueRunInFlight) {
+        return;
     }
     const currentFile = queueStatusResult.data.current_file;
 
@@ -2904,6 +2942,10 @@ async function pollQueueOnce() {
         const detail = currentFile.progress_detail ? ` (${currentFile.progress_detail})` : '';
         setPlaceholder(`Processing ${currentFile.filename}${detail}...`);
         await waitForPreviewImage(uiFormat.toFileUrl(previewPath), 1000);
+        if (!appState.queueRunInFlight) {
+            clearStage();
+            return;
+        }
     }
 
     if (progressData.raw_token_stream && ocrPreviewImage.naturalWidth > 0) {
@@ -3010,7 +3052,16 @@ async function clearQueue() {
     }
 }
 
+// Items whose removal is on its way: a second click on Remove before the list refreshes is ignored, not
+// sent (it would fail with "This item is no longer in the queue").
+const queueItemsBeingRemoved = new Set();
+
 async function removeFromQueue(itemId) {
+    const key = String(itemId);
+    if (queueItemsBeingRemoved.has(key)) {
+        return;
+    }
+    queueItemsBeingRemoved.add(key);
     try {
         const result = await api.removeFromQueue(itemId);
 
@@ -3021,6 +3072,8 @@ async function removeFromQueue(itemId) {
         }
     } catch (error) {
         showError(error, { title: 'The item could not be removed' });
+    } finally {
+        queueItemsBeingRemoved.delete(key);
     }
 }
 
@@ -3032,9 +3085,10 @@ async function openOutputFolder() {
     }
 }
 
-// Poll queue status periodically when not processing
+// Poll the queue every 5 seconds when this window runs none, even when it looks empty: another client
+// (the MCP server) can add files and start a run, and its Pause and Cancel are here.
 setInterval(() => {
-    if (!appState.queueRunInFlight && queueItems.length > 0) {
+    if (!appState.queueRunInFlight) {
         updateQueueDisplay();
     }
-}, 5000); // Check every 5 seconds
+}, 5000);

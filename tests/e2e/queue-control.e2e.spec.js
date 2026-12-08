@@ -11,6 +11,7 @@ const {
   PNG_1X1,
   createIsolatedProfile,
   launchApp,
+  readDiscoveryFile,
   removeDirQuietly,
   removeIsolatedProfile,
   waitForStartupState,
@@ -240,6 +241,87 @@ test.describe('Queue controls', () => {
     await expect(window.locator('.queue-summary-rows dd').first()).toHaveText('2');
     await expect(queueItem(window, 'first.png')).toHaveClass(/completed/);
     await expect(queueItem(window, 'third.png')).toHaveClass(/completed/);
+  });
+
+  test('a queue another client adds and starts shows here, with its Cancel', async () => {
+    await start();
+    hold();
+    await expect(window.locator('#queue-count')).toHaveText('0');
+    // What the MCP server does: the discovery file's URL and token.
+    const { url, token } = readDiscoveryFile(profile.userDataDir);
+    const form = new FormData();
+    form.append('files', new Blob([PNG_1X1], { type: 'image/png' }), 'from-mcp-1.png');
+    form.append('files', new Blob([PNG_1X1], { type: 'image/png' }), 'from-mcp-2.png');
+    const added = await fetch(`${url}/queue/add`, { method: 'POST', headers: { 'X-DeepSeek-Token': token }, body: form });
+    expect(added.status).toBe(200);
+    const run = fetch(`${url}/queue/process`, { method: 'POST', headers: { 'X-DeepSeek-Token': token } });
+    await expect(window.locator('#queue-count')).toHaveText('2', { timeout: 12000 });
+    await expect(window.locator('.queue-item.processing')).toHaveCount(1);
+    await expect(window.locator('#cancel-queue-btn')).toBeEnabled();
+    await stubConfirm(window, true);
+    await window.locator('#cancel-queue-btn').click();
+    release();
+    const answer = await (await run).json();
+    expect(answer.canceled).toBe(true);
+  });
+
+  test('a queue run that fails shows the error in place of the live preview', async () => {
+    await start({ MOCK_LOAD_ERROR_CODE: 'download_failed' });
+    await addFiles(inputFiles('first.png'));
+    await window.locator('#process-queue-btn').click();
+    await expect(window.locator('#results-content .result-error-title')).toHaveText('The queue could not run');
+    await expect(window.locator('#results-content .placeholder-text')).toHaveCount(0);
+    await expect(window.locator('#ocr-preview-image')).not.toHaveAttribute('src', /.+/);
+  });
+
+  test('when the engine stops during a run, the preview goes and Restart says the queue is empty', async () => {
+    await start();
+    await addFiles(inputFiles('first.png', 'second.png'));
+    hold();
+    await window.locator('#process-queue-btn').click();
+    await expect(queueItem(window, 'first.png')).toHaveClass(/processing/);
+    await expect(window.locator('#results-content .placeholder-text')).toContainText('Processing first.png');
+    process.kill(readDiscoveryFile(profile.userDataDir).pid, 'SIGKILL');
+    await expect(window.locator('#results-content .result-error-title')).toHaveText('The queue could not run', { timeout: 15000 });
+    await expect(window.locator('#ocr-preview-image')).not.toHaveAttribute('src', /.+/);
+    release();
+    await window.locator('#restart-backend-btn').click();
+    await expect(window.locator('#message-banner .message-card.warning'))
+      .toContainText('The OCR engine restarted with an empty queue. Add the 2 unfinished files again.', { timeout: 30000 });
+    await expect(window.locator('#queue-count')).toHaveText('0');
+    await expect(window.locator('#results-content')).not.toContainText('Processing');
+  });
+
+  test('keyboard focus stays in the queue after Retry and Remove, and a double click removes once', async () => {
+    await start();
+    await addFiles(inputFiles('scan-mock-fail-once.png'));
+    await window.locator('#process-queue-btn').click();
+    await expect(queueItem(window, 'scan-mock-fail-once.png')).toHaveClass(/failed/);
+    await stubOpenDialog(electronApp, inputFiles('second.png', 'third.png', 'fourth.png'));
+    await window.locator('#add-files-btn').click();
+    await expect(window.locator('.queue-item')).toHaveCount(4);
+    const focusedRow = () => window.evaluate(() => {
+      const element = document.activeElement;
+      const row = element && element.closest('.queue-item');
+      return row ? [row.querySelector('.queue-item-filename').textContent, element.dataset.action] : element && element.id;
+    });
+
+    // Retry: the row keeps only its other buttons.
+    await queueItem(window, 'scan-mock-fail-once.png').locator('[data-action="retry"]').focus();
+    await window.keyboard.press('Enter');
+    await expect(queueItem(window, 'scan-mock-fail-once.png')).toHaveClass(/pending/);
+    await expect.poll(focusedRow).toEqual(['scan-mock-fail-once.png', 'remove']);
+
+    // Remove: the row in its place gets the focus.
+    await queueItem(window, 'second.png').locator('[data-action="remove"]').focus();
+    await window.keyboard.press('Enter');
+    await expect(window.locator('.queue-item')).toHaveCount(3);
+    await expect.poll(focusedRow).toEqual(['third.png', 'remove']);
+
+    await queueItem(window, 'third.png').locator('[data-action="remove"]').dblclick();
+    await expect(window.locator('.queue-item')).toHaveCount(2);
+    await window.waitForTimeout(500);
+    await expect(window.locator('#message-banner .message-card.error')).toHaveCount(0);
   });
 });
 
