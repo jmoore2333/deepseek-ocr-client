@@ -1,9 +1,19 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { describe, it } = require('node:test');
 
-const { RESTART_BACKEND, describeError, describeStartupFailure } = require('../../ui/errors');
+const {
+  CODE_RULES,
+  EXPORT_DIAGNOSTICS,
+  RESTART_BACKEND,
+  describeError,
+  describeStartupFailure
+} = require('../../ui/errors');
+
+const ROOT = path.join(__dirname, '..', '..');
 
 describe('describeError', () => {
   it('maps transport failures to a restartable engine message and keeps the original text', () => {
@@ -56,6 +66,92 @@ describe('describeError', () => {
     assert.equal(describeError('<img src=x onerror=alert(1)> failed').summary, '<img src=x onerror=alert(1)> failed');
     assert.deepEqual(describeError(null), { summary: 'Something went wrong.', details: '', action: null });
     assert.deepEqual(describeError(''), { summary: 'Something went wrong.', details: '', action: null });
+  });
+});
+
+describe('describeError with an error_code', () => {
+  const failure = (error_code, error = 'Backend text.', data) => ({ success: false, error, error_code, ...(data ? { data } : {}) });
+
+  it('has a message for every code in docs/backend-api.md and every IPC code', () => {
+    const docs = fs.readFileSync(path.join(ROOT, 'docs', 'backend-api.md'), 'utf-8');
+    const table = docs.slice(docs.indexOf('| error_code | HTTP | Meaning |'), docs.indexOf('Where the load errors'));
+    const backendCodes = [...table.matchAll(/^\| `([a-z_]+)` \|/gm)].map((match) => match[1]);
+    assert.ok(backendCodes.length >= 20, backendCodes.join(', '));
+    const ipcCodes = ['backend_unreachable', 'request_failed', 'file_missing', 'file_unreadable'];
+    // lib/queue-item-results.js answers the per-item actions with these.
+    const itemCodes = [...fs.readFileSync(path.join(ROOT, 'lib', 'queue-item-results.js'), 'utf-8')
+      .matchAll(/errorCode: '([a-z_]+)'/g)].map((match) => match[1]);
+    for (const code of [...backendCodes, ...ipcCodes, ...itemCodes]) {
+      assert.ok(Object.prototype.hasOwnProperty.call(CODE_RULES, code), `no message for ${code}`);
+      const described = describeError(failure(code, ''));
+      assert.ok(described.summary.length > 10 && described.summary !== 'Something went wrong.', code);
+      assert.match(described.summary, /[.)]$/, code);
+    }
+  });
+
+  it('says what to do for each kind of failure', () => {
+    const cases = [
+      [failure('unsupported_file'), 'This file is not a supported image or PDF. Use a JPG, JPEG, PNG, GIF, BMP, WEBP or PDF file.'],
+      [failure('pdf_invalid'), "This PDF can't be read. It may be damaged or password-protected. Remove the password or use another copy."],
+      [failure('busy', 'Another job is running', { running_job: 'ocr' }), 'Another OCR run is in progress. Wait for it to finish, then try again.'],
+      [failure('busy', 'Cannot clear queue while processing'), 'The queue is running. Wait for it to finish or cancel it, then try again.'],
+      [failure('too_large', 'The queue is full (1000 items); clear finished items first.'), 'The queue is full. Process or clear it, then add the rest.'],
+      [failure('too_large', 'x', { queue_full: true }), 'The queue is full. Process or clear it, then add the rest.'],
+      [failure('too_large', 'The PDF has 900 pages; the limit is 500'), 'The PDF has 900 pages; the limit is 500. Use a smaller file or fewer pages.'],
+      [failure('invalid_parameter', 'Page 9 is out of range (1-3)'), 'Page 9 is out of range (1-3). Change the setting, then try again.'],
+      [failure('not_retryable'), 'Only failed or canceled items can be retried.'],
+      [failure('input_missing'), "The uploaded copy of this file is gone, so it can't run again. Add the file to the queue again."],
+      [failure('offline_model_missing'), "The model isn't downloaded yet and huggingface.co can't be reached. Connect to the internet, then load the model again."],
+      [failure('cancelled', 'Model loading was cancelled.'), 'Model loading was canceled. Choose Load Model to start it again.'],
+      [failure('folder_missing'), 'The results folder of this item was moved or deleted.'],
+      [failure('result_too_large', 'This result is too large to copy.'), 'This result is too large to copy. Open its folder instead.'],
+      [failure('file_missing', 'The result file of this item was moved or deleted.'), 'The result file of this item was moved or deleted.'],
+      [failure('file_missing', 'File not found: scan.png'), 'The file was moved or deleted. Select it again.']
+    ];
+    for (const [error, summary] of cases) {
+      assert.equal(describeError(error).summary, summary, `${error.error_code}: ${error.error}`);
+    }
+  });
+
+  it('keeps the backend text as details', () => {
+    const described = describeError(failure('download_failed', 'The download stalled for 300 s.'));
+    assert.match(described.summary, /^The model download failed\./);
+    assert.equal(described.details, 'The download stalled for 300 s.');
+    assert.equal(describeError(failure('not_retryable', '')).details, '');
+  });
+
+  it('shows the install steps the backend gives for Tesseract', () => {
+    const text = 'Searchable PDF export needs Tesseract OCR. Install it with Homebrew: brew install tesseract';
+    assert.equal(describeError(failure('tesseract_missing', text)).summary, `${text}.`);
+    assert.equal(describeError(failure('tesseract_missing', '')).summary, 'Searchable PDFs need Tesseract OCR, which is not installed.');
+  });
+
+  it('offers Restart or Export Diagnostics as the next step', () => {
+    assert.equal(describeError(failure('backend_unreachable', 'connect ECONNREFUSED 127.0.0.1:5000')).action, RESTART_BACKEND);
+    assert.equal(describeError(failure('internal_error', 'KeyError: x')).action, EXPORT_DIAGNOSTICS);
+    assert.equal(describeError(failure('load_failed', 'Broken install')).action, EXPORT_DIAGNOSTICS);
+    assert.equal(describeError(failure('pdf_invalid')).action, null);
+  });
+
+  it('lets the text name the cause for generic codes', () => {
+    const oom = describeError(failure('ocr_failed', 'CUDA error: out of memory'));
+    assert.equal(oom.summary, 'The GPU or computer ran out of memory. Try a smaller page or Size setting, or close other apps.');
+    const auth = describeError(failure('request_failed', 'Request failed with status code 403'));
+    assert.equal(auth.action, RESTART_BACKEND);
+    // A specific code is not overridden by words in its message.
+    assert.equal(describeError(failure('pdf_invalid', 'ENOENT while reading')).summary.startsWith("This PDF can't be read"), true);
+  });
+
+  it('names the supported types it is given, and treats unknown codes like plain text', () => {
+    assert.equal(describeError(failure('unsupported_file'), { typesLabel: 'PNG or PDF' }).summary,
+      'This file is not a supported image or PDF. Use a PNG or PDF file.');
+    assert.deepEqual(describeError(failure('brand_new_code', 'Something specific happened')), {
+      summary: 'Something specific happened', details: '', action: null
+    });
+    assert.deepEqual(describeError({ success: false }), { summary: 'Something went wrong.', details: '', action: null });
+    const thrown = new Error('Model loading failed.');
+    thrown.error_code = 'download_failed';
+    assert.match(describeError(thrown).summary, /^The model download failed/);
   });
 });
 
