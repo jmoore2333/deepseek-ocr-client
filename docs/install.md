@@ -11,11 +11,23 @@ check that the file you downloaded is the one that was published.
 | System | Requirement | Installer |
 | ------ | ----------- | --------- |
 | macOS | macOS 14 Sonoma or newer on Apple silicon (M1 or newer) | `DeepSeek-OCR-2-Client-<version>-mac-arm64.dmg` |
-| Windows | Windows 10 or 11, x64, with an NVIDIA GPU and a current NVIDIA driver | `DeepSeek-OCR-2-Client-<version>-win-x64.exe` |
-| Linux | x64 with an NVIDIA GPU and a current NVIDIA driver | `.deb` for Debian and Ubuntu, or the `.AppImage` |
+| Windows | Windows 10 or 11, x64, with a supported NVIDIA GPU and driver (below) | `DeepSeek-OCR-2-Client-<version>-win-x64.exe` |
+| Linux | x64 with a supported NVIDIA GPU and driver (below) | `.deb` for Debian and Ubuntu, or the `.AppImage` |
 
-Not supported: Intel Macs, macOS 13 and older, and Windows or Linux computers
-without an NVIDIA GPU (CPU-only).
+Supported NVIDIA GPUs and minimum drivers (Windows and Linux):
+
+| NVIDIA GPU | Compute capability | Driver on Windows | Driver on Linux |
+| ---------- | ------------------ | ----------------- | --------------- |
+| Maxwell to Hopper: GeForce GTX 750 and 900 series up to RTX 40 series | 5.0 to 9.x | 527.41 or newer | 525.60.13 or newer |
+| Blackwell: GeForce RTX 50 series and newer data-center GPUs | 10.0 to 12.x | 570.65 or newer | 570.26 or newer |
+
+NVIDIA lists the compute capability of every GPU at
+<https://developer.nvidia.com/cuda-gpus>. First-run setup checks the GPU and
+driver before it downloads anything, and tells you what is missing if your
+computer is not supported.
+
+Not supported: Intel Macs, macOS 13 and older, Windows or Linux computers
+without an NVIDIA GPU (CPU-only), and NVIDIA GPUs below compute capability 5.0.
 
 You do not need to install Python, CUDA or the model yourself. On first launch
 the app sets up its own Python environment and downloads the model. That needs
