@@ -5,6 +5,10 @@
 #     "mcp>=1.25,<2",
 #     "httpx>=0.27,<1",
 # ]
+# [tool.uv]
+# # The same cutoff as the app's locks (requirements/runtime.json), so uv installs
+# # the versions this release was tested with.
+# exclude-newer = "2026-12-08T00:00:00Z"
 # ///
 """MCP server for the DeepSeek OCR desktop app.
 

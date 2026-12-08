@@ -158,3 +158,13 @@ test('validateManifest rejects malformed manifests', () => {
   delete missingDriver.targets[1].min_driver_version;
   assert.throws(() => validateManifest(missingDriver), /min_driver_version/);
 });
+
+test('the MCP plugin resolves its dependencies with the same cutoff date as the locks', () => {
+  // uv run --script reads this header; without a cutoff it would install whatever is newest.
+  for (const script of ['backend/mcp_server.py', 'mcp-plugin/server/mcp_server.py']) {
+    const header = fs.readFileSync(path.join(ROOT, script), 'utf8').split('# ///')[1] || '';
+    const match = /^# exclude-newer = "([^"]+)"$/m.exec(header);
+    assert.ok(match, `${script} has no exclude-newer in its script header`);
+    assert.equal(match[1], manifest.exclude_newer, script);
+  }
+});
