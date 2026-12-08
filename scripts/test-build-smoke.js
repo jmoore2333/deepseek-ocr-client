@@ -4,7 +4,10 @@
 // scripts/dist.js and checks what it ships:
 // - the bundled uv for this platform, executable, at the version pinned by
 //   scripts/download-uv.sh (or .ps1 on Windows); no uv for another platform;
-// - backend files, requirements.txt and any lock files in locks/ or requirements/;
+// - what the app reads at run time: the backend entry points and, when the
+//   repository has requirements/runtime.json, the manifest and this platform's
+//   locks (otherwise every lock in locks/ or requirements/locks/);
+// - every file package.json's build.extraResources selects for this platform;
 // - no Python bytecode (__pycache__, *.pyc), no updater metadata;
 // - the packaged version and the embedded gitCommit (== HEAD);
 // - macOS: LSMinimumSystemVersion 14.0, a valid ad-hoc seal (codesign --verify

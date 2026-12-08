@@ -23,8 +23,17 @@ const {
 } = require('./build-checks');
 
 const MINIMUM_MACOS_VERSION = '14.0';
-const LOCK_DIRECTORIES = ['locks', 'requirements'];
-const REQUIRED_BACKEND_FILES = ['backend/__init__.py', 'backend/ocr_server.py', 'backend/mcp_server.py', 'requirements.txt'];
+// Files the packaged app reads at run time, whatever build.extraResources says.
+const REQUIRED_BACKEND_FILES = ['backend/__init__.py', 'backend/ocr_server.py', 'backend/mcp_server.py'];
+// The managed-runtime manifest (pinned Python/uv, one hash lock per runtime target).
+// First-run setup reads it and the lock of the detected target from resources/.
+const RUNTIME_MANIFEST = 'requirements/runtime.json';
+// Without a manifest, every *.txt in these folders is treated as a lock that must ship.
+const LOCK_DIRECTORIES = ['locks', 'requirements/locks'];
+// build.<key>.extraResources applies to these electron-builder platforms.
+const PLATFORM_CONFIG_KEYS = { darwin: 'mac', mas: 'mas', win32: 'win', linux: 'linux' };
+// electron-builder's ${os} macro.
+const OS_MACROS = { darwin: 'mac', mas: 'mac', win32: 'win', linux: 'linux' };
 
 function readTextIfExists(filePath) {
   try {
@@ -154,13 +163,21 @@ function findPythonBytecode(rootDir) {
   return found.sort();
 }
 
-// Lock files the app must ship: every *.txt in locks/ or requirements/ when those
-// folders exist in the repository.
+function isDirectory(filePath) {
+  try {
+    return fs.statSync(filePath).isDirectory();
+  } catch (error) {
+    return false;
+  }
+}
+
+// Every *.txt lock under locks/ or requirements/locks/ (used only when the
+// repository has no runtime manifest naming its locks).
 function findLockFiles(projectRoot) {
   const files = [];
   for (const directory of LOCK_DIRECTORIES) {
-    const absolute = path.join(projectRoot, directory);
-    if (!fs.existsSync(absolute) || !fs.statSync(absolute).isDirectory()) continue;
+    const absolute = path.join(projectRoot, ...directory.split('/'));
+    if (!isDirectory(absolute)) continue;
     walkFiles(absolute, (relativePath, entry) => {
       if (entry.isFile() && relativePath.toLowerCase().endsWith('.txt')) {
         files.push(`${directory}/${relativePath}`);
@@ -168,6 +185,212 @@ function findLockFiles(projectRoot) {
     });
   }
   return files.sort();
+}
+
+// What the packaged app needs at run time, independent of how package.json
+// copies it: the backend entry points and, when the repository has a runtime
+// manifest (requirements/runtime.json), the manifest plus the lock of every
+// runtime target for this platform/architecture (first-run setup installs from
+// it). Without a manifest, every lock in locks/ or requirements/locks/.
+// Returns { files, problems, notes, manifestUvVersion }.
+function listRequiredRuntimeFiles(projectRoot, platform, arch) {
+  const files = [...REQUIRED_BACKEND_FILES];
+  const problems = [];
+  const notes = [];
+  let manifestUvVersion = null;
+  const manifestText = readTextIfExists(path.join(projectRoot, ...RUNTIME_MANIFEST.split('/')));
+  if (manifestText === null) {
+    const locks = findLockFiles(projectRoot);
+    files.push(...locks);
+    if (locks.length) notes.push(`no ${RUNTIME_MANIFEST}; requiring every lock in ${LOCK_DIRECTORIES.join('/ and ')}/`);
+    return { files, problems, notes, manifestUvVersion };
+  }
+  files.push(RUNTIME_MANIFEST);
+  let manifest;
+  try {
+    manifest = JSON.parse(manifestText);
+  } catch (error) {
+    problems.push(`${RUNTIME_MANIFEST} is not valid JSON: ${error.message}`);
+    return { files, problems, notes, manifestUvVersion };
+  }
+  if (typeof manifest.uv_version === 'string') {
+    manifestUvVersion = manifest.uv_version;
+  }
+  if (!Array.isArray(manifest.targets)) {
+    problems.push(`${RUNTIME_MANIFEST} has no "targets" list; cannot tell which lock files must ship`);
+    return { files, problems, notes, manifestUvVersion };
+  }
+  const targetPlatform = normalizeHostPlatform(platform);
+  const targets = manifest.targets.filter((target) => target && target.platform === targetPlatform && target.arch === arch);
+  if (!targets.length) {
+    problems.push(`${RUNTIME_MANIFEST} has no runtime target for ${targetPlatform}-${arch}: first-run setup of this build would have nothing to install`);
+  }
+  for (const target of targets) {
+    const lock = typeof target.lock === 'string' ? target.lock.replace(/\\/g, '/') : '';
+    if (!lock || lock.startsWith('/') || lock.split('/').includes('..')) {
+      problems.push(`${RUNTIME_MANIFEST} target ${target.id} has an invalid lock path: ${target.lock}`);
+      continue;
+    }
+    const relative = `requirements/${lock}`;
+    if (!files.includes(relative)) files.push(relative);
+  }
+  return { files, problems, notes, manifestUvVersion };
+}
+
+// The minimatch electron-builder itself copies files with (app-builder-lib's
+// dependency: v5 for electron-builder 24, v10 for 26), so the expectations below use
+// the same glob semantics as the copy step. Resolved from this repository's
+// node_modules, the ones scripts/dist.js runs electron-builder from.
+function loadMinimatchClass(fromDir = __dirname) {
+  const bases = [];
+  try {
+    bases.push(path.dirname(require.resolve('app-builder-lib/package.json', { paths: [fromDir] })));
+  } catch (error) {
+    // Fall back to whatever minimatch resolves from here.
+  }
+  bases.push(fromDir);
+  for (const base of bases) {
+    try {
+      const loaded = require(require.resolve('minimatch', { paths: [base] }));
+      const Minimatch = loaded.Minimatch || (loaded.minimatch && loaded.minimatch.Minimatch);
+      if (typeof Minimatch === 'function') return Minimatch;
+    } catch (error) {
+      // Try the next location.
+    }
+  }
+  throw new Error('minimatch (an electron-builder dependency) is not installed; run `npm ci`');
+}
+
+// electron-builder's macros in extraResources paths and filters. Returns null when
+// a macro this check cannot expand remains.
+function expandBuildMacros(value, { platform, arch, env = process.env }) {
+  let unknown = false;
+  const expanded = String(value).replace(/\$\{([^}]*)\}/g, (whole, name) => {
+    if (name === 'arch') return arch;
+    if (name === 'os') return OS_MACROS[platform] || platform;
+    if (name === 'platform') return platform;
+    if (name.startsWith('env.') && env[name.slice(4)] !== undefined) return env[name.slice(4)];
+    unknown = true;
+    return whole;
+  });
+  return unknown ? null : expanded;
+}
+
+function hasGlobMagic(parsed) {
+  return parsed.set.length > 1 || parsed.set[0].some((part) => typeof part !== 'string');
+}
+
+// The filter electron-builder applies when it copies a directory listed in
+// extraResources (FileMatcher.createFilter + minimatchAll in app-builder-lib 24/26):
+// - no patterns, or only negated ones, means "**/*" first;
+// - a pattern without a dot and without glob magic also matches everything below it;
+// - patterns apply in order: while unmatched only inclusions are tried, once matched
+//   only exclusions; directories match partially, so they are entered when
+//   something below them could match;
+// - a directory the filter rejects is not entered at all.
+// Returns (relativePosixPath, isDirectory) => boolean.
+function createExtraResourceFilter(Minimatch, patterns) {
+  let normalized = (patterns == null ? [] : Array.isArray(patterns) ? patterns : [patterns]).map((pattern) => {
+    const text = String(pattern).replace(/\\/g, '/');
+    return path.posix.normalize(text.startsWith('./') ? text.slice(2) : text);
+  });
+  if (normalized.length === 0 || normalized.every((pattern) => pattern.startsWith('!'))) {
+    normalized = ['**/*', ...normalized];
+  }
+  const parsed = [];
+  for (const pattern of normalized) {
+    const matcher = new Minimatch(pattern, { dot: true });
+    parsed.push(matcher);
+    if (!pattern.includes('.') && !hasGlobMagic(matcher)) {
+      parsed.push(new Minimatch(`${pattern}/**/*`, { dot: true }));
+    }
+  }
+  return (relativePath, directory) => {
+    if (relativePath === 'node_modules') return false; // electron-builder 26 never copies a root node_modules
+    const subject = relativePath.endsWith('/node_modules') ? `${relativePath}/` : relativePath;
+    let match = false;
+    for (const matcher of parsed) {
+      if (match !== matcher.negate) continue;
+      match = matcher.match(subject, directory && !matcher.negate);
+    }
+    return match;
+  };
+}
+
+// build.extraResources plus build.<mac|win|linux>.extraResources for `platform`.
+function listExtraResourceEntries(buildConfig, platform) {
+  const config = buildConfig || {};
+  const key = PLATFORM_CONFIG_KEYS[platform];
+  const asList = (value) => (value == null ? [] : Array.isArray(value) ? value : [value]);
+  return [...asList(config.extraResources), ...asList(key && config[key] ? config[key].extraResources : null)];
+}
+
+// Every file build.extraResources selects for `platform`, with the path it must
+// have under resources/. electron-builder only warns about a missing source and
+// packages the app without it, so missing sources are problems here.
+// Returns { files: [{ source, sourceRelative, destination }], sourceDirectories, problems, notes }.
+function expandExtraResources({ projectRoot, buildConfig, platform, arch, env = process.env, Minimatch }) {
+  const files = [];
+  const sourceDirectories = [];
+  const problems = [];
+  const notes = [];
+  const macroContext = { platform, arch, env };
+  let MinimatchClass = Minimatch;
+  for (const entry of listExtraResourceEntries(buildConfig, platform)) {
+    if (typeof entry === 'string') {
+      notes.push(`extraResources pattern "${entry}" is not verified (only {from, to} entries are)`);
+      continue;
+    }
+    if (!entry || typeof entry !== 'object') continue;
+    const fromText = expandBuildMacros(entry.from == null ? '.' : entry.from, macroContext);
+    const toText = expandBuildMacros(entry.to == null ? '.' : entry.to, macroContext);
+    const filter = entry.filter == null ? null : (Array.isArray(entry.filter) ? entry.filter : [entry.filter]).map((pattern) => expandBuildMacros(pattern, macroContext));
+    if (fromText === null || toText === null || (filter && filter.includes(null))) {
+      notes.push(`extraResources entry ${JSON.stringify(entry)} uses a macro this check cannot expand; not verified`);
+      continue;
+    }
+    const source = path.resolve(projectRoot, fromText);
+    let destination = path.posix.normalize(toText.replace(/\\/g, '/')).replace(/\/+$/, '');
+    if (destination.startsWith('/') || destination === '..' || destination.startsWith('../')) {
+      notes.push(`extraResources entry ${JSON.stringify(entry)} copies outside resources/; not verified`);
+      continue;
+    }
+    let stat;
+    try {
+      stat = fs.statSync(source);
+    } catch (error) {
+      problems.push(`build.extraResources source "${fromText}" does not exist (electron-builder only warns and packages the app without it)`);
+      continue;
+    }
+    const sourceRelative = path.relative(projectRoot, source).split(path.sep).join('/') || '.';
+    if (stat.isFile()) {
+      if (destination === '.' || destination === '') destination = path.basename(source);
+      files.push({ source, sourceRelative, destination });
+      continue;
+    }
+    if (!stat.isDirectory()) continue;
+    MinimatchClass = MinimatchClass || loadMinimatchClass();
+    const accept = createExtraResourceFilter(MinimatchClass, filter);
+    sourceDirectories.push({ source, sourceRelative, destination });
+    const visit = (relative) => {
+      for (const child of fs.readdirSync(path.join(source, relative), { withFileTypes: true })) {
+        const childRelative = relative ? `${relative}/${child.name}` : child.name;
+        const childIsDirectory = child.isDirectory();
+        if (!accept(childRelative, childIsDirectory)) continue;
+        if (childIsDirectory) {
+          visit(childRelative);
+        } else {
+          files.push({
+            source: path.join(source, childRelative),
+            sourceRelative: sourceRelative === '.' ? childRelative : `${sourceRelative}/${childRelative}`,
+            destination: destination === '.' || destination === '' ? childRelative : `${destination}/${childRelative}`
+          });
+        }
+      }
+    };
+    visit('');
+  }
+  return { files, sourceDirectories, problems, notes };
 }
 
 // Reads one file from an asar archive without extracting it. Returns null if absent.
@@ -289,12 +512,41 @@ function resolveBuildCommit(projectRoot, env = process.env, exec = spawnSync) {
   return { commit: null, dirty: null };
 }
 
+function readPackageBuildConfig(projectRoot) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8'));
+  return manifest.build || {};
+}
+
+function summarizePaths(paths, limit = 15) {
+  const shown = paths.slice(0, limit).join(', ');
+  return paths.length > limit ? `${shown} and ${paths.length - limit} more` : shown;
+}
+
 // Everything the packaged resources must (not) contain. Returns { failures, notes }.
-function inspectPackagedApp({ projectRoot, located, platform, arch, pinnedVersion, expectedVersion, expectedCommit, exec = spawnSync }) {
+function inspectPackagedApp({
+  projectRoot,
+  located,
+  platform,
+  arch,
+  pinnedVersion,
+  expectedVersion,
+  expectedCommit,
+  buildConfig = readPackageBuildConfig(projectRoot),
+  env = process.env,
+  exec = spawnSync
+}) {
   const failures = [];
   const notes = [];
   const { resourcesDir } = located;
   const resourcePath = (relative) => path.join(resourcesDir, ...relative.split('/'));
+  const existsInResources = (relative) => {
+    try {
+      fs.lstatSync(resourcePath(relative));
+      return true;
+    } catch (error) {
+      return false;
+    }
+  };
 
   const asarPath = resourcePath('app.asar');
   let packagedManifest = null;
@@ -323,17 +575,28 @@ function inspectPackagedApp({ projectRoot, located, platform, arch, pinnedVersio
     }
   }
 
-  for (const relative of REQUIRED_BACKEND_FILES) {
-    if (!fs.existsSync(resourcePath(relative))) {
-      failures.push(`resources/${relative} is missing`);
+  // What the app reads at run time (backend, runtime manifest and its locks).
+  const runtime = listRequiredRuntimeFiles(projectRoot, platform, arch);
+  failures.push(...runtime.problems);
+  notes.push(...runtime.notes);
+  for (const relative of runtime.files) {
+    if (!existsInResources(relative)) {
+      failures.push(`resources/${relative} is missing (the app needs it at run time)`);
     }
+  }
+  if (runtime.manifestUvVersion && pinnedVersion && runtime.manifestUvVersion !== pinnedVersion) {
+    failures.push(`${RUNTIME_MANIFEST} needs uv ${runtime.manifestUvVersion}, but scripts/download-uv pins ${pinnedVersion}: first-run setup would refuse the bundled uv`);
   }
 
-  for (const relative of findLockFiles(projectRoot)) {
-    if (!fs.existsSync(resourcePath(relative))) {
-      failures.push(`lock file resources/${relative} is missing`);
-    }
+  // Everything package.json's build.extraResources selects for this platform.
+  const declared = expandExtraResources({ projectRoot, buildConfig, platform, arch, env });
+  failures.push(...declared.problems);
+  notes.push(...declared.notes);
+  const missingDeclared = declared.files.filter((file) => !existsInResources(file.destination)).map((file) => `resources/${file.destination}`);
+  if (missingDeclared.length) {
+    failures.push(`files selected by build.extraResources are missing from the package: ${summarizePaths(missingDeclared)}`);
   }
+  notes.push(`${declared.files.length - missingDeclared.length} of ${declared.files.length} files selected by build.extraResources are packaged`);
 
   const uvName = uvBinaryName(platform);
   const uvCheck = inspectUvBinary({
@@ -401,14 +664,22 @@ module.exports = {
   LOCK_DIRECTORIES,
   MINIMUM_MACOS_VERSION,
   REQUIRED_BACKEND_FILES,
+  RUNTIME_MANIFEST,
   adHocSignMacApp,
   canExecuteOnHost,
+  createExtraResourceFilter,
+  expandBuildMacros,
+  expandExtraResources,
   findLockFiles,
   findPythonBytecode,
   inspectPackagedApp,
   inspectUvBinary,
+  listExtraResourceEntries,
+  listRequiredRuntimeFiles,
+  loadMinimatchClass,
   locateUnpackedApp,
   readAsarFile,
+  readPackageBuildConfig,
   readPinnedUvVersion,
   resolveBuildCommit,
   sha256File,

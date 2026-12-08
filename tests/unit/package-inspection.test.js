@@ -7,12 +7,16 @@ const path = require('path');
 const {
   adHocSignMacApp,
   canExecuteOnHost,
+  expandBuildMacros,
+  expandExtraResources,
   findLockFiles,
   findPythonBytecode,
   inspectPackagedApp,
   inspectUvBinary,
+  listRequiredRuntimeFiles,
   locateUnpackedApp,
   readAsarFile,
+  readPackageBuildConfig,
   readPinnedUvVersion,
   resolveBuildCommit,
   verifyMacAppSignature,
@@ -136,14 +140,19 @@ test('findPythonBytecode lists __pycache__ folders and stray .pyc files once', (
   assert.deepEqual(findPythonBytecode(path.join(root, 'backend', '__pycache__', '..', '..', 'backend')), ['__pycache__/']);
 });
 
-test('findLockFiles lists *.txt lock files only when locks/ or requirements/ exist', (t) => {
+test('findLockFiles lists *.txt locks in locks/ and requirements/locks/, not compile inputs', (t) => {
   const root = tempDir(t);
   assert.deepEqual(findLockFiles(root), []);
   write(root, 'locks/macos-arm64.txt', '');
   write(root, 'locks/cuda/linux-x64.txt', '');
   write(root, 'requirements/base.in', '');
-  write(root, 'requirements/base.txt', '');
-  assert.deepEqual(findLockFiles(root), ['locks/cuda/linux-x64.txt', 'locks/macos-arm64.txt', 'requirements/base.txt']);
+  write(root, 'requirements/mlx-overrides.txt', '');
+  write(root, 'requirements/locks/torch-cu124-linux-x64.txt', '');
+  assert.deepEqual(findLockFiles(root), [
+    'locks/cuda/linux-x64.txt',
+    'locks/macos-arm64.txt',
+    'requirements/locks/torch-cu124-linux-x64.txt'
+  ]);
 });
 
 test('readAsarFile reads packed and unpacked files', (t) => {
@@ -233,7 +242,7 @@ test('adHocSignMacApp signs the whole bundle and throws when codesign fails', ()
 function buildFakeResources(root, { platform, version = '2.1.0', commit = SHA, uv }) {
   const resources = path.join(root, 'resources');
   write(resources, 'app.asar', buildAsar({ 'package.json': JSON.stringify({ version, gitCommit: commit }) }));
-  for (const file of ['backend/__init__.py', 'backend/ocr_server.py', 'backend/mcp_server.py', 'requirements.txt']) {
+  for (const file of ['backend/__init__.py', 'backend/ocr_server.py', 'backend/mcp_server.py']) {
     write(resources, file, '');
   }
   write(resources, platform === 'win32' ? 'runtime/uv.exe' : 'runtime/uv', uv, 0o755);
@@ -251,6 +260,7 @@ test('inspectPackagedApp accepts a clean package', (t) => {
     pinnedVersion: '0.9.5',
     expectedVersion: '2.1.0',
     expectedCommit: SHA,
+    buildConfig: {},
     exec: fakeExec({ 'uv --version': { stdout: 'uv 0.9.5' } })
   });
   assert.deepEqual(failures, []);
@@ -273,13 +283,14 @@ test('inspectPackagedApp reports every packaging defect', (t) => {
     pinnedVersion: '0.9.5',
     expectedVersion: '2.1.0',
     expectedCommit: SHA,
+    buildConfig: {},
     exec: fakeExec({})
   });
   const text = failures.join('\n');
   assert.match(text, /packaged version is 2\.0\.2, expected 2\.1\.0/);
   assert.match(text, /packaged gitCommit is abc, expected HEAD/);
   assert.match(text, /resources\/backend\/mcp_server\.py is missing/);
-  assert.match(text, /lock file resources\/locks\/linux-x64\.txt is missing/);
+  assert.match(text, /resources\/locks\/linux-x64\.txt is missing \(the app needs it at run time\)/);
   assert.match(text, /mach-o file, but linux needs elf/);
   assert.match(text, /runtime\/uv\.exe belongs to another platform/);
   assert.match(text, /Python bytecode must not ship .*backend\/__pycache__\//);
@@ -306,6 +317,7 @@ test('inspectPackagedApp checks the macOS minimum version and the seal', { skip:
     pinnedVersion: '0.9.5',
     expectedVersion: '2.1.0',
     expectedCommit: SHA,
+    buildConfig: {},
     exec
   });
   const text = failures.join('\n');
@@ -369,4 +381,247 @@ test('listFreshFiles lists only files written since the build started', (t) => {
   fs.mkdirSync(path.join(dist, 'mac-arm64'));
   assert.deepEqual(listFreshFiles(dist, since), ['new.dmg']);
   assert.deepEqual(listFreshFiles(path.join(dist, 'missing'), since), []);
+});
+
+// ---- What the package must contain: runtime needs and build.extraResources ----
+
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+
+// The layout WS-5's managed runtime uses: a manifest naming one hash lock per
+// runtime target, next to compile-time inputs that do not ship.
+const RUNTIME_MANIFEST = {
+  schema: 1,
+  uv_version: '0.9.5',
+  targets: [
+    { id: 'mlx', platform: 'darwin', arch: 'arm64', lock: 'locks/mlx-macos-arm64.txt' },
+    { id: 'cuda-cu124', platform: 'win32', arch: 'x64', lock: 'locks/torch-cu124-windows-x64.txt' },
+    { id: 'cuda-cu124', platform: 'linux', arch: 'x64', lock: 'locks/torch-cu124-linux-x64.txt' },
+    { id: 'cuda-cu128', platform: 'linux', arch: 'x64', lock: 'locks/torch-cu128-linux-x64.txt' }
+  ]
+};
+const REQUIREMENTS_ENTRY = { from: 'requirements', to: 'requirements', filter: ['runtime.json', 'locks/*.txt'] };
+
+function writeRuntimeTree(root, manifest = RUNTIME_MANIFEST) {
+  write(root, 'requirements/runtime.json', JSON.stringify(manifest));
+  const others = ['base.in', 'mlx.in', 'mlx-overrides.txt', 'README.md', 'locks/base-universal.txt'];
+  for (const name of [...others, ...manifest.targets.map((target) => target.lock)]) {
+    write(root, `requirements/${name}`, 'x');
+  }
+}
+
+function writeBackendTree(root) {
+  for (const file of ['backend/__init__.py', 'backend/ocr_server.py', 'backend/mcp_server.py', 'backend/engine/model_store.py']) {
+    write(root, file, '# source\n');
+  }
+}
+
+const destinations = (expanded) => expanded.files.map((file) => file.destination).sort();
+
+test('listRequiredRuntimeFiles requires the manifest and this platform\'s locks, not compile inputs', (t) => {
+  const bare = tempDir(t);
+  assert.deepEqual(listRequiredRuntimeFiles(bare, 'darwin', 'arm64').files, ['backend/__init__.py', 'backend/ocr_server.py', 'backend/mcp_server.py']);
+
+  const root = tempDir(t);
+  writeRuntimeTree(root);
+  const mac = listRequiredRuntimeFiles(root, 'darwin', 'arm64');
+  assert.deepEqual(mac.problems, []);
+  assert.equal(mac.manifestUvVersion, '0.9.5');
+  assert.deepEqual(mac.files.slice(3), ['requirements/runtime.json', 'requirements/locks/mlx-macos-arm64.txt']);
+  assert.deepEqual(listRequiredRuntimeFiles(root, 'linux', 'x64').files.slice(3), [
+    'requirements/runtime.json',
+    'requirements/locks/torch-cu124-linux-x64.txt',
+    'requirements/locks/torch-cu128-linux-x64.txt'
+  ]);
+  assert.deepEqual(listRequiredRuntimeFiles(root, 'win32', 'x64').files.slice(3), ['requirements/runtime.json', 'requirements/locks/torch-cu124-windows-x64.txt']);
+  for (const platform of ['darwin', 'win32', 'linux']) {
+    const files = listRequiredRuntimeFiles(root, platform, platform === 'darwin' ? 'arm64' : 'x64').files;
+    assert.ok(!files.includes('requirements.txt'));
+    assert.ok(!files.some((file) => /mlx-overrides|\.in$|base-universal/.test(file)), files.join(', '));
+  }
+  assert.match(listRequiredRuntimeFiles(root, 'linux', 'arm64').problems[0], /no runtime target for linux-arm64/);
+});
+
+test('listRequiredRuntimeFiles reports an unreadable manifest and unsafe lock paths', (t) => {
+  const broken = tempDir(t);
+  write(broken, 'requirements/runtime.json', '{ not json');
+  assert.match(listRequiredRuntimeFiles(broken, 'darwin', 'arm64').problems[0], /requirements\/runtime\.json is not valid JSON/);
+
+  const noTargets = tempDir(t);
+  write(noTargets, 'requirements/runtime.json', JSON.stringify({ schema: 2 }));
+  assert.match(listRequiredRuntimeFiles(noTargets, 'darwin', 'arm64').problems[0], /has no "targets" list/);
+
+  const escaping = tempDir(t);
+  writeRuntimeTree(escaping, { schema: 1, targets: [{ id: 'mlx', platform: 'darwin', arch: 'arm64', lock: '../../etc/passwd' }] });
+  assert.match(listRequiredRuntimeFiles(escaping, 'darwin', 'arm64').problems[0], /invalid lock path/);
+
+  const legacy = tempDir(t);
+  write(legacy, 'locks/macos-arm64.txt', '');
+  const fallback = listRequiredRuntimeFiles(legacy, 'darwin', 'arm64');
+  assert.deepEqual(fallback.files.slice(3), ['locks/macos-arm64.txt']);
+  assert.match(fallback.notes[0], /requiring every lock/);
+});
+
+test('expandExtraResources lists what WS-5\'s requirements filter ships, per platform', (t) => {
+  const root = tempDir(t);
+  writeBackendTree(root);
+  writeRuntimeTree(root);
+  write(root, 'README.md', 'readme');
+  write(root, 'runtime/uv', 'mac/linux uv', 0o755);
+  write(root, 'runtime/uv.exe', 'windows uv');
+  write(root, 'runtime/README.md', 'not shipped');
+  const buildConfig = {
+    extraResources: [{ from: 'backend', to: 'backend', filter: ['**/*'] }, REQUIREMENTS_ENTRY, { from: 'README.md', to: 'README.md' }],
+    mac: { extraResources: [{ from: 'runtime/uv', to: 'runtime/uv' }] },
+    win: { extraResources: [{ from: 'runtime/uv.exe', to: 'runtime/uv.exe' }] }
+  };
+  const mac = expandExtraResources({ projectRoot: root, buildConfig, platform: 'darwin', arch: 'arm64' });
+  assert.deepEqual(mac.problems, []);
+  assert.deepEqual(destinations(mac), [
+    'README.md',
+    'backend/__init__.py',
+    'backend/engine/model_store.py',
+    'backend/mcp_server.py',
+    'backend/ocr_server.py',
+    'requirements/locks/base-universal.txt',
+    'requirements/locks/mlx-macos-arm64.txt',
+    'requirements/locks/torch-cu124-linux-x64.txt',
+    'requirements/locks/torch-cu124-windows-x64.txt',
+    'requirements/locks/torch-cu128-linux-x64.txt',
+    'requirements/runtime.json',
+    'runtime/uv'
+  ]);
+  assert.deepEqual(mac.sourceDirectories.map((directory) => directory.sourceRelative), ['backend', 'requirements']);
+  const windows = destinations(expandExtraResources({ projectRoot: root, buildConfig, platform: 'win32', arch: 'x64' }));
+  assert.ok(windows.includes('runtime/uv.exe') && !windows.includes('runtime/uv'));
+  const linux = destinations(expandExtraResources({ projectRoot: root, buildConfig, platform: 'linux', arch: 'x64' }));
+  assert.ok(!linux.some((file) => file.startsWith('runtime/')));
+});
+
+test('expandExtraResources reports sources electron-builder would silently skip', (t) => {
+  const root = tempDir(t);
+  const expanded = expandExtraResources({
+    projectRoot: root,
+    buildConfig: { mac: { extraResources: [{ from: 'runtime/uv', to: 'runtime/uv' }, 'docs/**'] } },
+    platform: 'darwin',
+    arch: 'arm64'
+  });
+  assert.match(expanded.problems[0], /source "runtime\/uv" does not exist \(electron-builder only warns/);
+  assert.match(expanded.notes[0], /pattern "docs\/\*\*" is not verified/);
+});
+
+test('expandExtraResources follows electron-builder\'s filter rules', (t) => {
+  const root = tempDir(t);
+  write(root, 'data/a.txt', 'x');
+  write(root, 'data/__pycache__/a.pyc', 'x');
+  write(root, 'data/sub/__pycache__/b.pyc', 'x');
+  write(root, 'data/sub/b.txt', 'x');
+  write(root, 'data/locks/x/y.txt', 'x');
+  write(root, 'data/node_modules/m/index.js', 'x');
+  write(root, 'native/x64/lib.so', 'x');
+  const expand = (filter) =>
+    destinations(expandExtraResources({ projectRoot: root, buildConfig: { extraResources: [{ from: 'data', to: 'out', filter }] }, platform: 'linux', arch: 'x64' }));
+  // A directory-level exclusion keeps everything below it out, at any depth.
+  assert.deepEqual(expand(['**/*', '!**/__pycache__', '!**/node_modules']), ['out/a.txt', 'out/locks/x/y.txt', 'out/sub/b.txt']);
+  // Only exclusions: "**/*" comes first.
+  assert.deepEqual(expand(['!**/*.pyc', '!node_modules{,/**/*}']), ['out/a.txt', 'out/locks/x/y.txt', 'out/sub/b.txt']);
+  // A pattern without a dot or glob magic also takes everything below it.
+  assert.deepEqual(expand(['locks']), ['out/locks/x/y.txt']);
+  // A single-level glob does not reach into subfolders.
+  assert.deepEqual(expand(['*.txt']), ['out/a.txt']);
+  // Macros in paths, as electron-builder expands them.
+  const native = expandExtraResources({
+    projectRoot: root,
+    buildConfig: { extraResources: [{ from: 'native/${arch}', to: '${os}/lib' }] },
+    platform: 'linux',
+    arch: 'x64'
+  });
+  assert.deepEqual(destinations(native), ['linux/lib/lib.so']);
+  assert.equal(expandBuildMacros('${os}-${arch}-${platform}', { platform: 'win32', arch: 'x64', env: {} }), 'win-x64-win32');
+  assert.equal(expandBuildMacros('${productName}', { platform: 'darwin', arch: 'arm64', env: {} }), null);
+  const unknown = expandExtraResources({
+    projectRoot: root,
+    buildConfig: { extraResources: [{ from: 'data', to: '${productName}' }] },
+    platform: 'linux',
+    arch: 'x64'
+  });
+  assert.deepEqual(unknown.files, []);
+  assert.match(unknown.notes[0], /macro this check cannot expand/);
+});
+
+test('package.json keeps Python bytecode out of every packaged folder, at any depth', (t) => {
+  const root = tempDir(t);
+  writeBackendTree(root);
+  for (const file of [
+    'backend/__pycache__/ocr_server.cpython-311.pyc',
+    'backend/engine/__pycache__/model_store.cpython-312.pyc',
+    'backend/stale.pyc',
+    'backend/engine/legacy.pyo'
+  ]) {
+    write(root, file, 'bytecode');
+  }
+  write(root, 'README.md', 'readme');
+  write(root, 'runtime/uv', 'uv', 0o755);
+  write(root, 'runtime/uv.exe', 'uv');
+  write(root, 'requirements.txt', 'flask');
+  const buildConfig = readPackageBuildConfig(REPO_ROOT);
+  for (const [platform, arch] of [['darwin', 'arm64'], ['win32', 'x64'], ['linux', 'x64']]) {
+    const expanded = expandExtraResources({ projectRoot: root, buildConfig, platform, arch });
+    const files = destinations(expanded);
+    assert.deepEqual(files.filter((file) => /__pycache__|\.py[co]$/.test(file)), [], `${platform}: ${files.join(', ')}`);
+    assert.ok(files.includes('backend/engine/model_store.py'), `${platform} must ship nested sources`);
+  }
+});
+
+function inspectFake({ project, located, platform = 'linux', arch = 'x64', buildConfig, pinnedVersion = '0.9.5' }) {
+  return inspectPackagedApp({
+    projectRoot: project,
+    located,
+    platform,
+    arch,
+    pinnedVersion,
+    expectedVersion: '2.1.0',
+    expectedCommit: SHA,
+    buildConfig,
+    exec: fakeExec({ 'uv --version': { stdout: `uv ${pinnedVersion}` } })
+  });
+}
+
+test('inspectPackagedApp accepts the runtime-manifest layout without requirements.txt', (t) => {
+  const project = tempDir(t);
+  writeBackendTree(project);
+  writeRuntimeTree(project);
+  const buildConfig = { extraResources: [REQUIREMENTS_ENTRY] };
+  const located = buildFakeResources(tempDir(t), { platform: 'linux', uv: elf(CPU.ELF_X64) });
+  for (const file of ['runtime.json', 'locks/base-universal.txt', ...RUNTIME_MANIFEST.targets.map((target) => target.lock)]) {
+    write(located.resourcesDir, `requirements/${file}`, 'x');
+  }
+  const { failures, notes } = inspectFake({ project, located, buildConfig });
+  assert.deepEqual(failures, []);
+  assert.ok(notes.includes('6 of 6 files selected by build.extraResources are packaged'), notes.join('\n'));
+});
+
+test('inspectPackagedApp fails a build that dropped the runtime manifest, a lock or a declared file', (t) => {
+  const project = tempDir(t);
+  writeBackendTree(project);
+  writeRuntimeTree(project);
+  write(project, 'README.md', 'readme');
+  // The requirements entry was lost (for example in a merge): only README.md is declared.
+  const located = buildFakeResources(tempDir(t), { platform: 'darwin', uv: machO(CPU.MACHO_ARM64) });
+  const { failures } = inspectFake({ project, located, platform: 'darwin', arch: 'arm64', buildConfig: { extraResources: [{ from: 'README.md', to: 'README.md' }] } });
+  const text = failures.join('\n');
+  assert.match(text, /resources\/requirements\/runtime\.json is missing \(the app needs it at run time\)/);
+  assert.match(text, /resources\/requirements\/locks\/mlx-macos-arm64\.txt is missing/);
+  assert.match(text, /files selected by build\.extraResources are missing from the package: resources\/README\.md/);
+  assert.doesNotMatch(text, /requirements\.txt|mlx-overrides|torch-cu/);
+});
+
+test('inspectPackagedApp fails when the runtime manifest needs another uv than the build pins', (t) => {
+  const project = tempDir(t);
+  writeRuntimeTree(project, { ...RUNTIME_MANIFEST, uv_version: '0.13.13' });
+  const located = buildFakeResources(tempDir(t), { platform: 'linux', uv: elf(CPU.ELF_X64) });
+  write(located.resourcesDir, 'requirements/runtime.json', '{}');
+  write(located.resourcesDir, 'requirements/locks/torch-cu124-linux-x64.txt', 'x');
+  write(located.resourcesDir, 'requirements/locks/torch-cu128-linux-x64.txt', 'x');
+  const { failures } = inspectFake({ project, located, buildConfig: {} });
+  assert.deepEqual(failures, ['requirements/runtime.json needs uv 0.13.13, but scripts/download-uv pins 0.9.5: first-run setup would refuse the bundled uv']);
 });

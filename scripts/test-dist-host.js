@@ -6,8 +6,9 @@
 //   (macOS: .dmg, Windows: .exe, Linux: .AppImage and .deb);
 // - no updater metadata (latest*.yml, *.blockmap);
 // - dist/SHA256SUMS.txt lists exactly those installers, with correct hashes;
-// - the unpacked app passes the build smoke checks (uv, backend, locks, no
-//   bytecode, version, gitCommit, macOS minimum version and seal);
+// - the unpacked app passes the build smoke checks (uv, runtime files and locks,
+//   build.extraResources, no bytecode, version, gitCommit, macOS minimum version
+//   and seal);
 // - macOS: the DMG verifies, and the app inside the mounted DMG has a valid seal
 //   with a Gatekeeper verdict other than "damaged".
 // Older files in dist/ are ignored: only output written by this run counts.
