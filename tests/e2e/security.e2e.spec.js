@@ -508,8 +508,14 @@ test.describe('Window security', () => {
       // so none is downloaded.
       expect(settings.spellCheckerLanguages).toEqual([]);
     }
-    expect(fs.existsSync(path.join(profile.userDataDir, 'electron-session', 'Dictionaries'))).toBe(false);
-    expect(fs.existsSync(path.join(profile.userDataDir, 'Dictionaries'))).toBe(false);
+    // No dictionary is downloaded. On Linux Chromium creates an empty
+    // Dictionaries folder whenever it looks up its path; files in it would be
+    // a download.
+    const filesIn = (folder) => (fs.existsSync(folder)
+      ? fs.readdirSync(folder, { recursive: true }).map(String)
+      : []);
+    expect(filesIn(path.join(profile.userDataDir, 'electron-session', 'Dictionaries'))).toEqual([]);
+    expect(filesIn(path.join(profile.userDataDir, 'Dictionaries'))).toEqual([]);
 
     const permissions = await window.evaluate(async () => {
       const states = {};

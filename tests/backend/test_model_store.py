@@ -177,7 +177,10 @@ class DownloadTests(CacheTestCase):
             model_store.ensure_model(self.cache, spec_for(), environ=self.environ('http://127.0.0.1:9'),
                                      stall_seconds=60)
         self.assertEqual(caught.exception.error_code, 'offline_model_missing', str(caught.exception))
-        self.assertLess(time.monotonic() - started, 30)
+        # Reported as offline, not after the 60 s stall timer. Windows takes about
+        # 2 s per refused connection to localhost, and the hub client retries:
+        # about 35 s on GitHub's Windows runners, a second or two elsewhere.
+        self.assertLess(time.monotonic() - started, 50)
 
     def silent_server(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

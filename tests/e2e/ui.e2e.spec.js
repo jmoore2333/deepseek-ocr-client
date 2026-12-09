@@ -987,8 +987,11 @@ test.describe('Queue items, drops, result notes, loading and setup', () => {
       };
     });
     const expected = windowSizeFor(opened.workArea);
-    expect(opened.minimum).toEqual([expected.minWidth, expected.minHeight]);
-    expect(opened.size).toEqual([expected.width, expected.height]);
+    // On a screen smaller than the minimum (GitHub's macOS runners: 682 high),
+    // macOS can round the frame by a pixel.
+    const withinAPixel = (actual, wanted) => actual.map((value, index) => Math.abs(value - wanted[index]) <= 1);
+    expect(withinAPixel(opened.minimum, [expected.minWidth, expected.minHeight])).toEqual([true, true]);
+    expect(withinAPixel(opened.size, [expected.width, expected.height])).toEqual([true, true]);
     if (opened.workArea.width >= 1440 && opened.workArea.height >= 900) {
       expect(opened.size).toEqual([1440, 900]);
       expect(opened.minimum).toEqual([1024, 700]);
@@ -1012,7 +1015,7 @@ test.describe('Queue items, drops, result notes, loading and setup', () => {
       browserWindow.setSize(800, 600);
       return browserWindow.getSize();
     });
-    expect(resized).toEqual([expected.minWidth, expected.minHeight]);
+    expect(resized).toEqual(opened.minimum);
     await expect.poll(() => window.evaluate(() => window.innerWidth)).toBeLessThanOrEqual(expected.minWidth);
 
     const layout = await window.evaluate(() => {
