@@ -989,18 +989,23 @@ test.describe('Queue items, drops, result notes, loading and setup', () => {
       expect(opened.size).toEqual([1440, 900]);
       expect(opened.minimum).toEqual([1024, 700]);
     } else {
-      // A screen smaller than the default window (GitHub's macOS runners are
-      // about 1024x682). main.js sized the window from the work area it read
-      // when it made the window, and on those runners a later reading can
-      // differ, so the exact sizes are checked in tests/unit/window-size.test.js.
-      // Here: the window fits the screen and never exceeds the defaults.
+      // A screen smaller than the default window. main.js sized the window from
+      // the work area it read when it made the window. On GitHub's macOS
+      // runners (1024 wide) the work area moves by a few pixels, so a later
+      // reading differs: a window made at 684 high was read back in a 681-high
+      // work area. The exact sizes are checked in tests/unit/window-size.test.js.
       const sizes = JSON.stringify(opened);
       console.log(`[window-size] ${sizes}`);
       const within = (pair, limit) => pair.every((value, index) => value <= limit[index]);
+      const slack = 10;
       expect(within(opened.minimum, opened.size), sizes).toBe(true);
-      expect(within(opened.size, [opened.workArea.width, opened.workArea.height]), sizes).toBe(true);
       expect(within(opened.minimum, [1024, 700]), sizes).toBe(true);
       expect(within(opened.size, [1440, 900]), sizes).toBe(true);
+      expect(within(opened.size, [opened.workArea.width + slack, opened.workArea.height + slack]), sizes).toBe(true);
+      // Where the minimum was cut to fit the screen, the size was cut to the same reading.
+      [1024, 700].forEach((usual, index) => {
+        if (opened.minimum[index] < usual) expect(opened.size[index], sizes).toBe(opened.minimum[index]);
+      });
     }
 
     // Fill the panels: queue items with every action, a single result with its notes.
