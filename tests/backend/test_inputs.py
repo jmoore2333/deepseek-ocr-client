@@ -1,8 +1,10 @@
 """Input checks (F37), image normalization (F59), encodable sizes (F13) and output names (F81)."""
 import errno
+import ntpath
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import isolated_backend  # noqa: F401  (isolates the backend before it is imported)
 from backend import ocr_inputs
@@ -179,6 +181,15 @@ class OutputStemTests(TempDirTestCase):
         self.assertRegex(stem('Invoice.app.pdf'), r'^Invoice\.app_[0-9a-f]{8}$')
         self.assertRegex(stem('report.v2.png'), r'^report\.v2_[0-9a-f]{8}$')
         self.assertNotEqual(stem('a.b.png'), stem('a.b.pdf'))
+
+    def test_names_are_the_same_on_every_system(self):
+        # Windows' os.path reads 'a:' in 'a:b.png' as a drive; the stem must not.
+        names = ('a:b?.png', 'C:scan.png', r'C:\Users\x\scan.png', 'report.v2.png')
+        here = [ocr_inputs.safe_output_stem(name) for name in names]
+        with mock.patch.object(ocr_inputs.os, 'path', ntpath):
+            self.assertEqual([ocr_inputs.safe_output_stem(name) for name in names], here)
+        self.assertTrue(here[1].startswith('C_scan_'))
+        self.assertEqual(here[2], 'scan')
 
     def test_long_cjk_names_fit_every_file_system(self):
         for length in (83, 250):

@@ -10,6 +10,7 @@ a fresh PNG.
 """
 import hashlib
 import os
+import posixpath
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -282,8 +283,10 @@ def safe_output_stem(filename, max_bytes=OUTPUT_STEM_MAX_BYTES):
     never ends in what looks like an extension: macOS treats a folder named
     'file_001_Invoice.app' (from 'Invoice.app.pdf') as an application.
     """
-    base = os.path.basename(str(filename or '').replace('\\', '/'))
-    stem, _extension = os.path.splitext(base)
+    # posixpath, not os.path: on Windows os.path reads 'a:' in 'a:b.png' as a
+    # drive, so the same name would get another folder name there.
+    base = posixpath.basename(str(filename or '').replace('\\', '/'))
+    stem, _extension = posixpath.splitext(base)
     if stem == base and base.startswith('.') and '.' not in base[1:]:
         stem = ''  # '.png': only an extension.
     stem = unicodedata.normalize('NFC', stem)
