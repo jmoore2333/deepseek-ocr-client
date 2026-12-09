@@ -3,7 +3,7 @@
 All notable changes to DeepSeek-OCR-2 Client. Versions follow
 [semantic versioning](https://semver.org/).
 
-## 2.1.0 (unreleased)
+## 2.1.0 (2026-12-08)
 
 2.1.0 fixes data loss and security problems in 2.0.x. Everyone on 2.0.0, 2.0.1
 or 2.0.2 should upgrade. Read this section before you do.
