@@ -1,0 +1,161 @@
+{
+  "schema": 1,
+  "comment": "Files of each pinned model revision that the backend downloads and verifies, generated from the Hugging Face API tree of the pinned commit: path, size, git blob oid, and sha256 for LFS files. Update together with the revision pins in backend/model_store.py.",
+  "allow_patterns": [
+    "*.json",
+    "*.safetensors",
+    "*.py",
+    "*.model",
+    "*.tiktoken",
+    "*.txt",
+    "*.jinja"
+  ],
+  "models": {
+    "deepseek-ai/DeepSeek-OCR-2@aaa02f3811945a91062062994c5c4a3f4c0af2b0": {
+      "repo_id": "deepseek-ai/DeepSeek-OCR-2",
+      "revision": "aaa02f3811945a91062062994c5c4a3f4c0af2b0",
+      "total_bytes": 6789159602,
+      "files": [
+        {
+          "path": "LICENSE.txt",
+          "size": 11342,
+          "git_oid": "78a3bb92155448004aca4c07b09613808f9585df"
+        },
+        {
+          "path": "config.json",
+          "size": 2588,
+          "git_oid": "bf67e90876829f88e146c9873e2537ba77f2d203"
+        },
+        {
+          "path": "configuration_deepseek_v2.py",
+          "size": 10646,
+          "git_oid": "a8622c20101ed06940eb7fb6164babbc499bc524"
+        },
+        {
+          "path": "conversation.py",
+          "size": 9253,
+          "git_oid": "65c295e81cd804080ec238b31d1922f33e1f9405"
+        },
+        {
+          "path": "deepencoderv2.py",
+          "size": 36299,
+          "git_oid": "ef3635fe6d6c9b6a5a97da2acd05ad058c8d8056"
+        },
+        {
+          "path": "model-00001-of-000001.safetensors",
+          "size": 6778573880,
+          "git_oid": "0261ddab8d5dfa1c59aebf777326e4d2fb897ccb",
+          "sha256": "d8ff67a424ba6f4dd077885eb9d6a05d2537e76fe5491f0e2a9b712f8c8870fa"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "size": 247401,
+          "git_oid": "7d80f3c53327ff3fead4558299cd8786c00e34dd"
+        },
+        {
+          "path": "modeling_deepseekocr2.py",
+          "size": 39226,
+          "git_oid": "9c69562aa4d454017379d7a0335d37ba618b054c"
+        },
+        {
+          "path": "modeling_deepseekv2.py",
+          "size": 82224,
+          "git_oid": "ff008470d58b98d3f8304ecfb6ee1bd04c877739"
+        },
+        {
+          "path": "processor_config.json",
+          "size": 460,
+          "git_oid": "9153af2ad5e59ad9cf24fed29cf286fcf10d389a"
+        },
+        {
+          "path": "special_tokens_map.json",
+          "size": 801,
+          "git_oid": "d59d312be868edc63b195e19e256c730dba685ad"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 9979544,
+          "git_oid": "c93a1c4d2ecf31bb5a9ec39eb73dfbf915aaf77e"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 165938,
+          "git_oid": "ba9d4175d69cde58ad9f68a76a4758df091eaffa"
+        }
+      ]
+    },
+    "mlx-community/DeepSeek-OCR-2-8bit@17e005594620469a9aca994d21834f9886cc0b69": {
+      "repo_id": "mlx-community/DeepSeek-OCR-2-8bit",
+      "revision": "17e005594620469a9aca994d21834f9886cc0b69",
+      "total_bytes": 4037073194,
+      "files": [
+        {
+          "path": "chat_template.jinja",
+          "size": 191,
+          "git_oid": "537ada26e5203388aa68970c2453db6d298a83d8"
+        },
+        {
+          "path": "config.json",
+          "size": 3272,
+          "git_oid": "7222dc08b6c00d644ca51f7f362d3d49470235b0"
+        },
+        {
+          "path": "configuration_deepseek_v2.py",
+          "size": 10646,
+          "git_oid": "a8622c20101ed06940eb7fb6164babbc499bc524"
+        },
+        {
+          "path": "conversation.py",
+          "size": 9253,
+          "git_oid": "65c295e81cd804080ec238b31d1922f33e1f9405"
+        },
+        {
+          "path": "deepencoderv2.py",
+          "size": 36299,
+          "git_oid": "ef3635fe6d6c9b6a5a97da2acd05ad058c8d8056"
+        },
+        {
+          "path": "model.safetensors",
+          "size": 4026836549,
+          "git_oid": "8175c7970a7a5fa454b065431e4ffa1e60697893",
+          "sha256": "2907b8f0bfe66fe334b13829f5d5cc458433f61d441c6ea9dbd5760b2fd06fe0"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "size": 74152,
+          "git_oid": "f769397004d466880c8b6314e44dcffedb58f496"
+        },
+        {
+          "path": "modeling_deepseekocr2.py",
+          "size": 39226,
+          "git_oid": "9c69562aa4d454017379d7a0335d37ba618b054c"
+        },
+        {
+          "path": "modeling_deepseekv2.py",
+          "size": 82224,
+          "git_oid": "ff008470d58b98d3f8304ecfb6ee1bd04c877739"
+        },
+        {
+          "path": "processor_config.json",
+          "size": 460,
+          "git_oid": "9153af2ad5e59ad9cf24fed29cf286fcf10d389a"
+        },
+        {
+          "path": "special_tokens_map.json",
+          "size": 801,
+          "git_oid": "d59d312be868edc63b195e19e256c730dba685ad"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 9979544,
+          "git_oid": "c93a1c4d2ecf31bb5a9ec39eb73dfbf915aaf77e"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 577,
+          "git_oid": "e692694940c2d648fa8505466645c41aeab04972"
+        }
+      ]
+    }
+  }
+}

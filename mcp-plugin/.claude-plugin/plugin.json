@@ -1,14 +1,13 @@
 {
   "name": "deepseek-ocr",
-  "version": "1.0.0",
-  "description": "Full programmatic control of the DeepSeek OCR desktop application via MCP — submit files, manage queues, monitor progress, and run diagnostics through Claude Code.",
+  "version": "2.1.0",
+  "description": "Control the DeepSeek OCR desktop app from Claude Code over MCP: OCR images and PDFs, run the batch queue, check status, and manage saved results with explicit confirmation.",
   "author": {
     "name": "Jeremy Moore",
     "url": "https://github.com/jmoore2333"
   },
-  "homepage": "https://github.com/jmoore2333/deepseek-ocr-client",
+  "homepage": "https://github.com/jmoore2333/deepseek-ocr-client/blob/main/docs/mcp-server.md",
   "repository": "https://github.com/jmoore2333/deepseek-ocr-client",
   "license": "MIT",
-  "keywords": ["ocr", "deepseek", "mcp", "pdf", "image-processing", "queue"],
-  "mcpServers": "../.mcp.json"
+  "keywords": ["ocr", "deepseek", "mcp", "pdf", "image-processing", "queue"]
 }

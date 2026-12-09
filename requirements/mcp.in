@@ -1,0 +1,5 @@
+# The MCP server (backend/mcp_server.py). mcp 2.x removed mcp.server.fastmcp,
+# which the server still uses. Part of every runtime lock, so the managed
+# runtime (and the dev venv) can run the MCP server too.
+mcp[cli]>=1.27.1,<2
+httpx>=0.28.1

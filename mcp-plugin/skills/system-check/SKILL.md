@@ -1,24 +1,23 @@
 ---
 name: system-check
-description: Run a full diagnostic check on the DeepSeek OCR system. Use when troubleshooting issues, checking setup status, or verifying the application is ready.
+description: Check whether the DeepSeek OCR desktop app is running and ready, and diagnose setup problems. Use when troubleshooting OCR, checking setup, or verifying the app before a large job.
 ---
 
-Run a comprehensive diagnostic check on the DeepSeek OCR application:
+Check the DeepSeek OCR app without changing anything:
 
-1. Read `deepseek-ocr://preflight` — check disk space and setup status
-2. Read `deepseek-ocr://health` — check backend health and device status
-3. Read `deepseek-ocr://model-info` — check model configuration
-4. Read `deepseek-ocr://diagnostics` — get full runtime diagnostics
-5. Read `deepseek-ocr://queue/status` — check queue state
-6. Read `deepseek-ocr://retention-policy` — check cleanup settings
+1. Call `backend_status`: app running, discovery file, model loaded, runtime and device, queue state, data folder.
+2. Read `deepseek-ocr://preflight`: supported platforms, free disk space, setup state.
+3. Read `deepseek-ocr://model-info`: model name and cache folder.
+4. Read `deepseek-ocr://retention-policy`: cleanup settings (0 means unlimited).
+5. Call `outputs_list_runs` with `limit=5`: the latest saved results and their sizes.
 
-Report a clear summary covering:
-- **Backend**: running or stopped
-- **Model**: loaded or not, which model, which device (CUDA/MPS/CPU)
-- **Hardware**: GPU availability, device type, GPU name if CUDA
-- **Disk**: free space, model cache location
-- **Queue**: current state (idle, processing, items pending/completed/failed)
-- **Retention**: current cleanup policy settings
-- **Issues**: any warnings or problems detected
+Report:
+- **App**: running or not. If not, say to open the DeepSeek OCR app; if the error mentions a stale discovery file or a token, say to restart the app.
+- **Model**: loaded or not, runtime backend and device.
+- **Platform**: supported or not (Apple Silicon Mac on macOS 14 or later, or Windows/Linux x64 with a supported NVIDIA GPU).
+- **Disk**: free space; warn when it is low for the model download.
+- **Queue**: idle or processing; pending, completed and failed counts.
+- **Results and retention**: number and size of saved runs; the cleanup policy.
+- **Problems**: each one with a suggested fix.
 
-If backend is unreachable, advise the user to start the DeepSeek OCR Client application.
+For a support request, `diagnostics_export` returns a diagnostics bundle redacted like the app's own export: no document text, document names replaced by `<file:id>`, the home folder shown as `~`, and no API token (`include_logs=false` leaves out the backend log lines). It saves a file only when given an `output_path` inside `~/Downloads` or the app's diagnostics folder. Tell the user what it contains before they share it.

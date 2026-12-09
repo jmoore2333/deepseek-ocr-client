@@ -1,0 +1,18 @@
+{
+  "marked": {
+    "version": "12.0.2",
+    "license": "MIT",
+    "source": "marked/marked.min.js",
+    "file": "marked.min.js",
+    "global": "marked",
+    "sha256": "15fabce5b65898b32b03f5ed25e9f891a729ad4c0d6d877110a7744aa847a894"
+  },
+  "dompurify": {
+    "version": "3.5.1",
+    "license": "(MPL-2.0 OR Apache-2.0)",
+    "source": "dompurify/dist/purify.min.js",
+    "file": "purify.min.js",
+    "global": "DOMPurify",
+    "sha256": "e2b2eb392a362df483ef5e198d55357c566c9e201091e05d84bd60547edd2f35"
+  }
+}

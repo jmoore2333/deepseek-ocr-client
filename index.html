@@ -6,7 +6,7 @@
     <title>DeepSeek-OCR-2 Client</title>
     <link rel="stylesheet" href="styles.css">
 </head>
-<body data-ui-mode="advanced">
+<body data-ui-mode="basic">
     <div class="app-shell">
         <header class="status-rail">
             <div class="brand-cluster">
@@ -19,22 +19,22 @@
                 <div class="status-bar">
                     <div class="status-item">
                         <span class="status-label">Server</span>
-                        <span id="server-status" class="status-value">Connecting...</span>
+                        <span id="server-status" class="status-value neutral">Starting…</span>
                     </div>
                     <div class="status-item">
                         <span class="status-label">Model</span>
-                        <span id="model-status" class="status-value">Not loaded</span>
+                        <span id="model-status" class="status-value neutral">Unknown</span>
                     </div>
                     <div class="status-item">
                         <span class="status-label">GPU</span>
-                        <span id="gpu-status" class="status-value">Unknown</span>
+                        <span id="gpu-status" class="status-value neutral">Unknown</span>
                     </div>
                 </div>
 
                 <div class="utility-row">
-                    <div class="mode-toggle">
-                        <button id="ui-mode-basic-btn" class="btn btn-small btn-mode">Basic</button>
-                        <button id="ui-mode-advanced-btn" class="btn btn-small btn-mode active">Advanced</button>
+                    <div class="mode-toggle" role="group" aria-label="Interface mode">
+                        <button id="ui-mode-basic-btn" class="btn btn-small btn-mode active" aria-pressed="true">Basic</button>
+                        <button id="ui-mode-advanced-btn" class="btn btn-small btn-mode" aria-pressed="false">Advanced</button>
                     </div>
                     <div class="utility-buttons">
                         <button id="preflight-btn" class="btn btn-small">Run Preflight</button>
@@ -42,17 +42,15 @@
                     </div>
                 </div>
 
-                <div class="header-links">
+                <nav class="header-links" aria-label="Project links">
                     <a href="https://huggingface.co/deepseek-ai/DeepSeek-OCR-2" target="_blank">CPU/CUDA Model</a>
-                    <span class="link-divider">•</span>
+                    <span class="link-divider" aria-hidden="true">•</span>
                     <a href="https://huggingface.co/mlx-community/DeepSeek-OCR-2-8bit" target="_blank">MLX Model</a>
-                    <span class="link-divider">•</span>
-                    <a href="https://deepseek.ai/blog/deepseek-ocr-context-compression" target="_blank">Model Blog</a>
-                    <span class="link-divider">•</span>
+                    <span class="link-divider" aria-hidden="true">•</span>
                     <a href="https://github.com/deepseek-ai/DeepSeek-OCR-2" target="_blank">Model GitHub</a>
-                    <span class="link-divider">•</span>
+                    <span class="link-divider" aria-hidden="true">•</span>
                     <a href="https://github.com/jmoore2333/deepseek-ocr-client/" target="_blank">Client GitHub</a>
-                </div>
+                </nav>
             </div>
         </header>
 
@@ -62,16 +60,29 @@
                     <span id="startup-phase" class="startup-phase">Starting</span>
                     <span id="startup-percent" class="startup-percent">0%</span>
                 </div>
-                <div id="startup-message" class="startup-message">Preparing application...</div>
+                <div id="startup-message" class="startup-message" role="status" aria-live="polite">Preparing application...</div>
+                <p id="startup-hint" class="startup-hint" dir="auto" hidden></p>
+                <p id="startup-code" class="startup-code" hidden></p>
                 <div class="startup-progress-track">
                     <div id="startup-progress-bar" class="startup-progress-bar"></div>
+                </div>
+                <button id="cancel-setup-btn" class="btn btn-small startup-cancel" hidden>Cancel Setup</button>
+                <details id="startup-details" class="startup-details" hidden>
+                    <summary>Details</summary>
+                    <pre id="startup-details-text" class="startup-details-text" tabindex="0"></pre>
+                </details>
+                <div id="startup-actions" class="startup-actions" hidden>
+                    <button id="restart-backend-btn" class="btn btn-small btn-primary">Restart OCR engine</button>
+                    <button id="copy-startup-details-btn" class="btn btn-small" hidden>Copy details</button>
+                    <button id="startup-diagnostics-btn" class="btn btn-small">Export Diagnostics</button>
                 </div>
             </div>
 
             <div id="preflight-panel" class="info-panel" style="display: none;">
                 <div class="info-panel-header">
                     <span class="info-panel-title">Preflight</span>
-                    <span id="preflight-summary" class="info-panel-summary"></span>
+                    <span id="preflight-summary" class="info-panel-summary" role="status" aria-live="polite"></span>
+                    <button id="preflight-close-btn" class="panel-close" aria-label="Close preflight">×</button>
                 </div>
                 <div id="preflight-details" class="info-panel-details"></div>
             </div>
@@ -94,8 +105,8 @@
                         </div>
 
                         <div id="preview-section" class="preview-section" style="display: none;">
-                            <img id="image-preview" alt="Preview" class="preview-image-clickable">
-                            <p id="selected-file-label" class="selected-file-label"></p>
+                            <img id="image-preview" alt="Selected image. Activate to view full size." class="preview-image-clickable" tabindex="0" role="button">
+                            <p id="selected-file-label" class="selected-file-label" dir="auto"></p>
                             <button id="clear-btn" class="btn btn-secondary btn-compact">Clear</button>
                         </div>
                     </div>
@@ -127,7 +138,8 @@
                                 <label for="image-size">Size</label>
                                 <select id="image-size">
                                     <option value="512">512</option>
-                                    <option value="640" selected>640</option>
+                                    <option value="640">640</option>
+                                    <option value="768" selected>768</option>
                                     <option value="1024">1024</option>
                                     <option value="1280">1280</option>
                                 </select>
@@ -142,12 +154,20 @@
 
                             <div class="form-group advanced-only form-group-wide">
                                 <label for="pdf-page-range">PDF Pages</label>
-                                <input id="pdf-page-range" type="text" placeholder="All pages or 1-3,5">
+                                <input id="pdf-page-range" type="text" placeholder="All pages or 1-3,5" autocomplete="off" spellcheck="false" aria-describedby="pdf-page-range-hint">
+                                <p id="pdf-page-range-hint" class="field-hint" aria-live="polite">PDFs only. Set before Add Files.</p>
                             </div>
                         </div>
 
+                        <div id="custom-settings-chip" class="custom-settings-chip advanced-only" hidden>
+                            <span>Custom settings</span>
+                            <button id="reset-settings-btn" class="btn btn-small">Reset</button>
+                        </div>
+                        <p class="basic-settings-note basic-only">Basic mode uses the recommended settings for every page.</p>
+
                         <div class="controls-buttons">
-                            <button id="load-model-btn" class="btn btn-secondary">Load Model</button>
+                            <button id="load-model-btn" class="btn btn-secondary" disabled>Load Model</button>
+                            <button id="cancel-load-btn" class="btn btn-secondary" hidden>Cancel Load</button>
                             <button id="ocr-btn" class="btn btn-primary" disabled>
                                 <span id="ocr-btn-text">Run OCR</span>
                             </button>
@@ -159,20 +179,20 @@
                     <div class="queue-header">
                         <h3>Queue <span class="queue-count">(<span id="queue-count">0</span>)</span></h3>
                         <div class="queue-buttons">
-                            <button id="add-files-btn" class="btn btn-small">Add Files</button>
-                            <button id="add-folder-btn" class="btn btn-small">Add Folder</button>
+                            <button id="add-files-btn" class="btn btn-small" disabled>Add Files</button>
+                            <button id="add-folder-btn" class="btn btn-small" disabled>Add Folder</button>
                             <button id="process-queue-btn" class="btn btn-primary btn-small" disabled>Process Queue</button>
                             <button id="pause-queue-btn" class="btn btn-small" disabled>Pause</button>
-                            <button id="resume-queue-btn" class="btn btn-small" style="display: none;" disabled>Resume</button>
+                            <button id="resume-queue-btn" class="btn btn-small" hidden disabled>Resume</button>
                             <button id="cancel-queue-btn" class="btn btn-small" disabled>Cancel</button>
                             <button id="retry-failed-btn" class="btn btn-small" disabled>Retry Failed</button>
                             <button id="clear-queue-btn" class="btn btn-small" disabled>Clear Queue</button>
-                            <button id="open-output-btn" class="btn btn-small" style="display: none;">Open Output Folder</button>
+                            <button id="open-output-btn" class="btn btn-small" hidden>Open Output Folder</button>
                         </div>
                     </div>
 
-                    <div id="queue-list" class="queue-list">
-                        <p class="queue-empty">Queue is empty. Add files to begin.</p>
+                    <div id="queue-list" class="queue-list" tabindex="-1">
+                        <p class="queue-empty">Queue is empty. Add files or drop them here.</p>
                     </div>
 
                     <div class="queue-progress">
@@ -183,32 +203,31 @@
                     </div>
 
                     <div id="retention-panel" class="retention-panel advanced-only">
-                        <div class="retention-title">Cache and Output Retention</div>
+                        <div class="retention-title">Results Retention</div>
                         <div class="retention-grid">
                             <div class="retention-item">
-                                <label for="retention-output-days">Output days</label>
-                                <input id="retention-output-days" type="number" min="0" max="3650" value="30">
+                                <label for="retention-output-days">Delete runs older than (days)</label>
+                                <input id="retention-output-days" type="number" min="0" max="3650" step="1" value="0" aria-describedby="retention-output-days-hint">
+                                <span id="retention-output-days-hint" class="field-hint">0 = Unlimited</span>
                             </div>
                             <div class="retention-item">
-                                <label for="retention-max-runs">Max queue runs</label>
-                                <input id="retention-max-runs" type="number" min="1" max="1000" value="40">
-                            </div>
-                            <div class="retention-item">
-                                <label for="retention-cache-days">Download cache days</label>
-                                <input id="retention-cache-days" type="number" min="0" max="3650" value="30">
+                                <label for="retention-max-runs">Keep at most (runs)</label>
+                                <input id="retention-max-runs" type="number" min="0" max="1000" step="1" value="0" aria-describedby="retention-max-runs-hint">
+                                <span id="retention-max-runs-hint" class="field-hint">0 = Unlimited</span>
                             </div>
                             <div class="retention-item retention-checkbox">
                                 <label>
-                                    <input id="retention-cleanup-startup" type="checkbox" checked>
-                                    Cleanup on startup
+                                    <input id="retention-cleanup-startup" type="checkbox">
+                                    Clean up at startup
                                 </label>
                             </div>
                         </div>
+                        <p id="retention-summary" class="retention-summary">Unlimited: results are kept until you delete them.</p>
                         <div class="retention-actions">
                             <button id="save-retention-btn" class="btn btn-small">Save Policy</button>
-                            <button id="run-cleanup-btn" class="btn btn-small">Run Cleanup</button>
-                            <span id="retention-status" class="retention-status"></span>
+                            <button id="run-cleanup-btn" class="btn btn-small">Run Cleanup…</button>
                         </div>
+                        <p id="retention-status" class="retention-status" role="status" aria-live="polite"></p>
                     </div>
                 </section>
             </aside>
@@ -220,7 +239,7 @@
                 </div>
                 <div class="ocr-preview-wrapper">
                     <div id="ocr-preview-container" class="ocr-preview-container">
-                        <img id="ocr-preview-image" class="ocr-preview-image" alt="OCR Preview">
+                        <img id="ocr-preview-image" class="ocr-preview-image" alt="Page being read">
                         <svg id="ocr-boxes-overlay" class="ocr-boxes-overlay"></svg>
                     </div>
                 </div>
@@ -232,20 +251,25 @@
                         <div class="results-title-row">
                             <h3>Output Inspector</h3>
                             <div id="progress-inline" class="progress-inline" style="display: none;">
-                                <div class="spinner-small"></div>
+                                <div class="spinner-small" aria-hidden="true"></div>
                                 <span id="progress-status" class="progress-status"></span>
                             </div>
+                            <!-- Stage changes only: progress-status also shows a seconds counter that would be read every second. -->
+                            <span id="progress-announcer" class="visually-hidden" role="status" aria-live="polite"></span>
                         </div>
                         <div class="results-buttons">
                             <button id="view-boxes-btn" class="btn btn-small advanced-only" style="display: none;">View Boxes Image</button>
                             <button id="view-tokens-btn" class="btn btn-small advanced-only" style="display: none;">View Raw Tokens</button>
                             <button id="copy-btn" class="btn btn-small" style="display: none;">Copy to Clipboard</button>
+                            <button id="open-result-folder-btn" class="btn btn-small" style="display: none;">Open Folder</button>
                             <button id="download-searchable-pdf-btn" class="btn btn-small" style="display: none;">Save Searchable PDF</button>
                             <button id="download-zip-btn" class="btn btn-small" style="display: none;">Download ZIP</button>
                         </div>
                     </div>
 
-                    <div id="message-banner" class="message-banner" hidden></div>
+                    <div id="message-banner" class="message-region" role="status" aria-live="polite"></div>
+
+                    <div id="result-notes" class="result-notes" role="note" aria-label="Notes on this result" hidden></div>
 
                     <div id="model-progress" class="loading-indicator" style="display: none;">
                         <div class="spinner"></div>
@@ -257,22 +281,66 @@
                         <p id="progress-percent" class="loading-subtext">0%</p>
                     </div>
 
-                    <div id="results-content" class="results-content">
-                        <p class="placeholder-text">OCR results will appear here.</p>
+                    <div id="results-content" class="results-content" tabindex="0" aria-label="OCR results">
+                        <div class="placeholder-text">
+                            <p>OCR results will appear here.</p>
+                            <ol class="first-run-steps">
+                                <li>Wait for the OCR engine to start. The first launch installs it, which can take several minutes.</li>
+                                <li>Load Model. The first load downloads it (several GB).</li>
+                                <li>Select an image or PDF and Run OCR, or add files to the queue.</li>
+                            </ol>
+                        </div>
                     </div>
                 </div>
             </section>
         </main>
     </div>
 
-    <div id="lightbox" class="lightbox" style="display: none;">
+    <dialog id="lightbox" class="lightbox" aria-label="Viewer">
         <div class="lightbox-content">
-            <span class="lightbox-close" role="button" tabindex="0">&times;</span>
+            <button class="lightbox-close" aria-label="Close viewer">×</button>
             <img id="lightbox-image" alt="Full size image">
-            <pre id="lightbox-text" style="display: none;"></pre>
+            <pre id="lightbox-text" tabindex="0" hidden></pre>
         </div>
-    </div>
+    </dialog>
 
+    <dialog id="retention-dialog" class="app-dialog" aria-labelledby="retention-dialog-title" aria-describedby="retention-dialog-intro">
+        <h2 id="retention-dialog-title" class="app-dialog-title"></h2>
+        <p id="retention-dialog-intro" class="app-dialog-text"></p>
+        <div id="retention-dialog-list" class="app-dialog-list" tabindex="0" hidden>
+            <table>
+                <thead>
+                    <tr>
+                        <th scope="col">Run folder</th>
+                        <th scope="col">Last changed</th>
+                        <th scope="col">Size</th>
+                        <th scope="col">Why</th>
+                    </tr>
+                </thead>
+                <tbody id="retention-dialog-rows"></tbody>
+            </table>
+        </div>
+        <p id="retention-dialog-total" class="app-dialog-text app-dialog-total"></p>
+        <p id="retention-dialog-note" class="app-dialog-text app-dialog-note"></p>
+        <div class="app-dialog-actions">
+            <button id="retention-dialog-cancel" class="btn">Cancel</button>
+            <button id="retention-dialog-confirm" class="btn btn-danger">Delete</button>
+        </div>
+    </dialog>
+
+    <script src="vendor/marked.min.js"></script>
+    <script src="vendor/purify.min.js"></script>
+    <script src="ui/format.js"></script>
+    <script src="ui/errors.js"></script>
+    <script src="ui/grounding.js"></script>
+    <script src="ui/controls.js"></script>
+    <script src="ui/retention-view.js"></script>
+    <script src="ui/queue-summary.js"></script>
+    <script src="ui/input-types.js"></script>
+    <script src="ui/queue-items.js"></script>
+    <script src="ui/result-notes.js"></script>
+    <script src="ui/model-load.js"></script>
+    <script src="ui/setup-status.js"></script>
     <script src="renderer.js"></script>
 </body>
 </html>

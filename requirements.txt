@@ -1,22 +1,9 @@
-torch>=2.4.0
-torchvision>=0.19.0
-torchaudio>=2.4.0
-transformers==4.46.3
-tokenizers>=0.20.0
-flask>=3.0.0
-flask-cors>=4.0.0
-Pillow>=10.0.0
-pypdfium2>=4.30.0
-pypdf>=4.0.0
-addict>=2.4.0
-matplotlib>=3.7.0
-einops>=0.7.0
-easydict>=1.10
-safetensors>=0.4.0
-accelerate>=0.25.0
-hf-xet>=0.1.0
-packaging>=21.0  # Required for some dependencies
-
-# MCP server (optional, for LLM integration)
-mcp[cli]>=1.0.0
-httpx>=0.27.0
+# Unpinned convenience list for ad-hoc virtual environments (backend tests,
+# the MCP server, tools that do not load the model). It has no model framework.
+#
+# The app's runtime is installed from the hash locks in requirements/locks/
+# (see requirements/README.md): the packaged app does it on first launch, and
+# start.py does it for ./venv in development. For a reproducible environment
+# without a model framework use requirements/locks/base-universal.txt.
+-r requirements/base.in
+-r requirements/mcp.in

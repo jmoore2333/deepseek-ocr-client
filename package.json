@@ -1,18 +1,31 @@
 {
   "name": "deepseek-ocr-client",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "description": "Electron GUI for DeepSeek-OCR-2",
+  "homepage": "https://github.com/jmoore2333/deepseek-ocr-client#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jmoore2333/deepseek-ocr-client.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jmoore2333/deepseek-ocr-client/issues"
+  },
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",
+    "test:unit": "node --test \"tests/unit/*.test.js\"",
+    "test:backend": "node ./scripts/test-backend.js",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
     "test:build:smoke": "node ./scripts/test-build-smoke.js",
     "test:dist:host": "node ./scripts/test-dist-host.js",
-    "dist:win": "electron-builder --win nsis",
-    "dist:mac": "electron-builder --mac dmg",
-    "dist:linux": "electron-builder --linux AppImage deb",
+    "screenshots": "node ./scripts/capture-screenshots.js",
+    "vendor:update": "node ./scripts/update-vendor.js",
+    "vendor:check": "node ./scripts/update-vendor.js --check",
+    "dist:win": "node ./scripts/dist.js --win",
+    "dist:mac": "node ./scripts/dist.js --mac",
+    "dist:linux": "node ./scripts/dist.js --linux",
     "build:release:win": "powershell -ExecutionPolicy Bypass -File ./scripts/build-release.ps1",
     "build:release:unix": "bash ./scripts/build-release.sh"
   },
@@ -23,28 +36,48 @@
   ],
   "author": "Jeremy Moore <jamoore@gmail.com>",
   "license": "MIT",
+  "engines": {
+    "node": ">=22.12"
+  },
   "devDependencies": {
-    "@playwright/test": "^1.51.1",
-    "electron": "^28.0.0",
-    "electron-builder": "^24.13.3",
-    "playwright": "^1.51.1"
+    "@playwright/test": "^1.65.2",
+    "dompurify": "^3.5.1",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.1",
+    "marked": "^12.0.2",
+    "playwright": "^1.65.2"
   },
   "dependencies": {
-    "axios": "^1.6.0",
-    "form-data": "^4.0.0",
-    "jszip": "^3.10.1",
-    "marked": "^12.0.2"
+    "axios": "^1.22.0",
+    "form-data": "^4.0.7",
+    "jszip": "^3.10.2"
   },
   "build": {
     "appId": "com.jmoore.deepseekocrclient",
     "productName": "DeepSeek-OCR-2 Client",
+    "artifactName": "DeepSeek-OCR-2-Client-${version}-${os}-${arch}.${ext}",
     "asar": true,
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "resetAdHocDarwinSignature": true
+    },
+    "publish": null,
+    "beforePack": "./scripts/before-pack.js",
+    "afterPack": "./scripts/after-pack.js",
     "files": [
       "index.html",
       "main.js",
+      "lib/**/*",
       "preload.js",
       "renderer.js",
       "styles.css",
+      "ui/**/*",
+      "vendor/**/*",
       "package.json",
       "assets/**/*"
     ],
@@ -53,19 +86,19 @@
         "from": "backend",
         "to": "backend",
         "filter": [
-          "**/*"
+          "**/*",
+          "!**/__pycache__",
+          "!**/__pycache__/**",
+          "!**/*.py[co]"
         ]
       },
       {
-        "from": "runtime",
-        "to": "runtime",
+        "from": "requirements",
+        "to": "requirements",
         "filter": [
-          "**/*"
+          "runtime.json",
+          "locks/*.txt"
         ]
-      },
-      {
-        "from": "requirements.txt",
-        "to": "requirements.txt"
       },
       {
         "from": "README.md",
@@ -75,31 +108,75 @@
     "win": {
       "icon": "assets/icons/icon.ico",
       "target": [
-        "nsis"
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "runtime/uv.exe",
+          "to": "runtime/uv.exe"
+        }
       ]
     },
     "mac": {
       "icon": "assets/icons/icon.icns",
       "target": [
-        "dmg"
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
       ],
-      "category": "public.app-category.productivity"
+      "category": "public.app-category.productivity",
+      "minimumSystemVersion": "14.0",
+      "extraResources": [
+        {
+          "from": "runtime/uv",
+          "to": "runtime/uv"
+        }
+      ]
+    },
+    "dmg": {
+      "writeUpdateInfo": false
     },
     "linux": {
       "icon": "assets/icons/icon.png",
       "maintainer": "Jeremy Moore <jamoore@gmail.com>",
       "target": [
-        "AppImage",
-        "deb"
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
       ],
-      "category": "Utility"
+      "category": "Utility",
+      "extraResources": [
+        {
+          "from": "runtime/uv",
+          "to": "runtime/uv"
+        }
+      ]
     },
     "nsis": {
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "createStartMenuShortcut": true,
+      "differentialPackage": false,
+      "include": "build/installer.nsh"
     }
   }
 }
