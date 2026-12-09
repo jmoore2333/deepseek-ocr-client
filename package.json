@@ -14,7 +14,7 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",
-    "test:unit": "node --test tests/unit/",
+    "test:unit": "node --test \"tests/unit/*.test.js\"",
     "test:backend": "node ./scripts/test-backend.js",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
